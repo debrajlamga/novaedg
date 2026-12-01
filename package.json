@@ -1,0 +1,29 @@
+{
+  "name": "novaedge",
+  "private": true,
+  "type": "module",
+  "version": "0.1.0",
+  "workspaces": [
+    "apps/api",
+    "apps/web"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @novaedge/api && npm run build --workspace @novaedge/web",
+    "dev": "npm run dev --workspace @novaedge/web",
+    "dev:api": "npm run dev --workspace @novaedge/api",
+    "dev:worker": "npm run dev:worker --workspace @novaedge/api",
+    "dev:proxy": "npm run dev:proxy --workspace @novaedge/api",
+    "test:proxy": "npm run test:proxy --workspace @novaedge/api",
+    "lint": "npm run lint --workspace @novaedge/api && npm run lint --workspace @novaedge/web",
+    "test": "npm run test --workspace @novaedge/api && npm run test --workspace @novaedge/web",
+    "typecheck": "npm run typecheck --workspace @novaedge/api && npm run typecheck --workspace @novaedge/web",
+    "check": "npm run typecheck && npm run lint && npm test && npm run build"
+  },
+  "engines": {
+    "node": ">=22 <23",
+    "npm": ">=10"
+  },
+  "overrides": {
+    "effect": "^3.22.1"
+  }
+}

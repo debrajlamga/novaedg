@@ -1,0 +1,3 @@
+# Production Readiness Audit Prompt
+
+Audit current repo and deployed architecture against product scope, security, reliability, privacy, operations and launch readiness. Never infer live network capacity from code. Check auth/RBAC/tenant isolation, SSRF/rebinding/metadata protections, TLS and secrets, DNS/proxy config safety/rollback, rate limiting, logging redaction, migrations, backups restore evidence, incident/DR, load/security tests, billing/webhook integrity, monitoring/alerts, documentation, status page, legal/compliance applicability, provider integrations, feature registry evidence, and UX edge states. Categorize blockers/critical/high/medium/low. Include evidence, remediation plan and go/no-go; do not perform production changes.

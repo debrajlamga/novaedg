@@ -1,0 +1,3851 @@
+import assert from "node:assert/strict";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import dgram from "node:dgram";
+import net from "node:net";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import dnsPacket, { DNSSEC_OK } from "dns-packet";
+import { createAppServer } from "./app.js";
+import { AuthoritativeDnsServer } from "./authoritative-dns.js";
+import { readConfig } from "./config.js";
+import { createPrismaClient } from "./database.js";
+import { dnskeyDsDigest } from "./dnssec.js";
+import { digestToken } from "./security.js";
+import {
+  runDnssecSigningJobs,
+  startDnssecSigningLeaseRenewal,
+} from "./dnssec-signing-jobs.js";
+import {
+  activateProxyConfigurationVersion,
+  configurationHash,
+  createProxyConfigurationVersion,
+  deactivateProxyApplication,
+  rollbackProxyConfigurationVersion,
+} from "./proxy-control.js";
+import {
+  parseProxyRuntimeManifest,
+  readProxySyncFile,
+  writeProxySyncFile,
+} from "./proxy-sync-protocol.js";
+import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
+import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
+
+const origin = "http://localhost:3000";
+const password = "a-long-test-password-2026";
+const testDnssecMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const hasDelv = spawnSync("delv", ["-v"], { encoding: "utf8" }).status === 0;
+let ownerCookieForCsrf = "";
+
+function dnssecPacket(name: string, type: "A" | "DNSKEY" | "RRSIG"): Buffer {
+  return dnsPacket.encode({
+    type: "query",
+    id: 907,
+    flags: 0,
+    questions: [{ type, name, class: "IN" }],
+    additionals: [{
+      type: "OPT",
+      name: ".",
+      udpPayloadSize: 1232,
+      extendedRcode: 0,
+      ednsVersion: 0,
+      flags: DNSSEC_OK,
+      flag_do: true,
+      options: [],
+    }],
+  });
+}
+
+function queryAuthoritativeUdp(port: number, query: Buffer): Promise<Buffer> {
+  const socket = dgram.createSocket("udp4");
+  return new Promise((resolve, reject) => {
+    socket.once("error", (error) => {
+      socket.close();
+      reject(error);
+    });
+    socket.once("message", (response) => {
+      socket.close();
+      resolve(Buffer.from(response));
+    });
+    socket.send(query, port, "127.0.0.1", (error) => {
+      if (error) {
+        socket.close();
+        reject(error);
+      }
+    });
+  });
+}
+
+function queryAuthoritativeTcp(port: number, query: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection(port, "127.0.0.1");
+    let output = Buffer.alloc(0);
+    socket.once("error", reject);
+    socket.on("data", (chunk) => {
+      output = Buffer.concat([output, Buffer.from(chunk)]);
+      if (output.length < 2) return;
+      const length = output.readUInt16BE(0);
+      if (output.length < length + 2) return;
+      socket.destroy();
+      resolve(output.subarray(2, length + 2));
+    });
+    socket.once("connect", () => {
+      socket.write(dnsPacket.streamEncode(dnsPacket.decode(query)));
+    });
+  });
+}
+
+async function validateWithDelv(
+  anchorFile: string,
+  zoneName: string,
+  port: number,
+  name: string,
+  type: string,
+): Promise<string> {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(
+      "delv",
+      [
+        "-a",
+        anchorFile,
+        `+root=${zoneName}`,
+        "@127.0.0.1",
+        "-p",
+        String(port),
+        name,
+        type,
+        "+dnssec",
+        "+vtrace",
+      ],
+      { timeout: 10_000, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let output = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk;
+    });
+    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk;
+    });
+    child.once("error", reject);
+    child.once("close", () => resolve(output));
+  });
+}
+
+function startLocalSigningWorker(input: {
+  readonly databaseUrl: string;
+  readonly jwtSecret: string;
+  readonly dnssecMasterKey: string;
+  readonly maxRetries?: number;
+  readonly pauseAtFirstSign?: boolean;
+}): {
+  readonly child: ChildProcess;
+  readonly output: () => string;
+  readonly signingStarted: Promise<void>;
+} {
+  const args = input.pauseAtFirstSign
+    ? [
+      "--import",
+      "./test-fixtures/pause-on-first-sign.mjs",
+      "--import",
+      "tsx",
+      "src/worker.ts",
+    ]
+    : ["--import", "tsx", "src/worker.ts"];
+  const child = spawn(
+    process.execPath,
+    args,
+    {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        NODE_ENV: "test",
+        DATABASE_URL: input.databaseUrl,
+        JWT_SECRET: input.jwtSecret,
+        CORS_ORIGINS: origin,
+        DNSSEC_MASTER_KEY: input.dnssecMasterKey,
+        DNS_RESOLVERS: "127.0.0.1",
+        DNS_LOOKUP_TIMEOUT_MS: "100",
+        WORKER_ENABLED: "true",
+        WORKER_CONCURRENCY: "1",
+        WORKER_POLL_INTERVAL: "1000",
+        WORKER_MAX_RETRIES: String(input.maxRetries ?? 4),
+      },
+      stdio: ["ignore", "pipe", "pipe", "ipc"],
+    },
+  );
+  let capturedOutput = "";
+  let signalSigningStarted!: () => void;
+  const signingStarted = new Promise<void>((resolve) => {
+    signalSigningStarted = resolve;
+  });
+  if (!child.stdout || !child.stderr) {
+    throw new Error("Local signing worker pipes were not configured");
+  }
+  const capture = (chunk: Buffer): void => {
+    capturedOutput = `${capturedOutput}${chunk.toString("utf8")}`.slice(-8_000);
+  };
+  child.stdout.on("data", capture);
+  child.stderr.on("data", capture);
+  child.on("message", (message: unknown) => {
+    if (
+      typeof message === "object" &&
+      message !== null &&
+      "type" in message &&
+      message.type === "dnssec-crypto-sign-entered"
+    ) {
+      signalSigningStarted();
+    }
+  });
+  return { child, output: () => capturedOutput, signingStarted };
+}
+
+async function waitForSigningToStart(
+  worker: ReturnType<typeof startLocalSigningWorker>,
+): Promise<void> {
+  let timeout: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      worker.signingStarted,
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(
+          () => reject(new Error(`Worker never entered crypto signing: ${worker.output()}`)),
+          20_000,
+        );
+      }),
+    ]);
+  } finally {
+    if (timeout) clearTimeout(timeout);
+  }
+}
+
+async function killLocalSigningWorkerAbruptly(
+  child: ChildProcess,
+): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) {
+    assert.equal(child.signalCode, "SIGKILL");
+    return;
+  }
+  const exited = new Promise<{
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+  }>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  child.kill("SIGKILL");
+  const result = await Promise.race([
+    exited,
+    new Promise<"timeout">((resolve) => {
+      setTimeout(() => resolve("timeout"), 8_000).unref();
+    }),
+  ]);
+  if (result === "timeout") {
+    child.kill("SIGKILL");
+    await exited;
+    throw new Error("Local signing worker did not terminate after SIGKILL");
+  }
+  assert.equal(result.signal, "SIGKILL");
+}
+
+async function waitForSigningJobStatus(
+  prisma: PrismaClient,
+  zoneId: string,
+  expectedStatus: "WAITING_ROLLOVER" | "SUCCEEDED",
+  worker: { readonly child: ChildProcess; readonly output: () => string },
+): Promise<void> {
+  const deadline = Date.now() + 20_000;
+  while (Date.now() < deadline) {
+    const job = await prisma.dnssecSigningJob.findUniqueOrThrow({
+      where: { zoneId },
+    });
+    if (job.status === expectedStatus) return;
+    if (worker.child.exitCode !== null || worker.child.signalCode !== null) {
+      throw new Error(
+        `Signing worker exited before ${expectedStatus}: ${worker.output()}`,
+      );
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error(
+    `Signing job did not reach ${expectedStatus}: ${worker.output()}`,
+  );
+}
+
+async function stopLocalSigningWorker(child: ChildProcess): Promise<void> {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = new Promise<{
+    readonly code: number | null;
+    readonly signal: NodeJS.Signals | null;
+  }>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  child.kill("SIGTERM");
+  const result = await Promise.race([
+    exited,
+    new Promise<"timeout">((resolve) => {
+      setTimeout(() => resolve("timeout"), 8_000).unref();
+    }),
+  ]);
+  if (result === "timeout") {
+    child.kill("SIGKILL");
+    await exited;
+    throw new Error("Local signing worker did not stop after SIGTERM");
+  }
+  assert.equal(result.code, 0, "Local signing worker exited unsuccessfully");
+  assert.equal(result.signal, null, "Local signing worker was not shut down gracefully");
+}
+
+async function runLocalSigningWorkerUntil(
+  prisma: PrismaClient,
+  zoneId: string,
+  expectedStatus: "WAITING_ROLLOVER" | "SUCCEEDED",
+  input: {
+    readonly databaseUrl: string;
+    readonly jwtSecret: string;
+    readonly dnssecMasterKey: string;
+    readonly maxRetries?: number;
+  },
+): Promise<void> {
+  const worker = startLocalSigningWorker(input);
+  try {
+    await waitForSigningJobStatus(prisma, zoneId, expectedStatus, worker);
+  } finally {
+    await stopLocalSigningWorker(worker.child);
+  }
+}
+
+function injectSnapshotConstructionFailure(
+  prisma: PrismaClient,
+  failureOnSignature: number,
+): { readonly restore: () => void; readonly writes: () => number } {
+  const originalTransaction = prisma.$transaction.bind(prisma);
+  let signatureWrites = 0;
+  const injectedTransaction = async <T>(
+    callback: (transaction: Prisma.TransactionClient) => Promise<T>,
+  ): Promise<T> =>
+    await originalTransaction(async (transaction) => {
+      const signatureDelegate = new Proxy(transaction.dnssecSignature, {
+        get(target, property, receiver) {
+          if (property === "create") {
+            const create = target.create.bind(target);
+            return async (args: Parameters<typeof target.create>[0]) => {
+              signatureWrites += 1;
+              if (signatureWrites === failureOnSignature) {
+                throw new Error("Injected signed-snapshot construction failure");
+              }
+              return await create(args);
+            };
+          }
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      const transactionProxy = new Proxy(transaction, {
+        get(target, property, receiver) {
+          if (property === "dnssecSignature") return signatureDelegate;
+          return Reflect.get(target, property, receiver);
+        },
+      });
+      return await callback(transactionProxy);
+    });
+  Object.defineProperty(prisma, "$transaction", {
+    configurable: true,
+    value: injectedTransaction,
+  });
+  return {
+    restore: () => {
+      Object.defineProperty(prisma, "$transaction", {
+        configurable: true,
+        value: originalTransaction,
+      });
+    },
+    writes: () => signatureWrites,
+  };
+}
+
+async function assertServedRolloverSnapshot(input: {
+  readonly manager: ConstructorParameters<typeof AuthoritativeDnsServer>[0];
+  readonly domain: string;
+  readonly ksk: {
+    readonly flags: number;
+    readonly algorithm: number;
+    readonly keyTag: number;
+    readonly publicKey: string;
+  };
+  readonly expectedDnskeyCount: number;
+  readonly expectedASignatureCount: number;
+  readonly expectedASignatureKeyTags?: readonly number[];
+  readonly forbiddenPublishedDnskeys?: readonly string[];
+}): Promise<string | null> {
+  const server = new AuthoritativeDnsServer(
+    input.manager,
+    "127.0.0.1",
+    "127.0.0.1",
+    0,
+    0,
+  );
+  await server.start();
+  let temporaryDirectory: string | null = null;
+  try {
+    const udpPort = server.getStatus().udpPort;
+    const tcpPort = server.getStatus().tcpPort;
+    assert.ok(udpPort);
+    assert.ok(tcpPort);
+    const dnskeyResponse = dnsPacket.decode(
+      await queryAuthoritativeUdp(
+        udpPort,
+        dnssecPacket(input.domain, "DNSKEY"),
+      ),
+    );
+    assert.equal(dnskeyResponse.flags! & 0x0f, 0);
+    const publishedDnskeys = dnskeyResponse.answers?.filter(
+      (answer) => answer.type === "DNSKEY",
+    ) ?? [];
+    assert.equal(publishedDnskeys.length, input.expectedDnskeyCount);
+    for (const forbiddenDnskey of input.forbiddenPublishedDnskeys ?? []) {
+      assert.equal(
+        publishedDnskeys.some(
+          (answer) =>
+            answer.type === "DNSKEY" &&
+            Buffer.from(answer.data.key).toString("base64") === forbiddenDnskey,
+        ),
+        false,
+        `Retired DNSKEY ${forbiddenDnskey} is still served`,
+      );
+    }
+    assert.ok(
+      dnskeyResponse.answers?.some(
+        (answer) => answer.type === "RRSIG" && answer.data.typeCovered === "DNSKEY",
+      ),
+    );
+    const rrsigQuery = dnssecPacket(input.domain, "RRSIG");
+    const truncatedRrsigResponse = dnsPacket.decode(
+      await queryAuthoritativeUdp(udpPort, rrsigQuery),
+    );
+    const udpRrsigCount = truncatedRrsigResponse.answers?.filter(
+      (answer) => answer.type === "RRSIG" && answer.data.typeCovered === "A",
+    ).length ?? 0;
+    assert.ok(
+      truncatedRrsigResponse.flag_tc || udpRrsigCount === input.expectedASignatureCount,
+      `Incomplete UDP RRSIG response without truncation: ${
+        JSON.stringify({
+          flags: truncatedRrsigResponse.flags,
+          flagTc: truncatedRrsigResponse.flag_tc,
+          answerCount: truncatedRrsigResponse.answers?.length ?? 0,
+          udpRrsigCount,
+        })
+      }`,
+    );
+    const rrsigResponse = dnsPacket.decode(
+      await queryAuthoritativeTcp(tcpPort, rrsigQuery),
+    );
+    assert.equal(rrsigResponse.flags! & 0x0f, 0);
+    assert.equal(
+      rrsigResponse.answers?.filter(
+        (answer) => answer.type === "RRSIG" && answer.data.typeCovered === "A",
+      ).length,
+      input.expectedASignatureCount,
+    );
+    const aResponse = dnsPacket.decode(
+      await queryAuthoritativeUdp(udpPort, dnssecPacket(input.domain, "A")),
+    );
+    assert.equal(aResponse.flags! & 0x0f, 0);
+    const aSignatures = aResponse.answers?.filter(
+      (answer) => answer.type === "RRSIG" && answer.data.typeCovered === "A",
+    ) ?? [];
+    assert.equal(aSignatures.length, input.expectedASignatureCount);
+    if (input.expectedASignatureKeyTags) {
+      assert.deepEqual(
+        aSignatures.map((answer) =>
+          answer.type === "RRSIG" ? answer.data.keyTag : 0
+        )
+          .sort((left, right) => left - right),
+        [...input.expectedASignatureKeyTags].sort((left, right) => left - right),
+      );
+    }
+
+    if (!hasDelv) return null;
+    temporaryDirectory = await mkdtemp(join(tmpdir(), "novaedge-db-rollover-"));
+    const anchorFile = join(temporaryDirectory, "anchor.key");
+    const publicKey = Buffer.from(input.ksk.publicKey, "base64");
+    const digest = dnskeyDsDigest(input.domain, {
+      flags: input.ksk.flags,
+      algorithm: input.ksk.algorithm,
+      publicKey,
+    });
+    await writeFile(
+      anchorFile,
+      `trust-anchors { "${input.domain}." static-ds ${input.ksk.keyTag} ${input.ksk.algorithm} 2 "${digest}"; };\n`,
+    );
+    const output = await validateWithDelv(
+      anchorFile,
+      input.domain,
+      udpPort,
+      input.domain,
+      "A",
+    );
+    assert.match(output, /fully validated/i, output);
+    return output;
+  } finally {
+    await server.stop();
+    if (temporaryDirectory) {
+      await rm(temporaryDirectory, { recursive: true, force: true });
+    }
+  }
+}
+
+function responseCookie(
+  headers: { readonly "set-cookie"?: string | string[] | undefined },
+  name: string,
+): string {
+  const rawCookies = headers["set-cookie"];
+  const cookies = Array.isArray(rawCookies)
+    ? rawCookies
+    : rawCookies
+      ? [rawCookies]
+      : [];
+  const cookie = cookies.find((value) => value.startsWith(`${name}=`));
+  assert.ok(cookie, `expected ${name} cookie`);
+  return cookie.split(";", 1)[0] ?? "";
+}
+
+function cookieHeader(...cookies: string[]): string {
+  return cookies.filter(Boolean).join("; ");
+}
+
+async function waitForProxyManifest(
+  directory: string,
+  generation: number,
+): Promise<ReturnType<typeof parseProxyRuntimeManifest>> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const raw = await readProxySyncFile(directory, "manifest.json");
+    if (raw !== null) {
+      const manifest = parseProxyRuntimeManifest(raw);
+      if (manifest.generation === generation) return manifest;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Proxy worker did not publish generation ${generation}`);
+}
+
+async function waitForProxySyncStatus(
+  prisma: PrismaClient,
+  proxyApplicationId: string,
+  status: "RUNTIME_UNAVAILABLE" | "SYNCHRONIZED",
+): Promise<void> {
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    const synchronization = await prisma.proxySynchronization.findUnique({
+      where: { proxyApplicationId },
+      select: { status: true },
+    });
+    if (synchronization?.status === status) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`Proxy synchronization did not reach ${status}`);
+}
+
+function getTestDatabaseUrl(): string {
+  const databaseUrl = process.env.TEST_DATABASE_URL;
+  if (!databaseUrl) {
+    throw new Error("TEST_DATABASE_URL must point to a dedicated local test database");
+  }
+  const parsedUrl = new URL(databaseUrl);
+  if (!["localhost", "127.0.0.1", "postgres"].includes(parsedUrl.hostname)) {
+    throw new Error("TEST_DATABASE_URL must use a local PostgreSQL host");
+  }
+  const databaseName = decodeURIComponent(parsedUrl.pathname.slice(1));
+  if (!/_test$/.test(databaseName)) {
+    throw new Error("TEST_DATABASE_URL database name must end in _test");
+  }
+  const applicationDatabaseUrl = process.env.DATABASE_URL;
+  if (applicationDatabaseUrl) {
+    const applicationDatabaseName = decodeURIComponent(
+      new URL(applicationDatabaseUrl).pathname.slice(1),
+    );
+    if (databaseName === applicationDatabaseName) {
+      throw new Error(
+        "TEST_DATABASE_URL must be separate from the DATABASE_URL database",
+      );
+    }
+  }
+  return databaseUrl;
+}
+
+test("integration tests refuse non-local or non-dedicated databases", () => {
+  const originalDatabaseUrl = process.env.TEST_DATABASE_URL;
+  const originalApplicationDatabaseUrl = process.env.DATABASE_URL;
+  try {
+    process.env.DATABASE_URL =
+      "postgresql://app:app@127.0.0.1:5432/novaedge_dev";
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@127.0.0.1:5432/novaedge_test?schema=public";
+    assert.equal(getTestDatabaseUrl(), process.env.TEST_DATABASE_URL);
+
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@database.example:5432/novaedge_test?schema=public";
+    assert.throws(getTestDatabaseUrl, /local PostgreSQL host/);
+
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@localhost:5432/novaedge?schema=public";
+    assert.throws(getTestDatabaseUrl, /end in _test/);
+
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@127.0.0.1:5432/novaedge_dev";
+    assert.throws(getTestDatabaseUrl, /end in _test/);
+
+    process.env.DATABASE_URL =
+      "postgresql://app:app@127.0.0.1:5432/novaedge_test";
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@localhost:5432/novaedge_test?schema=public";
+    assert.throws(getTestDatabaseUrl, /separate from the DATABASE_URL database/);
+  } finally {
+    if (originalDatabaseUrl === undefined) {
+      delete process.env.TEST_DATABASE_URL;
+    } else {
+      process.env.TEST_DATABASE_URL = originalDatabaseUrl;
+    }
+    if (originalApplicationDatabaseUrl === undefined) {
+      delete process.env.DATABASE_URL;
+    } else {
+      process.env.DATABASE_URL = originalApplicationDatabaseUrl;
+    }
+  }
+});
+
+async function clearTestData(prisma: PrismaClient): Promise<void> {
+  await prisma.$executeRaw`
+    TRUNCATE TABLE "ProxySynchronization",
+      "ProxyActivation",
+      "ProxyConfigurationVersion",
+      "ProxyOrigin",
+      "ProxyHostname",
+      "ProxyApplication"
+    CASCADE
+  `;
+  await prisma.proxyRuntimeSyncState.deleteMany();
+  await prisma.dnssecSignature.deleteMany();
+  await prisma.dnssecNsec.deleteMany();
+  await prisma.dnssecState.deleteMany();
+  await prisma.dnssecKey.deleteMany();
+  await prisma.authoritativeTransfer.deleteMany();
+  await prisma.authoritativeZoneState.deleteMany();
+  await prisma.domainMonitorAttempt.deleteMany();
+  await prisma.domainMonitoringJob.deleteMany();
+  await prisma.domainEvent.deleteMany();
+  await prisma.domainNameserver.deleteMany();
+  await prisma.domainSettings.deleteMany();
+  await prisma.domainVerification.deleteMany();
+  await prisma.managedDomain.deleteMany();
+  await prisma.dnsImportJob.deleteMany();
+  await prisma.dnsChangeLog.deleteMany();
+  await prisma.dnsRecord.deleteMany();
+  await prisma.dnsZoneSoa.deleteMany();
+  await prisma.dnsZone.deleteMany();
+  await prisma.auditLog.deleteMany();
+  await prisma.apiKey.deleteMany();
+  await prisma.refreshToken.deleteMany();
+  await prisma.project.deleteMany();
+  await prisma.organizationMember.deleteMany();
+  await prisma.organization.deleteMany();
+  await prisma.user.deleteMany();
+  await prisma.rateLimitBucket.deleteMany();
+}
+
+test("M2 API authentication, tenant authorization and API-key integration", async (suite) => {
+  const config = readConfig({
+    ...process.env,
+    NODE_ENV: "test",
+    DATABASE_URL: getTestDatabaseUrl(),
+    JWT_SECRET: process.env.JWT_SECRET ?? "test-only-secret-that-is-at-least-32-bytes",
+    CORS_ORIGINS: origin,
+    PROXY_SYNC_DIR: join(tmpdir(), "novaedge-proxy-sync-api-test"),
+    DNS_RESOLVERS: "127.0.0.1",
+    DNS_LOOKUP_TIMEOUT_MS: "100",
+    DNSSEC_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  });
+  const prisma = createPrismaClient(config.databaseUrl);
+  await prisma.$connect();
+  await clearTestData(prisma);
+
+  const app = createAppServer(config, prisma);
+  await app.ready();
+  suite.after(async () => {
+    await clearTestData(prisma);
+    await app.close();
+  });
+
+  await suite.test("registration, validation and protected current-user response", async () => {
+    const invalid = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "owner@example.test", password: "short" },
+    });
+    assert.equal(invalid.statusCode, 400);
+
+    const anonymous = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/me",
+    });
+    assert.equal(anonymous.statusCode, 401);
+
+    const registered = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "Owner@Example.test", password },
+    });
+    assert.equal(registered.statusCode, 201);
+    assert.ok(registered.headers["x-request-id"]);
+    assert.equal(registered.json<{ user: { email: string } }>().user.email, "owner@example.test");
+    assert.equal(JSON.stringify(registered.json()).includes("passwordHash"), false);
+    const setCookieHeader = registered.headers["set-cookie"];
+    assert.ok(setCookieHeader);
+    const cookieLines = Array.isArray(setCookieHeader)
+      ? setCookieHeader
+      : [setCookieHeader];
+    assert.ok(cookieLines.every((value) => /HttpOnly/i.test(value)));
+    assert.ok(cookieLines.every((value) => /SameSite=Lax/i.test(value)));
+
+    const user = await prisma.user.findUniqueOrThrow({
+      where: { email: "owner@example.test" },
+    });
+    assert.match(user.passwordHash, /^\$argon2id\$/);
+    assert.notEqual(user.passwordHash, password);
+
+    const duplicate = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "owner@example.test", password },
+    });
+    assert.equal(duplicate.statusCode, 409);
+
+    const ownerCookies = cookieHeader(
+      responseCookie(registered.headers, "novaedge_access"),
+      responseCookie(registered.headers, "novaedge_refresh"),
+    );
+    ownerCookieForCsrf = ownerCookies;
+    const currentUser = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { cookie: ownerCookies },
+    });
+    assert.equal(currentUser.statusCode, 200);
+    assert.equal(currentUser.json<{ user: { email: string } }>().user.email, "owner@example.test");
+    assert.equal(JSON.stringify(currentUser.json()).includes("passwordHash"), false);
+  });
+
+  await suite.test("login failures, refresh rotation, reuse detection and logout", async () => {
+    const invalidLogin = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "owner@example.test", password: "wrong-password" },
+    });
+    assert.equal(invalidLogin.statusCode, 401);
+
+    const login = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "owner@example.test", password },
+    });
+    assert.equal(login.statusCode, 200);
+    const oldRefreshCookie = responseCookie(login.headers, "novaedge_refresh");
+    const oldRefresh = oldRefreshCookie.slice("novaedge_refresh=".length);
+
+    const refresh = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/refresh",
+      headers: { origin, cookie: oldRefreshCookie },
+    });
+    assert.equal(refresh.statusCode, 200);
+    const newRefreshCookie = responseCookie(refresh.headers, "novaedge_refresh");
+    assert.notEqual(newRefreshCookie, oldRefreshCookie);
+
+    const replay = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/refresh",
+      headers: { origin, cookie: oldRefreshCookie },
+    });
+    assert.equal(replay.statusCode, 401);
+    const oldToken = await prisma.refreshToken.findUniqueOrThrow({
+      where: { tokenHash: digestToken(oldRefresh) },
+    });
+    const familyTokens = await prisma.refreshToken.findMany({
+      where: { familyId: oldToken.familyId },
+    });
+    assert.ok(familyTokens.every((token) => token.revokedAt !== null));
+
+    const loggedOut = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "owner@example.test", password },
+    });
+    const loggedOutAccess = responseCookie(loggedOut.headers, "novaedge_access");
+    const logoutCookie = cookieHeader(
+      loggedOutAccess,
+      responseCookie(loggedOut.headers, "novaedge_refresh"),
+    );
+    const logout = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/logout",
+      headers: { origin, cookie: logoutCookie },
+    });
+    assert.equal(logout.statusCode, 204);
+    const afterLogout = await app.inject({
+      method: "GET",
+      url: "/api/v1/auth/me",
+      headers: { cookie: loggedOutAccess },
+    });
+    assert.equal(afterLogout.statusCode, 401);
+  });
+
+  await suite.test("organization role checks, project isolation and API-key lifecycle", async (organizationSuite) => {
+    const owner = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "tenant-owner@example.test", password },
+    });
+    assert.equal(owner.statusCode, 201);
+    const ownerUser = owner.json<{ user: { id: string } }>().user;
+    const ownerCookie = cookieHeader(
+      responseCookie(owner.headers, "novaedge_access"),
+      responseCookie(owner.headers, "novaedge_refresh"),
+    );
+
+    const viewer = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "viewer@example.test", password },
+    });
+    assert.equal(viewer.statusCode, 201);
+    const viewerUser = viewer.json<{ user: { id: string } }>().user;
+    const viewerCookie = cookieHeader(
+      responseCookie(viewer.headers, "novaedge_access"),
+      responseCookie(viewer.headers, "novaedge_refresh"),
+    );
+    const outsider = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "outsider@example.test", password },
+    });
+    assert.equal(outsider.statusCode, 201);
+    const outsiderCookie = cookieHeader(
+      responseCookie(outsider.headers, "novaedge_access"),
+      responseCookie(outsider.headers, "novaedge_refresh"),
+    );
+    const ownerRecord = await prisma.user.findUniqueOrThrow({
+      where: { id: ownerUser.id },
+    });
+    const developerUser = await prisma.user.create({
+      data: {
+        email: "developer@example.test",
+        passwordHash: ownerRecord.passwordHash,
+      },
+    });
+    const adminUser = await prisma.user.create({
+      data: {
+        email: "admin@example.test",
+        passwordHash: ownerRecord.passwordHash,
+      },
+    });
+    const developerLogin = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "developer@example.test", password },
+    });
+    const developerCookie = cookieHeader(
+      responseCookie(developerLogin.headers, "novaedge_access"),
+      responseCookie(developerLogin.headers, "novaedge_refresh"),
+    );
+    const adminLogin = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "admin@example.test", password },
+    });
+    const adminCookie = cookieHeader(
+      responseCookie(adminLogin.headers, "novaedge_access"),
+      responseCookie(adminLogin.headers, "novaedge_refresh"),
+    );
+
+    const createdOrganization = await app.inject({
+      method: "POST",
+      url: "/api/v1/organizations",
+      headers: { origin, cookie: ownerCookie },
+      payload: { name: "NOVA test workspace", slug: "nova-test-workspace" },
+    });
+    assert.equal(createdOrganization.statusCode, 201);
+    const organizationId = createdOrganization.json<{ organization: { id: string } }>().organization.id;
+    await prisma.organizationMember.create({
+      data: { organizationId, userId: viewerUser.id, role: "VIEWER" },
+    });
+    await prisma.organizationMember.create({
+      data: { organizationId, userId: developerUser.id, role: "DEVELOPER" },
+    });
+    await prisma.organizationMember.create({
+      data: { organizationId, userId: adminUser.id, role: "ADMIN" },
+    });
+
+    const organizations = await app.inject({
+      method: "GET",
+      url: "/api/v1/organizations",
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(organizations.statusCode, 200);
+    assert.equal(
+      organizations.json<{ organizations: Array<{ id: string }> }>().organizations[0]?.id,
+      organizationId,
+    );
+    const organizationDetails = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${organizationId}`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(organizationDetails.statusCode, 200);
+    const members = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${organizationId}/members`,
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(members.statusCode, 200);
+    assert.equal(members.json<{ members: unknown[] }>().members.length, 4);
+
+    const viewerOrganizationUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/organizations/${organizationId}`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { name: "Unauthorized organization edit" },
+    });
+    assert.equal(viewerOrganizationUpdate.statusCode, 403);
+    const developerOrganizationUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/organizations/${organizationId}`,
+      headers: { origin, cookie: developerCookie },
+      payload: { name: "Unauthorized developer edit" },
+    });
+    assert.equal(developerOrganizationUpdate.statusCode, 403);
+    const adminOrganizationUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/organizations/${organizationId}`,
+      headers: { origin, cookie: adminCookie },
+      payload: { name: "NOVA test workspace updated" },
+    });
+    assert.equal(adminOrganizationUpdate.statusCode, 200);
+
+    const createdProject = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/projects`,
+      headers: { origin, cookie: ownerCookie },
+      payload: { name: "Test project", slug: "test-project" },
+    });
+    assert.equal(createdProject.statusCode, 201);
+    const projectId = createdProject.json<{ project: { id: string } }>().project.id;
+    const developerProject = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/projects`,
+      headers: { origin, cookie: developerCookie },
+      payload: { name: "Developer project", slug: "developer-project" },
+    });
+    assert.equal(developerProject.statusCode, 201);
+    const projectList = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${organizationId}/projects`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(projectList.statusCode, 200);
+    assert.equal(projectList.json<{ projects: unknown[] }>().projects.length, 2);
+
+    const viewerRead = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(viewerRead.statusCode, 200);
+    const viewerWrite = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { name: "Unauthorized edit" },
+    });
+    assert.equal(viewerWrite.statusCode, 403);
+    const developerWrite = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: developerCookie },
+      payload: { description: "Updated by an authorized developer" },
+    });
+    assert.equal(developerWrite.statusCode, 200);
+    const crossOrganizationRead = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { cookie: outsiderCookie },
+    });
+    assert.equal(crossOrganizationRead.statusCode, 404);
+
+    const createdKey = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { origin, cookie: ownerCookie },
+      payload: { name: "Read-only integration", scopes: ["projects:read"] },
+    });
+    assert.equal(createdKey.statusCode, 201);
+    const keyBody = createdKey.json<{
+      apiKey: { id: string; secret: string };
+    }>().apiKey;
+    assert.match(keyBody.secret, /^nx_live_[0-9a-f-]{36}\.[A-Za-z0-9_-]{43}$/);
+    const persistedKey = await prisma.apiKey.findUniqueOrThrow({
+      where: { id: keyBody.id },
+    });
+    assert.equal(persistedKey.keyHash, digestToken(keyBody.secret.split(".")[1] ?? ""));
+    assert.equal(JSON.stringify(persistedKey).includes(keyBody.secret), false);
+
+    const keyRead = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { authorization: `Bearer ${keyBody.secret}` },
+    });
+    assert.equal(keyRead.statusCode, 200);
+
+    const keyList = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(keyList.statusCode, 200);
+    assert.equal(JSON.stringify(keyList.json()).includes(keyBody.secret), false);
+    assert.equal(JSON.stringify(keyList.json()).includes(persistedKey.keyHash), false);
+
+    const viewerKeyCreate = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { name: "Not allowed", scopes: ["projects:read"] },
+    });
+    assert.equal(viewerKeyCreate.statusCode, 403);
+
+    const unsupportedScope = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { origin, cookie: ownerCookie },
+      payload: { name: "Unsupported scope", scopes: ["projects:write"] },
+    });
+    assert.equal(unsupportedScope.statusCode, 400);
+
+    const invalidExpiry = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { origin, cookie: ownerCookie },
+      payload: {
+        name: "Already expired",
+        scopes: ["projects:read"],
+        expiresAt: new Date(Date.now() - 1_000).toISOString(),
+      },
+    });
+    assert.equal(invalidExpiry.statusCode, 400);
+
+    const expiringKeyResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/api-keys`,
+      headers: { origin, cookie: ownerCookie },
+      payload: {
+        name: "Expiring read-only key",
+        scopes: ["projects:read"],
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1_000).toISOString(),
+      },
+    });
+    assert.equal(expiringKeyResponse.statusCode, 201);
+    const expiringKey = expiringKeyResponse.json<{
+      apiKey: { id: string; secret: string };
+    }>().apiKey;
+    await prisma.apiKey.update({
+      where: { id: expiringKey.id },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const expiredKeyUse = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { authorization: `Bearer ${expiringKey.secret}` },
+    });
+    assert.equal(expiredKeyUse.statusCode, 401);
+
+    const revoke = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/api-keys/${keyBody.id}`,
+      headers: { origin, cookie: ownerCookie },
+    });
+    assert.equal(revoke.statusCode, 204);
+    const revokedKeyUse = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { authorization: `Bearer ${keyBody.secret}` },
+    });
+    assert.equal(revokedKeyUse.statusCode, 401);
+
+    const archived = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: ownerCookie },
+    });
+    assert.equal(archived.statusCode, 204);
+    const archivedProjectRead = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(archivedProjectRead.statusCode, 404);
+
+    const auditRows = await prisma.auditLog.findMany();
+    assert.ok(auditRows.length > 0);
+    assert.equal(
+      JSON.stringify(auditRows).includes(password),
+      false,
+    );
+    assert.equal(
+      JSON.stringify(auditRows).includes("tenant-owner@example.test"),
+      false,
+    );
+    assert.equal(ownerUser.id.length, 36);
+    await organizationSuite.test("DNS zone, record, import/export, history and tenant controls", async () => {
+      const dnsProjectResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/projects`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "DNS project", slug: "dns-project" },
+      });
+      assert.equal(dnsProjectResponse.statusCode, 201);
+      const dnsProjectId = dnsProjectResponse.json<{
+        project: { id: string };
+      }>().project.id;
+
+      const otherOrganizationResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations",
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "Other workspace", slug: "other-workspace" },
+      });
+      assert.equal(otherOrganizationResponse.statusCode, 201);
+      const otherOrganizationId = otherOrganizationResponse.json<{
+        organization: { id: string };
+      }>().organization.id;
+      const otherProjectResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${otherOrganizationId}/projects`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "Other project", slug: "other-project" },
+      });
+      assert.equal(otherProjectResponse.statusCode, 201);
+      const otherProjectId = otherProjectResponse.json<{
+        project: { id: string };
+      }>().project.id;
+
+      const crossOrganizationProject = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          organizationId,
+          projectId: otherProjectId,
+          domain: "invalid-project.example.test",
+        },
+      });
+      assert.equal(crossOrganizationProject.statusCode, 404);
+
+      const createdZone = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          organizationId,
+          projectId: dnsProjectId,
+          domain: "Example.Test.",
+        },
+      });
+      assert.equal(createdZone.statusCode, 201, createdZone.body);
+      const zone = createdZone.json<{
+        zone: { id: string; domain: string; status: string };
+      }>().zone;
+      assert.equal(zone.domain, "example.test");
+      assert.equal(zone.status, "PENDING");
+
+      const duplicateZone = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "example.test" },
+      });
+      assert.equal(duplicateZone.statusCode, 409);
+
+      const viewerZoneCreate = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: viewerCookie },
+        payload: { organizationId, domain: "viewer.example.test" },
+      });
+      assert.equal(viewerZoneCreate.statusCode, 403);
+      const developerZoneCreate = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: developerCookie },
+        payload: { organizationId, domain: "developer.example.test" },
+      });
+      assert.equal(developerZoneCreate.statusCode, 403);
+
+      const outsiderZoneRead = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${zone.id}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderZoneRead.statusCode, 404);
+      const outsiderZoneList = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderZoneList.statusCode, 404);
+
+      const changedZone = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/zones/${zone.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { defaultTtl: 600, projectId: dnsProjectId },
+      });
+      assert.equal(changedZone.statusCode, 200);
+      const viewerZoneUpdate = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/zones/${zone.id}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { defaultTtl: 300 },
+      });
+      assert.equal(viewerZoneUpdate.statusCode, 403);
+
+      const zoneList = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones?organizationId=${organizationId}&status=PENDING&search=example`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(zoneList.statusCode, 200);
+      assert.equal(zoneList.json<{ zones: unknown[] }>().zones.length, 1);
+      const overview = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/overview?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(overview.statusCode, 200);
+
+      const invalidA = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "@", type: "A", content: "999.1.1.1" },
+      });
+      assert.equal(invalidA.statusCode, 400);
+      const invalidAaaa = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "bad-v6", type: "AAAA", content: "2001:db8::xyz" },
+      });
+      assert.equal(invalidAaaa.statusCode, 400);
+      const invalidTtl = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "bad-ttl", type: "A", content: "192.0.2.1", ttl: -1 },
+      });
+      assert.equal(invalidTtl.statusCode, 400);
+      const invalidMx = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "@", type: "MX", content: "mail.example.test" },
+      });
+      assert.equal(invalidMx.statusCode, 400);
+      const apexCname = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "@", type: "CNAME", content: "edge.example.net" },
+      });
+      assert.equal(apexCname.statusCode, 400);
+
+      const recordInputs = [
+        { name: "@", type: "A", content: "192.0.2.1" },
+        { name: "v6", type: "AAAA", content: "2001:db8::1" },
+        { name: "alias", type: "CNAME", content: "edge.example.net." },
+        { name: "@", type: "MX", content: "mail.example.net", priority: 10 },
+        { name: "@", type: "TXT", content: "  preserve spaces  " },
+        { name: "@", type: "NS", content: "ns1.example.net." },
+        {
+          name: "_sip._tcp",
+          type: "SRV",
+          content: "sip.example.net.",
+          priority: 10,
+          weight: 5,
+          port: 5060,
+        },
+        {
+          name: "@",
+          type: "CAA",
+          content: "letsencrypt.org",
+          caaFlags: 0,
+          caaTag: "issue",
+        },
+        { name: "4", type: "PTR", content: "host.example.net." },
+        { name: "www", type: "A", content: "192.0.2.2" },
+      ] as const;
+      const createdRecords: Array<{ id: string; name: string; type: string }> = [];
+      for (const payload of recordInputs) {
+        const response = await app.inject({
+          method: "POST",
+          url: `/api/v1/dns/zones/${zone.id}/records`,
+          headers: { origin, cookie: developerCookie },
+          payload,
+        });
+        assert.equal(response.statusCode, 201, `${payload.type}: ${response.body}`);
+        createdRecords.push(
+          response.json<{
+            record: { id: string; name: string; type: string };
+          }>().record,
+        );
+      }
+      const viewerRecordWrite = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { name: "viewer", type: "A", content: "192.0.2.44" },
+      });
+      assert.equal(viewerRecordWrite.statusCode, 403);
+      const duplicateRecord = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "@", type: "A", content: "192.0.2.1" },
+      });
+      assert.equal(duplicateRecord.statusCode, 409);
+      const cnameConflict = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/records`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "www", type: "CNAME", content: "edge.example.net." },
+      });
+      assert.equal(cnameConflict.statusCode, 409);
+
+      const updatedRecord = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/records/${createdRecords[0]?.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { content: "192.0.2.5" },
+      });
+      assert.equal(updatedRecord.statusCode, 200);
+      const recordRead = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/records/${createdRecords[0]?.id}`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(recordRead.statusCode, 200);
+      const recordList = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${zone.id}/records?type=AAAA&search=v6`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(recordList.statusCode, 200);
+      assert.equal(recordList.json<{ records: unknown[] }>().records.length, 1);
+      const deletedRecord = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/dns/records/${createdRecords.at(-1)?.id}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(deletedRecord.statusCode, 204);
+
+      const importZoneResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "import.example.test" },
+      });
+      assert.equal(importZoneResponse.statusCode, 201);
+      const importZoneId = importZoneResponse.json<{
+        zone: { id: string };
+      }>().zone.id;
+      const zoneFile = [
+        "$ORIGIN import.example.test.",
+        "$TTL 3600",
+        "@ IN SOA ns1.import.example.test. hostmaster.import.example.test. (",
+        "  2026010101",
+        "  7200",
+        "  3600",
+        "  1209600",
+        "  300",
+        ")",
+        "@ IN NS ns1.import.example.test.",
+        "@ IN A 192.0.2.10",
+        "_acme-challenge IN TXT \"hello \" \"world\"",
+        "@ IN CAA 0 issue \"letsencrypt.org\"",
+      ].join("\n");
+      const importPreview = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/import`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { zoneFile },
+      });
+      assert.equal(importPreview.statusCode, 200, importPreview.body);
+      assert.equal(importPreview.json<{ valid: boolean; applied: boolean }>().valid, true);
+      assert.equal(importPreview.json<{ applied: boolean }>().applied, false);
+      assert.equal(
+        await prisma.dnsRecord.count({ where: { zoneId: importZoneId } }),
+        0,
+      );
+      const importApplied = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/import`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { zoneFile, apply: true },
+      });
+      assert.equal(importApplied.statusCode, 201, importApplied.body);
+      assert.equal(importApplied.json<{ importedRecords: number }>().importedRecords, 4);
+      assert.equal(
+        await prisma.dnsRecord.count({ where: { zoneId: importZoneId } }),
+        4,
+      );
+      assert.equal(
+        await prisma.dnsZoneSoa.count({ where: { zoneId: importZoneId } }),
+        1,
+      );
+      const exportResponse = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/export`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(exportResponse.statusCode, 200);
+      assert.match(exportResponse.body, /\$ORIGIN import\.example\.test\./);
+      assert.match(exportResponse.body, /"hello world"/);
+
+      const invalidImport = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/import`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          apply: true,
+          zoneFile: zoneFile.replace("@ IN A 192.0.2.10", "@ IN A 999.0.2.10"),
+        },
+      });
+      assert.equal(invalidImport.statusCode, 422);
+      assert.equal(invalidImport.json<{ applied: boolean }>().applied, false);
+      assert.equal(
+        await prisma.dnsRecord.count({ where: { zoneId: importZoneId } }),
+        4,
+      );
+
+      const history = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/history`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(history.statusCode, 200);
+      assert.ok(
+        history.json<{ history: Array<{ operation: string }> }>().history.some(
+          (entry) => entry.operation === "dns.records.imported",
+        ),
+      );
+      const storedHistory = await prisma.dnsChangeLog.findMany({
+        where: { zoneIdSnapshot: importZoneId },
+      });
+      assert.ok(storedHistory.some((entry) => entry.requestId === importApplied.headers["x-request-id"]));
+
+      const activation = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/activate`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(activation.statusCode, 503);
+      assert.equal(
+        (await prisma.dnsZone.findUniqueOrThrow({ where: { id: zone.id } })).status,
+        "PENDING",
+      );
+      const paused = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${zone.id}/pause`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(paused.statusCode, 200);
+      assert.equal(
+        paused.json<{ authoritativeDns: string }>().authoritativeDns,
+        "not_configured",
+      );
+      const pausedState = await prisma.dnsZone.findUniqueOrThrow({
+        where: { id: zone.id },
+      });
+      assert.equal(pausedState.status, "PAUSED");
+
+      const deletedZone = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/dns/zones/${zone.id}`,
+        headers: { origin, cookie: viewerCookie },
+      });
+      assert.equal(deletedZone.statusCode, 403);
+      const ownerDeletedZone = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/dns/zones/${zone.id}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(ownerDeletedZone.statusCode, 204);
+      const retainedHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${zone.id}/history`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(retainedHistory.statusCode, 200);
+      assert.ok(
+        retainedHistory.json<{ history: unknown[] }>().history.length > 0,
+      );
+
+      const ipLookup = await app.inject({
+        method: "GET",
+        url: "/api/v1/dns/diagnostics/lookup?domain=127.0.0.1&type=A",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(ipLookup.statusCode, 400);
+      const resolverOverride = await app.inject({
+        method: "GET",
+        url: "/api/v1/dns/diagnostics/lookup?domain=example.test&type=A&resolver=127.0.0.1",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(resolverOverride.statusCode, 400);
+      await prisma.rateLimitBucket.deleteMany();
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        const lookup = await app.inject({
+          method: "GET",
+          url: "/api/v1/dns/diagnostics/lookup?domain=example.test&type=A",
+          headers: { cookie: ownerCookie },
+        });
+        assert.equal(lookup.statusCode, 200, lookup.body);
+        assert.equal(
+          lookup.json<{ lookup: { resolverUsed: string } }>().lookup.resolverUsed,
+          "127.0.0.1",
+        );
+      }
+      const lookupRateLimited = await app.inject({
+        method: "GET",
+        url: "/api/v1/dns/diagnostics/lookup?domain=example.test&type=A",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(lookupRateLimited.statusCode, 429);
+
+      await prisma.dnsZone.update({
+        where: { id: importZoneId },
+        data: { status: "ACTIVE" },
+      });
+      const authoritativeReload = await app.inject({
+        method: "POST",
+        url: "/api/v1/authoritative/reload",
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(authoritativeReload.statusCode, 200);
+      assert.ok(
+        authoritativeReload.json<{ reload: { loaded: number } }>().reload.loaded >= 1,
+      );
+      const authoritativeStatus = await app.inject({
+        method: "GET",
+        url: "/api/v1/authoritative/status",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(authoritativeStatus.statusCode, 200);
+      assert.equal(
+        authoritativeStatus.json<{ authoritative: { publicOperational: boolean } }>()
+          .authoritative.publicOperational,
+        false,
+      );
+      const unauthorizedTransfer = await app.inject({
+        method: "POST",
+        url: "/api/v1/authoritative/transfers/simulate",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          type: "AXFR",
+          primarySerial: 2026112701,
+          secondarySerial: 2026112601,
+          authorized: false,
+        },
+      });
+      assert.equal(unauthorizedTransfer.statusCode, 200);
+      assert.equal(
+        unauthorizedTransfer.json<{ transfer: { allowed: boolean } }>().transfer.allowed,
+        false,
+      );
+      const dnssecEnable = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/enable`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(dnssecEnable.statusCode, 200);
+      const dnssecKeys = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/keys`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(dnssecKeys.statusCode, 201, dnssecKeys.body);
+      assert.equal(
+        dnssecKeys.json<{ privateKeysReturned: boolean }>().privateKeysReturned,
+        false,
+      );
+      assert.equal(
+        dnssecKeys.json<{ keys: unknown[] }>().keys.length,
+        2,
+      );
+      const dnssecSign = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/sign`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(dnssecSign.statusCode, 200, dnssecSign.body);
+      assert.equal(
+        dnssecSign.json<{ signing: { status: string; publicOperational: boolean } }>()
+          .signing.status,
+        "VALID",
+      );
+      assert.equal(
+        dnssecSign.json<{ signing: { active: boolean } }>().signing.active,
+        true,
+      );
+      assert.equal(
+        dnssecSign.json<{ signing: { publicOperational: boolean } }>()
+          .signing.publicOperational,
+        false,
+      );
+      const dnssecStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(dnssecStatus.statusCode, 200);
+      assert.ok(
+        dnssecStatus.json<{ dnssec: { ds: unknown[] } }>().dnssec.ds.length >= 1,
+      );
+      const dnssecValidate = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/validate`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(dnssecValidate.statusCode, 200);
+      assert.equal(
+        dnssecValidate.json<{ validation: { publicOperational: boolean } }>()
+          .validation.publicOperational,
+        false,
+      );
+      const restoredSignedBaseline = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/sign`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(restoredSignedBaseline.statusCode, 200, restoredSignedBaseline.body);
+      assert.equal(
+        restoredSignedBaseline.json<{ signing: { active: boolean } }>()
+          .signing.active,
+        true,
+      );
+      const snapshotStateBeforeFailure =
+        await prisma.dnssecState.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        });
+      const activeSnapshotRowsBeforeFailure =
+        await prisma.dnssecSignature.findMany({
+          where: {
+            zoneId: importZoneId,
+            sourceHash: snapshotStateBeforeFailure.signedSourceHash,
+          },
+          orderBy: [{ ownerName: "asc" }, { typeCovered: "asc" }, { keyTag: "asc" }],
+        });
+      const signingOwner = await prisma.user.findUniqueOrThrow({
+        where: { email: "owner@example.test" },
+        select: { id: true },
+      });
+      await prisma.dnssecSigningJob.upsert({
+        where: { zoneId: importZoneId },
+        create: {
+          zoneId: importZoneId,
+          requestedById: signingOwner.id,
+          requestId: "m7.4-snapshot-construction",
+          status: "PENDING",
+          phase: "SIGN_CURRENT_KEYS",
+        },
+        update: {
+          requestedById: signingOwner.id,
+          requestId: "m7.4-snapshot-construction",
+          status: "PENDING",
+          phase: "SIGN_CURRENT_KEYS",
+          attempts: 0,
+          availableAt: new Date(),
+          leaseUntil: null,
+          lastError: null,
+        },
+      });
+      const snapshotFailure = injectSnapshotConstructionFailure(app.prisma, 2);
+      try {
+        await runDnssecSigningJobs(app, 1, 4);
+      } finally {
+        snapshotFailure.restore();
+      }
+      const failedSnapshotJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(snapshotFailure.writes(), 2);
+      assert.equal(failedSnapshotJob.status, "RETRY_SCHEDULED");
+      assert.equal(failedSnapshotJob.attempts, 1);
+      assert.match(failedSnapshotJob.lastError ?? "", /internal server error/i);
+      const snapshotStateAfterFailure =
+        await prisma.dnssecState.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        });
+      assert.equal(snapshotStateAfterFailure.status, "VALID");
+      assert.equal(
+        snapshotStateAfterFailure.signedSourceHash,
+        snapshotStateBeforeFailure.signedSourceHash,
+      );
+      assert.equal(
+        snapshotStateAfterFailure.signedSerial,
+        snapshotStateBeforeFailure.signedSerial,
+      );
+      assert.deepEqual(
+        await prisma.dnssecSignature.findMany({
+          where: {
+            zoneId: importZoneId,
+            sourceHash: snapshotStateBeforeFailure.signedSourceHash,
+          },
+          orderBy: [{ ownerName: "asc" }, { typeCovered: "asc" }, { keyTag: "asc" }],
+        }),
+        activeSnapshotRowsBeforeFailure,
+      );
+      assert.equal(
+        app.authoritativeZoneManager.query(
+          "import.example.test",
+          "A",
+          true,
+        ).rcode,
+        "NOERROR",
+      );
+      const snapshotFailureKsk = await prisma.dnssecKey.findFirstOrThrow({
+        where: { zoneId: importZoneId, role: "KSK", status: "ACTIVE" },
+      });
+      const snapshotFailureZsk = await prisma.dnssecKey.findFirstOrThrow({
+        where: { zoneId: importZoneId, role: "ZSK", status: "ACTIVE" },
+      });
+      const previousSnapshotValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: snapshotFailureKsk,
+        expectedDnskeyCount: 2,
+        expectedASignatureCount: 1,
+        expectedASignatureKeyTags: [snapshotFailureZsk.keyTag],
+      });
+      assert.ok(previousSnapshotValidation, "BIND delv is required for snapshot failure evidence");
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { availableAt: new Date(Date.now() - 1) },
+      });
+      await runDnssecSigningJobs(app, 1, 4);
+      const recoveredSnapshotJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(recoveredSnapshotJob.status, "SUCCEEDED");
+      const recoveredSnapshotRows = await prisma.dnssecSignature.findMany({
+        where: {
+          zoneId: importZoneId,
+          sourceHash: snapshotStateBeforeFailure.signedSourceHash,
+        },
+      });
+      assert.equal(recoveredSnapshotRows.length, activeSnapshotRowsBeforeFailure.length);
+      assert.equal(
+        recoveredSnapshotRows.some((row) =>
+          activeSnapshotRowsBeforeFailure.some((previous) => previous.id === row.id)
+        ),
+        false,
+      );
+      const recoveredSnapshotValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: snapshotFailureKsk,
+        expectedDnskeyCount: 2,
+        expectedASignatureCount: 1,
+        expectedASignatureKeyTags: [snapshotFailureZsk.keyTag],
+      });
+      assert.ok(recoveredSnapshotValidation, "BIND delv is required for recovered snapshot evidence");
+      const failureTestRecord = await prisma.dnsRecord.findFirstOrThrow({
+        where: { zoneId: importZoneId, type: "A" },
+      });
+      const serialBeforeFailureTests = (
+        await prisma.dnssecState.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        })
+      ).signedSerial;
+      const failureTestMutation = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/records/${failureTestRecord.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { content: "192.0.2.14" },
+      });
+      assert.equal(failureTestMutation.statusCode, 200);
+      const activeZsk = await prisma.dnssecKey.findFirstOrThrow({
+        where: {
+          zoneId: importZoneId,
+          role: "ZSK",
+          status: "ACTIVE",
+        },
+      });
+      const originalEncryptedPrivateKey = activeZsk.privateKeyEncrypted;
+      const originalKeyStatus = activeZsk.status;
+      const restoreReloadAll =
+        app.authoritativeZoneManager.reloadAll.bind(
+          app.authoritativeZoneManager,
+        );
+      try {
+        await prisma.dnssecKey.update({
+          where: { id: activeZsk.id },
+          data: { status: "RETIRED" },
+        });
+        await runDnssecSigningJobs(app, 2, 3);
+        let failedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        });
+        assert.equal(failedSigning.status, "RETRY_SCHEDULED");
+        assert.equal(failedSigning.attempts, 1);
+        assert.ok(failedSigning.lastError);
+
+        await prisma.dnssecKey.update({
+          where: { id: activeZsk.id },
+          data: {
+            status: originalKeyStatus,
+            privateKeyEncrypted: Buffer.from("corrupted-key").toString("base64"),
+          },
+        });
+        await prisma.dnssecSigningJob.update({
+          where: { zoneId: importZoneId },
+          data: { availableAt: new Date(Date.now() - 1) },
+        });
+        await runDnssecSigningJobs(app, 2, 3);
+        failedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        });
+        assert.equal(failedSigning.status, "RETRY_SCHEDULED");
+        assert.equal(failedSigning.attempts, 2);
+        assert.ok(failedSigning.lastError);
+
+        await prisma.dnssecKey.update({
+          where: { id: activeZsk.id },
+          data: { privateKeyEncrypted: originalEncryptedPrivateKey },
+        });
+        app.authoritativeZoneManager.reloadAll = async () => ({
+          loaded: 0,
+          failed: 1,
+          failedZones: [{
+            domain: "import.example.test",
+            reason: "Injected activation failure",
+          }],
+        });
+        await prisma.dnssecSigningJob.update({
+          where: { zoneId: importZoneId },
+          data: { availableAt: new Date(Date.now() - 1) },
+        });
+        await runDnssecSigningJobs(app, 2, 3);
+        failedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        });
+        assert.equal(failedSigning.status, "FAILED");
+        assert.equal(failedSigning.attempts, 3);
+        assert.ok(failedSigning.lastError);
+        assert.equal(
+          app.authoritativeZoneManager.query(
+            "import.example.test",
+            "A",
+            true,
+          ).rcode,
+          "SERVFAIL",
+        );
+      } finally {
+        app.authoritativeZoneManager.reloadAll = restoreReloadAll;
+        await prisma.dnssecKey.update({
+          where: { id: activeZsk.id },
+          data: {
+            status: originalKeyStatus,
+            privateKeyEncrypted: originalEncryptedPrivateKey,
+          },
+        });
+      }
+      const recoveredMutation = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/records/${failureTestRecord.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { content: "192.0.2.15" },
+      });
+      assert.equal(recoveredMutation.statusCode, 200);
+      const requeuedAfterFailure = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(requeuedAfterFailure.status, "PENDING");
+      assert.equal(requeuedAfterFailure.attempts, 0);
+      await runDnssecSigningJobs(app, 2, 3);
+      const recoveredSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(recoveredSigning.status, "SUCCEEDED");
+      assert.ok(
+        (await prisma.dnssecState.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        })).signedSerial > serialBeforeFailureTests,
+      );
+      assert.equal(
+        app.authoritativeZoneManager.getZone("import.example.test")?.records
+          .some((record) => record.type === "A" && record.content === "192.0.2.15"),
+        true,
+      );
+      const dnssecRollover = await app.inject({
+        method: "POST",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec/rollover`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(dnssecRollover.statusCode, 200, dnssecRollover.body);
+      assert.equal(
+        dnssecRollover.json<{ rollover: { privateKeysReturned: boolean } }>()
+          .rollover.privateKeysReturned,
+        false,
+      );
+      const oldRolloverZsk = await prisma.dnssecKey.findFirstOrThrow({
+        where: { zoneId: importZoneId, role: "ZSK", status: "ROLLOVER" },
+      });
+      const replacementZsk = await prisma.dnssecKey.findFirstOrThrow({
+        where: { zoneId: importZoneId, role: "ZSK", status: "ACTIVE" },
+      });
+      const replacementEncryptedKey = replacementZsk.privateKeyEncrypted;
+      await prisma.dnssecKey.update({
+        where: { id: replacementZsk.id },
+        data: { privateKeyEncrypted: Buffer.from("broken-rollover-key").toString("base64") },
+      });
+      await runDnssecSigningJobs(app, 2, 4);
+      let rolloverJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(rolloverJob.status, "RETRY_SCHEDULED");
+      assert.ok(rolloverJob.lastError);
+      assert.equal(
+        app.authoritativeZoneManager.query("import.example.test", "A", true).rcode,
+        "NOERROR",
+      );
+      const failedRolloverApiStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        failedRolloverApiStatus.json<{
+          dnssec: { signatureStatus: string };
+        }>().dnssec.signatureStatus,
+        "SIGNING_RETRY",
+      );
+
+      await prisma.dnssecKey.update({
+        where: { id: replacementZsk.id },
+        data: { privateKeyEncrypted: replacementEncryptedKey },
+      });
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { availableAt: new Date(Date.now() - 1) },
+      });
+      const localWorkerOptions = {
+        databaseUrl: config.databaseUrl,
+        jwtSecret: config.jwtSecret,
+        dnssecMasterKey: testDnssecMasterKey,
+      } as const;
+      const workerBeforeCrash = startLocalSigningWorker({
+        ...localWorkerOptions,
+        pauseAtFirstSign: true,
+      });
+      try {
+        await waitForSigningToStart(workerBeforeCrash);
+        const signingBeforeCrash =
+          await prisma.dnssecSigningJob.findUniqueOrThrow({
+            where: { zoneId: importZoneId },
+          });
+        assert.equal(signingBeforeCrash.status, "RUNNING");
+        assert.equal(signingBeforeCrash.phase, "SIGN_CURRENT_KEYS");
+        assert.equal(signingBeforeCrash.attempts, 2);
+        assert.ok(signingBeforeCrash.leaseUntil!.getTime() > Date.now());
+        await killLocalSigningWorkerAbruptly(workerBeforeCrash.child);
+      } finally {
+        if (
+          workerBeforeCrash.child.exitCode === null &&
+          workerBeforeCrash.child.signalCode === null
+        ) {
+          await killLocalSigningWorkerAbruptly(workerBeforeCrash.child);
+        }
+      }
+      let interruptedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(interruptedSigning.status, "RUNNING");
+      assert.equal(interruptedSigning.attempts, 2);
+      assert.ok(interruptedSigning.leaseUntil!.getTime() > Date.now());
+      assert.equal(interruptedSigning.lastError, null);
+      const unmodifiedSnapshotRows = await prisma.dnssecSignature.findMany({
+        where: {
+          zoneId: importZoneId,
+          sourceHash: (
+            await prisma.dnssecState.findUniqueOrThrow({
+              where: { zoneId: importZoneId },
+            })
+          ).signedSourceHash,
+        },
+      });
+      assert.ok(unmodifiedSnapshotRows.length > 0);
+      const beforeCrashValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: await prisma.dnssecKey.findFirstOrThrow({
+          where: { zoneId: importZoneId, role: "KSK", status: "ACTIVE" },
+        }),
+        expectedDnskeyCount: 2,
+        expectedASignatureCount: 1,
+        expectedASignatureKeyTags: [oldRolloverZsk.keyTag],
+      });
+      assert.ok(beforeCrashValidation, "BIND delv is required for crash-state evidence");
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { leaseUntil: new Date(Date.now() - 1) },
+      });
+      const recoveryWorkers = [
+        startLocalSigningWorker(localWorkerOptions),
+        startLocalSigningWorker(localWorkerOptions),
+      ];
+      const recoveryWorker = {
+        child: recoveryWorkers[0]!.child,
+        output: () => recoveryWorkers.map((worker) => worker.output()).join("\n"),
+      };
+      try {
+        await waitForSigningJobStatus(
+          prisma,
+          importZoneId,
+          "WAITING_ROLLOVER",
+          recoveryWorker,
+        );
+      } finally {
+        await Promise.all(
+          recoveryWorkers.map((worker) =>
+            stopLocalSigningWorker(worker.child)
+          ),
+        );
+      }
+      interruptedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(interruptedSigning.status, "WAITING_ROLLOVER");
+      assert.equal(interruptedSigning.attempts, 3);
+      const dualSnapshotReload = await app.authoritativeZoneManager.reloadAll();
+      assert.equal(dualSnapshotReload.failed, 0);
+      rolloverJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(rolloverJob.status, "WAITING_ROLLOVER");
+      assert.equal(rolloverJob.phase, "RETIRE_ROLLOVER_KEYS");
+      const rolloverDnskeyResponse = app.authoritativeZoneManager.query(
+        "import.example.test",
+        "DNSKEY",
+        true,
+      );
+      assert.equal(
+        rolloverDnskeyResponse.answers.filter((answer) => answer.type === "DNSKEY").length,
+        3,
+      );
+      const rolloverAResponse = app.authoritativeZoneManager.query(
+        "import.example.test",
+        "A",
+        true,
+      );
+      assert.equal(
+        rolloverAResponse.answers.filter(
+          (answer) => answer.type === "RRSIG" && answer.data.typeCovered === "A",
+        ).length,
+        2,
+      );
+      const rolloverState = await prisma.dnssecState.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.ok(rolloverState.kskId);
+      const rolloverKsk = await prisma.dnssecKey.findUniqueOrThrow({
+        where: { id: rolloverState.kskId },
+      });
+      const dualRolloverValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: rolloverKsk,
+        expectedDnskeyCount: 3,
+        expectedASignatureCount: 2,
+        expectedASignatureKeyTags: [oldRolloverZsk.keyTag, replacementZsk.keyTag],
+      });
+      assert.ok(
+        dualRolloverValidation,
+        "BIND delv is required to validate the recovered dual snapshot",
+      );
+      if (dualRolloverValidation) {
+        suite.diagnostic(
+          `DB-worker dual rollover snapshot: ${dualRolloverValidation.trim().slice(-1_200)}`,
+        );
+      } else {
+        suite.diagnostic("DB-worker dual rollover BIND validation NOT RUN: delv unavailable");
+      }
+      const dualRolloverApiStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      const dualRolloverStatus = dualRolloverApiStatus.json<{
+        dnssec: {
+          signatureStatus: string;
+          signedSnapshotActive: boolean;
+          signingJob: { status: string } | null;
+          keys: Array<{ id: string; status: string }>;
+        };
+      }>().dnssec;
+      assert.equal(dualRolloverStatus.signatureStatus, "ROLLOVER_WAIT");
+      assert.equal(dualRolloverStatus.signedSnapshotActive, true);
+      assert.equal(dualRolloverStatus.signingJob?.status, "WAITING_ROLLOVER");
+      assert.equal(
+        dualRolloverStatus.keys.find((key) => key.id === oldRolloverZsk.id)?.status,
+        "ROLLOVER",
+      );
+      assert.equal(
+        dualRolloverStatus.keys.find((key) => key.id === replacementZsk.id)?.status,
+        "ACTIVE",
+      );
+      const reloadedDnssecZone =
+        app.authoritativeZoneManager.getZone(
+          (await prisma.dnsZone.findUniqueOrThrow({
+            where: { id: importZoneId },
+          })).domain,
+        );
+      assert.equal(reloadedDnssecZone?.dnssecEnabled, true);
+      const importedARecord = await prisma.dnsRecord.findFirstOrThrow({
+        where: { zoneId: importZoneId, type: "A" },
+      });
+      const signedSerialBeforeRace = (
+        await prisma.dnssecState.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        })
+      ).signedSerial;
+      const startSigningMutation = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/dns/records/${importedARecord.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { content: "192.0.2.11" },
+      });
+      assert.equal(startSigningMutation.statusCode, 200);
+      assert.equal(
+        (await prisma.dnssecSigningJob.findUniqueOrThrow({
+          where: { zoneId: importZoneId },
+        })).status,
+        "PENDING",
+      );
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: {
+          status: "RUNNING",
+          leaseUntil: new Date(Date.now() - 1),
+        },
+      });
+      const originalReloadAll =
+        app.authoritativeZoneManager.reloadAll.bind(
+          app.authoritativeZoneManager,
+        );
+      let signalActivationReady!: () => void;
+      let releaseActivation!: () => void;
+      const activationReady = new Promise<void>((resolve) => {
+        signalActivationReady = resolve;
+      });
+      const activationGate = new Promise<void>((resolve) => {
+        releaseActivation = resolve;
+      });
+      let pauseNextActivation = true;
+      app.authoritativeZoneManager.reloadAll = async () => {
+        if (pauseNextActivation) {
+          pauseNextActivation = false;
+          signalActivationReady();
+          await activationGate;
+        }
+        return originalReloadAll();
+      };
+      const staleSigningWorker = runDnssecSigningJobs(app, 2, 4);
+      const reachedActivation = await Promise.race([
+        activationReady.then(() => true),
+        staleSigningWorker.then(() => false),
+      ]);
+      assert.equal(
+        reachedActivation,
+        true,
+        `Signing worker finished before activation: ${
+          (await prisma.dnssecSigningJob.findUniqueOrThrow({
+            where: { zoneId: importZoneId },
+          })).status
+        }`,
+      );
+      const claimedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(claimedSigning.status, "RUNNING");
+      assert.equal(claimedSigning.attempts, 1);
+      const expiringLease = new Date(Date.now() + 100);
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { leaseUntil: expiringLease },
+      });
+      const stopLeaseRenewal = startDnssecSigningLeaseRenewal(
+        app,
+        claimedSigning.id,
+        claimedSigning.attempts,
+        3_000,
+      );
+      await new Promise((resolve) => setTimeout(resolve, 1_100));
+      stopLeaseRenewal();
+      const renewedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.ok(renewedSigning.leaseUntil!.getTime() > expiringLease.getTime() + 1_000);
+      const simultaneousMutations = await Promise.all([
+        app.inject({
+          method: "PATCH",
+          url: `/api/v1/dns/records/${importedARecord.id}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: { content: "192.0.2.12" },
+        }),
+        app.inject({
+          method: "PATCH",
+          url: `/api/v1/dns/records/${importedARecord.id}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: { content: "192.0.2.13" },
+        }),
+      ]).finally(releaseActivation);
+      assert.deepEqual(
+        simultaneousMutations.map((response) => response.statusCode),
+        [200, 200],
+      );
+      assert.equal(
+        app.authoritativeZoneManager.query(
+          "import.example.test",
+          "A",
+          true,
+        ).rcode,
+        "SERVFAIL",
+      );
+      await staleSigningWorker;
+      app.authoritativeZoneManager.reloadAll = originalReloadAll;
+      const supersededSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(supersededSigning.status, "PENDING");
+      assert.equal(supersededSigning.attempts, 0);
+      const queuedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(queuedSigning.status, "PENDING");
+      const latestRecord = await prisma.dnsRecord.findUniqueOrThrow({
+        where: { id: importedARecord.id },
+      });
+      assert.ok(["192.0.2.12", "192.0.2.13"].includes(latestRecord.content));
+      await Promise.all([
+        runDnssecSigningJobs(app, 2, 4),
+        runDnssecSigningJobs(app, 2, 4),
+      ]);
+      const completedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(completedSigning.status, "WAITING_ROLLOVER");
+      assert.equal(completedSigning.attempts, 1);
+      assert.equal(completedSigning.phase, "RETIRE_ROLLOVER_KEYS");
+      const renewalFailureJob = await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: {
+          status: "RUNNING",
+          leaseUntil: new Date(Date.now() + 30_000),
+        },
+      });
+      const originalSigningJobUpdateMany =
+        app.prisma.dnssecSigningJob.updateMany.bind(
+          app.prisma.dnssecSigningJob,
+        );
+      let signalRenewalAttempt!: () => void;
+      const renewalAttempted = new Promise<void>((resolve) => {
+        signalRenewalAttempt = resolve;
+      });
+      let renewalFailureCalls = 0;
+      let renewalTimeout: NodeJS.Timeout | undefined;
+      Object.defineProperty(app.prisma.dnssecSigningJob, "updateMany", {
+        configurable: true,
+        value: async () => {
+          renewalFailureCalls += 1;
+          signalRenewalAttempt();
+          throw new Error("Injected lease renewal database interruption");
+        },
+      });
+      const stopFailedLeaseRenewal = startDnssecSigningLeaseRenewal(
+        app,
+        renewalFailureJob.id,
+        renewalFailureJob.attempts,
+        3_000,
+      );
+      try {
+        const renewalFailureObserved = await Promise.race([
+          renewalAttempted.then(() => true),
+          new Promise<false>((resolve) => {
+            renewalTimeout = setTimeout(() => resolve(false), 5_000);
+          }),
+        ]);
+        if (renewalTimeout) clearTimeout(renewalTimeout);
+        assert.equal(renewalFailureObserved, true);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+      } finally {
+        if (renewalTimeout) clearTimeout(renewalTimeout);
+        stopFailedLeaseRenewal();
+        Object.defineProperty(app.prisma.dnssecSigningJob, "updateMany", {
+          configurable: true,
+          value: originalSigningJobUpdateMany,
+        });
+      }
+      const afterRenewalFailure = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(renewalFailureCalls, 1);
+      assert.equal(afterRenewalFailure.status, "RUNNING");
+      assert.equal(
+        afterRenewalFailure.leaseUntil?.getTime(),
+        renewalFailureJob.leaseUntil?.getTime(),
+      );
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: {
+          status: "RUNNING",
+          leaseUntil: new Date(Date.now() - 1),
+        },
+      });
+      const originalKeyUpdateMany = app.prisma.dnssecKey.updateMany.bind(
+        app.prisma.dnssecKey,
+      );
+      Object.defineProperty(app.prisma.dnssecKey, "updateMany", {
+        configurable: true,
+        value: async () => {
+          throw new Error("Injected database interruption during ZSK retirement");
+        },
+      });
+      try {
+        await runDnssecSigningJobs(app, 2, 4);
+      } finally {
+        Object.defineProperty(app.prisma.dnssecKey, "updateMany", {
+          configurable: true,
+          value: originalKeyUpdateMany,
+        });
+      }
+      let interruptedRollover = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(interruptedRollover.status, "RETRY_SCHEDULED");
+      assert.equal(interruptedRollover.phase, "RETIRE_ROLLOVER_KEYS");
+      assert.match(interruptedRollover.lastError ?? "", /database interruption/i);
+      assert.equal(
+        await prisma.dnssecKey.count({
+          where: { zoneId: importZoneId, role: "ZSK", status: "ROLLOVER" },
+        }),
+        1,
+      );
+      assert.equal(
+        app.authoritativeZoneManager.query("import.example.test", "A", true).rcode,
+        "NOERROR",
+      );
+      const recoveredLeaseValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: rolloverKsk,
+        expectedDnskeyCount: 3,
+        expectedASignatureCount: 2,
+        expectedASignatureKeyTags: [oldRolloverZsk.keyTag, replacementZsk.keyTag],
+      });
+      if (recoveredLeaseValidation) {
+        suite.diagnostic(
+          `Expired-lease rollover recovery snapshot: ${recoveredLeaseValidation.trim().slice(-1_200)}`,
+        );
+      }
+      const interruptedApiStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      const interruptedStatus = interruptedApiStatus.json<{
+        dnssec: { signatureStatus: string; signedSnapshotActive: boolean };
+      }>().dnssec;
+      assert.equal(interruptedStatus.signatureStatus, "SIGNING_RETRY");
+      assert.equal(interruptedStatus.signedSnapshotActive, true);
+
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { availableAt: new Date(Date.now() - 1) },
+      });
+      app.authoritativeZoneManager.reloadAll = async () => ({
+        loaded: 0,
+        failed: 1,
+        failedZones: [{
+          domain: "import.example.test",
+          reason: "Injected rollover snapshot activation failure",
+        }],
+      });
+      await runDnssecSigningJobs(app, 2, 4);
+      app.authoritativeZoneManager.reloadAll = originalReloadAll;
+      interruptedRollover = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(interruptedRollover.status, "RETRY_SCHEDULED");
+      assert.equal(interruptedRollover.phase, "RETIRE_ROLLOVER_KEYS");
+      assert.match(interruptedRollover.lastError ?? "", /activation/i);
+      assert.equal(
+        await prisma.dnssecKey.count({
+          where: { zoneId: importZoneId, role: "ZSK", status: "RETIRED" },
+        }),
+        1,
+      );
+      const failedActivationApiStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      const failedActivationStatus = failedActivationApiStatus.json<{
+        dnssec: { signatureStatus: string; signedSnapshotActive: boolean };
+      }>().dnssec;
+      assert.equal(failedActivationStatus.signatureStatus, "SIGNING_RETRY");
+      assert.equal(failedActivationStatus.signedSnapshotActive, false);
+      assert.equal(
+        app.authoritativeZoneManager.query("import.example.test", "A", true).rcode,
+        "NOERROR",
+      );
+      const activationRecoveryValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: rolloverKsk,
+        expectedDnskeyCount: 3,
+        expectedASignatureCount: 2,
+        expectedASignatureKeyTags: [oldRolloverZsk.keyTag, replacementZsk.keyTag],
+      });
+      if (activationRecoveryValidation) {
+        suite.diagnostic(
+          `Activation-failure prior snapshot: ${activationRecoveryValidation.trim().slice(-1_200)}`,
+        );
+      }
+
+      const retriesBeforePersistenceOutage = interruptedRollover.attempts;
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { availableAt: new Date(Date.now() - 1) },
+      });
+      const originalJobUpdateMany =
+        app.prisma.dnssecSigningJob.updateMany.bind(
+          app.prisma.dnssecSigningJob,
+        );
+      const originalRetirementUpdateMany =
+        app.prisma.dnssecKey.updateMany.bind(app.prisma.dnssecKey);
+      let jobUpdateManyCalls = 0;
+      Object.defineProperty(app.prisma.dnssecSigningJob, "updateMany", {
+        configurable: true,
+        value: async (
+          args: Parameters<typeof app.prisma.dnssecSigningJob.updateMany>[0],
+        ) => {
+          jobUpdateManyCalls += 1;
+          if (jobUpdateManyCalls === 2) {
+            throw new Error("Injected retry scheduling database outage");
+          }
+          return await originalJobUpdateMany(args);
+        },
+      });
+      Object.defineProperty(app.prisma.dnssecKey, "updateMany", {
+        configurable: true,
+        value: async () => {
+          throw new Error("Injected rollover operation failure before retry persistence");
+        },
+      });
+      try {
+        await assert.rejects(
+          runDnssecSigningJobs(app, 1, 6),
+          /retry scheduling database outage/i,
+        );
+      } finally {
+        Object.defineProperty(app.prisma.dnssecSigningJob, "updateMany", {
+          configurable: true,
+          value: originalJobUpdateMany,
+        });
+        Object.defineProperty(app.prisma.dnssecKey, "updateMany", {
+          configurable: true,
+          value: originalRetirementUpdateMany,
+        });
+      }
+      assert.equal(jobUpdateManyCalls, 2);
+      let persistenceOutageJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(persistenceOutageJob.status, "RUNNING");
+      assert.equal(
+        persistenceOutageJob.attempts,
+        retriesBeforePersistenceOutage + 1,
+      );
+      assert.equal(persistenceOutageJob.lastError, null);
+      assert.ok(persistenceOutageJob.leaseUntil!.getTime() > Date.now());
+      assert.equal(
+        app.authoritativeZoneManager.query(
+          "import.example.test",
+          "A",
+          true,
+        ).rcode,
+        "NOERROR",
+      );
+      const persistedFailureSnapshotValidation =
+        await assertServedRolloverSnapshot({
+          manager: app.authoritativeZoneManager,
+          domain: "import.example.test",
+          ksk: rolloverKsk,
+          expectedDnskeyCount: 3,
+          expectedASignatureCount: 2,
+          expectedASignatureKeyTags: [oldRolloverZsk.keyTag, replacementZsk.keyTag],
+        });
+      assert.ok(
+        persistedFailureSnapshotValidation,
+        "BIND delv is required to verify the retained snapshot during retry persistence failure",
+      );
+      await runDnssecSigningJobs(app, 1, 6);
+      persistenceOutageJob = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(persistenceOutageJob.status, "RUNNING");
+      assert.equal(
+        persistenceOutageJob.attempts,
+        retriesBeforePersistenceOutage + 1,
+      );
+      await prisma.dnssecSigningJob.update({
+        where: { zoneId: importZoneId },
+        data: { leaseUntil: new Date(Date.now() - 1) },
+      });
+      await runLocalSigningWorkerUntil(prisma, importZoneId, "SUCCEEDED", {
+        databaseUrl: config.databaseUrl,
+        jwtSecret: config.jwtSecret,
+        dnssecMasterKey: testDnssecMasterKey,
+        maxRetries: 6,
+      });
+      const finalSnapshotReload = await app.authoritativeZoneManager.reloadAll();
+      assert.equal(finalSnapshotReload.failed, 0);
+      const retiredSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.equal(retiredSigning.status, "SUCCEEDED");
+      assert.equal(
+        retiredSigning.attempts,
+        retriesBeforePersistenceOutage + 2,
+      );
+      assert.ok(retiredSigning.attempts <= 6);
+      assert.equal(retiredSigning.phase, "SIGN_CURRENT_KEYS");
+      const signedStateAfterRace = await prisma.dnssecState.findUniqueOrThrow({
+        where: { zoneId: importZoneId },
+      });
+      assert.ok(signedStateAfterRace.signedSerial > signedSerialBeforeRace);
+      assert.equal(
+        await prisma.dnssecKey.count({
+          where: { zoneId: importZoneId, role: "ZSK", status: "ROLLOVER" },
+        }),
+        0,
+      );
+      assert.equal(
+        await prisma.dnssecKey.count({
+          where: { zoneId: importZoneId, role: "ZSK", status: "ACTIVE" },
+        }),
+        1,
+      );
+      const finalRolloverValidation = await assertServedRolloverSnapshot({
+        manager: app.authoritativeZoneManager,
+        domain: "import.example.test",
+        ksk: rolloverKsk,
+        expectedDnskeyCount: 2,
+        expectedASignatureCount: 1,
+        expectedASignatureKeyTags: [replacementZsk.keyTag],
+        forbiddenPublishedDnskeys: [oldRolloverZsk.publicKey],
+      });
+      assert.ok(
+        finalRolloverValidation,
+        "BIND delv is required to validate the recovered final snapshot",
+      );
+      if (finalRolloverValidation) {
+        suite.diagnostic(
+          `DB-worker final rollover snapshot: ${finalRolloverValidation.trim().slice(-1_200)}`,
+        );
+      }
+      const finalRolloverApiStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/dns/zones/${importZoneId}/dnssec`,
+        headers: { cookie: ownerCookie },
+      });
+      const finalRolloverStatus = finalRolloverApiStatus.json<{
+        dnssec: {
+          signatureStatus: string;
+          signedSnapshotActive: boolean;
+          signingJob: { status: string } | null;
+          keys: Array<{ id: string; status: string }>;
+        };
+      }>().dnssec;
+      assert.equal(finalRolloverStatus.signatureStatus, "LOCAL_VALIDATED");
+      assert.equal(finalRolloverStatus.signedSnapshotActive, true);
+      assert.equal(finalRolloverStatus.signingJob?.status, "SUCCEEDED");
+      assert.equal(
+        finalRolloverStatus.keys.find((key) => key.id === oldRolloverZsk.id)?.status,
+        "RETIRED",
+      );
+      assert.equal(
+        finalRolloverStatus.keys.find((key) => key.id === replacementZsk.id)?.status,
+        "ACTIVE",
+      );
+      const reloadedUpdatedZone = app.authoritativeZoneManager.getZone(
+        "import.example.test",
+      );
+      assert.equal(reloadedUpdatedZone?.records.some(
+        (record) => record.type === "A" && record.content === latestRecord.content,
+      ), true);
+    });
+
+    await organizationSuite.test("M4 domain lifecycle, verification and tenant isolation", async () => {
+      const domainProjectResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/projects`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "Domain project", slug: "domain-project" },
+      });
+      assert.equal(domainProjectResponse.statusCode, 201);
+      const domainProjectId = domainProjectResponse.json<{
+        project: { id: string };
+      }>().project.id;
+
+      const createdDomainResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          organizationId,
+          projectId: domainProjectId,
+          domain: " API.Example.Test. ",
+        },
+      });
+      assert.equal(createdDomainResponse.statusCode, 201, createdDomainResponse.body);
+      const domain = createdDomainResponse.json<{
+        domain: { id: string; domain: string; status: string };
+        registrationStatus: string;
+      }>();
+      assert.equal(domain.domain.domain, "api.example.test");
+      assert.equal(domain.domain.status, "PENDING_VERIFICATION");
+      assert.equal(domain.registrationStatus, "NOT_REGISTERED_BY_NOVAEDGE");
+
+      const duplicateDomain = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "api.example.test" },
+      });
+      assert.equal(duplicateDomain.statusCode, 409);
+
+      const invalidDomain = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "localhost" },
+      });
+      assert.equal(invalidDomain.statusCode, 400);
+
+      const idnDomain = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "BÜCHER.example" },
+      });
+      assert.equal(idnDomain.statusCode, 201, idnDomain.body);
+      assert.equal(
+        idnDomain.json<{ domain: { domain: string } }>().domain.domain,
+        "xn--bcher-kva.example",
+      );
+
+      const viewerCreate = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: viewerCookie },
+        payload: { organizationId, domain: "viewer.example.test" },
+      });
+      assert.equal(viewerCreate.statusCode, 403);
+
+      const list = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(list.statusCode, 200);
+      assert.ok(list.json<{ domains: unknown[] }>().domains.length >= 2);
+
+      const updatedSettings = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/domains/${domain.domain.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          label: "Production web",
+          notes: "Managed domain test",
+          expectedNameservers: ["NS1.Example.NET.", "ns2.example.net"],
+        },
+      });
+      assert.equal(updatedSettings.statusCode, 200, updatedSettings.body);
+      assert.deepEqual(
+        updatedSettings.json<{
+          domain: { nameservers: Array<{ hostname: string; kind: string }> };
+        }>().domain.nameservers,
+        [
+          { hostname: "ns1.example.net", kind: "EXPECTED", lastCheckedAt: null },
+          { hostname: "ns2.example.net", kind: "EXPECTED", lastCheckedAt: null },
+        ],
+      );
+      const invalidNameserver = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/domains/${domain.domain.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { expectedNameservers: ["127.0.0.1"] },
+      });
+      assert.equal(invalidNameserver.statusCode, 400);
+
+      const started = await app.inject({
+        method: "POST",
+        url: `/api/v1/domains/${domain.domain.id}/verify`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { method: "TXT" },
+      });
+      assert.equal(started.statusCode, 202, started.body);
+      const challenge = started.json<{
+        verification: { id: string; status: string };
+        instructions: { recordValue: string };
+      }>();
+      assert.equal(challenge.verification.status, "PENDING");
+      assert.match(challenge.instructions.recordValue, /^[a-f0-9]{64}$/);
+      const storedVerification = await prisma.domainVerification.findUniqueOrThrow({
+        where: { id: challenge.verification.id },
+      });
+      assert.notEqual(storedVerification.tokenHash, challenge.instructions.recordValue);
+      assert.equal(JSON.stringify(started.json()).includes("tokenHash"), false);
+
+      await prisma.domainVerification.update({
+        where: { id: challenge.verification.id },
+        data: { expiresAt: new Date(Date.now() - 1_000) },
+      });
+      const expiredStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${domain.domain.id}/verification`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        expiredStatus.json<{ verification: { status: string } }>().verification.status,
+        "EXPIRED",
+      );
+      const renewedChallenge = await app.inject({
+        method: "POST",
+        url: `/api/v1/domains/${domain.domain.id}/verify`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { method: "TXT" },
+      });
+      assert.equal(renewedChallenge.statusCode, 202);
+      const activeVerificationId = renewedChallenge.json<{
+        verification: { id: string };
+      }>().verification.id;
+      assert.equal(
+        (
+          await prisma.domainVerification.findUniqueOrThrow({
+            where: { id: challenge.verification.id },
+          })
+        ).status,
+        "EXPIRED",
+      );
+
+      const zoneResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/dns/zones",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId, domain: "example.test" },
+      });
+      assert.equal(zoneResponse.statusCode, 201, zoneResponse.body);
+      const zoneId = zoneResponse.json<{ zone: { id: string } }>().zone.id;
+
+      const unverifiedAssociation = await app.inject({
+        method: "POST",
+        url: `/api/v1/domains/${domain.domain.id}/dns/associate`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { zoneId },
+      });
+      assert.equal(unverifiedAssociation.statusCode, 409);
+
+      await prisma.domainVerification.update({
+        where: { id: activeVerificationId },
+        data: { status: "VERIFIED", verifiedAt: new Date() },
+      });
+      const associated = await app.inject({
+        method: "POST",
+        url: `/api/v1/domains/${domain.domain.id}/dns/associate`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { zoneId },
+      });
+      assert.equal(associated.statusCode, 200, associated.body);
+      const dnsIntegration = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${domain.domain.id}/dns`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        dnsIntegration.json<{ dns: { status: string; activationAvailable: boolean } }>().dns.status,
+        "PENDING",
+      );
+      assert.equal(
+        dnsIntegration.json<{ dns: { activationAvailable: boolean } }>().dns.activationAvailable,
+        false,
+      );
+      const derivedStatus = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${domain.domain.id}/status`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        derivedStatus.json<{ status: { status: string; dnsStatus: string } }>().status.status,
+        "DNS_PENDING_ACTIVATION",
+      );
+      assert.equal(
+        derivedStatus.json<{ status: { dnsStatus: string } }>().status.dnsStatus,
+        "PENDING",
+      );
+
+      const nameserverCheck = await app.inject({
+        method: "POST",
+        url: `/api/v1/domains/${domain.domain.id}/nameservers/check`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(nameserverCheck.statusCode, 200, nameserverCheck.body);
+      assert.ok(
+        ["MATCH", "MISMATCH", "NOT_FOUND", "UNAVAILABLE"].includes(
+          nameserverCheck.json<{
+            check: { delegationStatus: string };
+          }>().check.delegationStatus,
+        ),
+      );
+
+      const otherOrganizationResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations",
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "Domain isolation", slug: "domain-isolation" },
+      });
+      assert.equal(otherOrganizationResponse.statusCode, 201);
+      const otherOrganizationId = otherOrganizationResponse.json<{
+        organization: { id: string };
+      }>().organization.id;
+      const otherDomainResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/domains",
+        headers: { origin, cookie: ownerCookie },
+        payload: { organizationId: otherOrganizationId, domain: "private.example.net" },
+      });
+      assert.equal(otherDomainResponse.statusCode, 201);
+      const otherDomainId = otherDomainResponse.json<{
+        domain: { id: string };
+      }>().domain.id;
+      const crossOrganizationRead = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${otherDomainId}`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(crossOrganizationRead.statusCode, 404);
+      const crossOrganizationList = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains?organizationId=${otherOrganizationId}`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(crossOrganizationList.statusCode, 404);
+
+      const beforeRemovalHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${domain.domain.id}/history`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(beforeRemovalHistory.statusCode, 200);
+      assert.ok(
+        beforeRemovalHistory.json<{ history: unknown[] }>().history.length >= 4,
+      );
+      const removed = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/domains/${domain.domain.id}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(removed.statusCode, 204);
+      const retainedDomainHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/domains/${domain.domain.id}/history`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(retainedDomainHistory.statusCode, 200);
+      const viewerDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/domains/${otherDomainId}`,
+        headers: { origin, cookie: viewerCookie },
+      });
+      assert.equal(viewerDelete.statusCode, 404);
+    });
+  });
+
+  await suite.test("M8.2.1 proxy application database foundation", async () => {
+    const foundationOrganization = await prisma.organization.create({
+      data: {
+        name: "Proxy Foundation Organization",
+        slug: "proxy-foundation-organization",
+      },
+    });
+    const foundationProject = await prisma.project.create({
+      data: {
+        organizationId: foundationOrganization.id,
+        name: "Proxy Foundation Project",
+        slug: "proxy-foundation-project",
+      },
+    });
+    const otherOrganization = await prisma.organization.create({
+      data: {
+        name: "Other Proxy Organization",
+        slug: "other-proxy-organization",
+      },
+    });
+    const otherProject = await prisma.project.create({
+      data: {
+        organizationId: otherOrganization.id,
+        name: "Other Proxy Project",
+        slug: "other-proxy-project",
+      },
+    });
+
+    const application = await prisma.proxyApplication.create({
+      data: {
+        organizationId: foundationOrganization.id,
+        projectId: foundationProject.id,
+        name: "Foundation Application",
+        slug: "foundation-app",
+        status: "DRAFT",
+      },
+    });
+    assert.equal(application.status, "DRAFT");
+    assert.equal(application.archivedAt, null);
+
+    await assert.rejects(
+      prisma.proxyApplication.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          projectId: otherProject.id,
+          name: "Cross Tenant Application",
+          slug: "cross-tenant-app",
+        },
+      }),
+      /Foreign key constraint|violates foreign key constraint/,
+    );
+
+    await assert.rejects(
+      prisma.proxyApplication.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          projectId: foundationProject.id,
+          name: "Duplicate Application",
+          slug: "foundation-app",
+        },
+      }),
+      /Unique constraint|unique constraint/,
+    );
+
+    const hostname = await prisma.proxyHostname.create({
+      data: {
+        organizationId: foundationOrganization.id,
+        proxyApplicationId: application.id,
+        hostname: "proxy-foundation.example.test",
+        status: "PENDING",
+        verificationStatus: "PENDING",
+      },
+    });
+    assert.equal(hostname.enabled, false);
+    assert.equal(hostname.removedAt, null);
+
+    await assert.rejects(
+      prisma.proxyHostname.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          hostname: "proxy-foundation.example.test",
+        },
+      }),
+      /Unique constraint|unique constraint/,
+    );
+    await assert.rejects(
+      prisma.proxyHostname.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          hostname: "Proxy-Foundation.example.test",
+        },
+      }),
+      /check constraint|violates check constraint/,
+    );
+    await assert.rejects(
+      prisma.proxyHostname.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          hostname: "different.example.test",
+          status: "ENABLED",
+          enabled: false,
+        },
+      }),
+      /check constraint|violates check constraint/,
+    );
+
+    const origin = await prisma.proxyOrigin.create({
+      data: {
+        organizationId: foundationOrganization.id,
+        proxyApplicationId: application.id,
+        originHostname: "origin.example.test",
+        originPort: 443,
+        protocol: "HTTPS",
+      },
+    });
+    assert.equal(origin.tlsVerification, true);
+    assert.equal(origin.enabled, true);
+    assert.equal(origin.connectTimeoutMs, 5000);
+    assert.equal(origin.responseTimeoutMs, 30000);
+    assert.equal(origin.requestTimeoutMs, 60000);
+    assert.equal(origin.originBasePath, "");
+    assert.equal(origin.secretReference, null);
+
+    await assert.rejects(
+      prisma.proxyOrigin.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          originHostname: "bad-port.example.test",
+          originPort: 70000,
+        },
+      }),
+      /check constraint|violates check constraint/,
+    );
+    await assert.rejects(
+      prisma.proxyOrigin.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          originHostname: "bad-tls.example.test",
+          originPort: 80,
+          protocol: "HTTPS",
+          tlsVerification: false,
+        },
+      }),
+      /check constraint|violates check constraint/,
+    );
+    await assert.rejects(
+      prisma.proxyOrigin.create({
+        data: {
+          organizationId: foundationOrganization.id,
+          proxyApplicationId: application.id,
+          originHostname: "secret.example.test",
+          originPort: 443,
+          secretReference: "plaintext-password",
+        },
+      }),
+      /check constraint|violates check constraint/,
+    );
+
+    const removedHostname = await prisma.proxyHostname.update({
+      where: { id: hostname.id },
+      data: { status: "REMOVED", enabled: false, removedAt: new Date() },
+    });
+    assert.equal(removedHostname.status, "REMOVED");
+
+    await prisma.proxyApplication.delete({
+      where: { id: application.id },
+    });
+    assert.equal(
+      await prisma.proxyHostname.count({
+        where: { proxyApplicationId: application.id },
+      }),
+      0,
+    );
+    assert.equal(
+      await prisma.proxyOrigin.count({
+        where: { proxyApplicationId: application.id },
+      }),
+      0,
+    );
+  });
+
+  await suite.test("M8.2.3 activation queues and reports runtime synchronization", async () => {
+    const actor = await prisma.user.create({
+      data: {
+        email: "m822-actor@example.test",
+        passwordHash: "test-only-password-hash",
+      },
+    });
+    const organization = await prisma.organization.create({
+      data: {
+        name: "Proxy Version Organization",
+        slug: "proxy-version-organization",
+      },
+    });
+    const authenticatedOwner = await prisma.user.findUniqueOrThrow({
+      where: { email: "owner@example.test" },
+      select: { id: true },
+    });
+    await prisma.organizationMember.create({
+      data: {
+        organizationId: organization.id,
+        userId: authenticatedOwner.id,
+        role: "OWNER",
+      },
+    });
+    const project = await prisma.project.create({
+      data: {
+        organizationId: organization.id,
+        name: "Proxy Version Project",
+        slug: "proxy-version-project",
+      },
+    });
+    const application = await prisma.proxyApplication.create({
+      data: {
+        organizationId: organization.id,
+        projectId: project.id,
+        name: "Versioned Proxy",
+        slug: "versioned-proxy",
+        status: "DRAFT",
+      },
+    });
+    await prisma.proxyHostname.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        hostname: "versioned.example.test",
+        status: "ENABLED",
+        verificationStatus: "VERIFIED",
+        enabled: true,
+      },
+    });
+    await prisma.proxyOrigin.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        originHostname: "8.8.8.8",
+        originPort: 443,
+        protocol: "HTTPS",
+        tlsVerification: true,
+        requestTimeoutMs: 60000,
+      },
+    });
+
+    const created = await Promise.all(
+      [1, 2, 3].map(() =>
+        prisma.$transaction((transaction) =>
+          createProxyConfigurationVersion(
+            transaction,
+            organization.id,
+            application.id,
+            actor.id,
+          ),
+        ),
+      ),
+    );
+    const versions = [...created].sort((left, right) => left.version - right.version);
+    assert.deepEqual(versions.map((entry) => entry.version), [1, 2, 3]);
+    const firstVersion = versions[0];
+    const thirdVersion = versions[2];
+    assert.ok(firstVersion);
+    assert.ok(thirdVersion);
+    assert.equal(new Set(versions.map((entry) => entry.snapshotHash)).size, 1);
+    assert.equal(
+      await prisma.proxyConfigurationVersion.count({
+        where: { organizationId: organization.id, proxyApplicationId: application.id },
+      }),
+      3,
+    );
+
+    await assert.rejects(
+      prisma.proxyConfigurationVersion.update({
+        where: { id: firstVersion.id },
+        data: { snapshotHash: "0".repeat(64) },
+      }),
+      /immutable/,
+    );
+    await assert.rejects(
+      prisma.proxyConfigurationVersion.delete({
+        where: { id: firstVersion.id },
+      }),
+      /immutable/,
+    );
+
+    const firstActivated = await prisma.$transaction((transaction) =>
+      activateProxyConfigurationVersion(
+        transaction,
+        organization.id,
+        application.id,
+        firstVersion.id,
+        actor.id,
+        "m822-activation-test",
+      ),
+    );
+    assert.equal(firstActivated.status, "SUCCEEDED");
+    const queuedSync = await prisma.proxySynchronization.findUniqueOrThrow({
+      where: { proxyApplicationId: application.id },
+    });
+    assert.equal(queuedSync.desiredVersionId, firstVersion.id);
+    assert.equal(queuedSync.desiredVersion, firstVersion.version);
+    assert.equal(queuedSync.desiredHash, firstVersion.snapshotHash);
+    assert.equal(queuedSync.status, "PENDING");
+
+    const activeApplication = await prisma.proxyApplication.findUniqueOrThrow({
+      where: { id: application.id },
+    });
+    assert.equal(activeApplication.status, "ACTIVE");
+    assert.equal(activeApplication.activeConfigurationVersionId, firstVersion.id);
+    const synchronizationResponse = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}/config/synchronization`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(synchronizationResponse.statusCode, 200);
+    assert.equal(
+      synchronizationResponse.json<{
+        synchronization: { desired: { version: number }; status: string };
+      }>().synchronization.desired.version,
+      firstVersion.version,
+    );
+    assert.equal(
+      synchronizationResponse.json<{ synchronization: { status: string } }>()
+        .synchronization.status,
+      "PENDING",
+    );
+    const retryResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/config/synchronization/retry`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(retryResponse.statusCode, 202);
+    assert.equal(
+      retryResponse.json<{ synchronization: { status: string } }>()
+        .synchronization.status,
+      "PENDING",
+    );
+    assert.ok(
+      await prisma.auditLog.findFirst({
+        where: {
+          action: "proxy_configuration.synchronization_retried",
+          resourceId: application.id,
+        },
+      }),
+    );
+
+    const syncDirectory = await mkdtemp(join(tmpdir(), "novaedge-proxy-worker-test-"));
+    const worker = startProxySynchronizationWorker(app, syncDirectory, 50, 3);
+    const duplicateWorker = startProxySynchronizationWorker(app, syncDirectory, 50, 3);
+    try {
+      const firstManifest = await waitForProxyManifest(syncDirectory, 1);
+      assert.equal(firstManifest.applications.length, 1);
+      assert.equal(firstManifest.applications[0]?.versionId, firstVersion.id);
+      await waitForProxySyncStatus(prisma, application.id, "RUNTIME_UNAVAILABLE");
+
+      const rolledBack = await prisma.$transaction((transaction) =>
+        rollbackProxyConfigurationVersion(
+          transaction,
+          organization.id,
+          application.id,
+          thirdVersion.id,
+          actor.id,
+          "m823-rollback-test",
+        ),
+      );
+      assert.equal(rolledBack.status, "SUCCEEDED");
+      const rolledBackSync = await prisma.proxySynchronization.findUniqueOrThrow({
+        where: { proxyApplicationId: application.id },
+      });
+      assert.equal(rolledBackSync.desiredVersionId, thirdVersion.id);
+      assert.equal(rolledBackSync.desiredHash, thirdVersion.snapshotHash);
+
+      const latestManifest = await waitForProxyManifest(syncDirectory, 2);
+      assert.equal(latestManifest.applications[0]?.versionId, thirdVersion.id);
+      const applicationMetadata = latestManifest.applications.map(
+        ({ applicationId, organizationId, versionId, version, hash }) => ({
+          applicationId,
+          organizationId,
+          versionId,
+          version,
+          hash,
+        }),
+      );
+      await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
+        schemaVersion: 1,
+        observedGeneration: firstManifest.generation,
+        observedHash: firstManifest.hash,
+        activeGeneration: firstManifest.generation,
+        activeHash: firstManifest.hash,
+        applications: firstManifest.applications.map(
+          ({ applicationId, organizationId, versionId, version, hash }) => ({
+            applicationId,
+            organizationId,
+            versionId,
+            version,
+            hash,
+          }),
+        ),
+        errorCode: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const staleStatus = await prisma.proxySynchronization.findUniqueOrThrow({
+        where: { proxyApplicationId: application.id },
+        select: { status: true, runtimeVersion: true },
+      });
+      assert.notEqual(staleStatus.status, "SYNCHRONIZED");
+      assert.equal(staleStatus.runtimeVersion, firstVersion.version);
+
+      await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
+        schemaVersion: 1,
+        observedGeneration: latestManifest.generation,
+        observedHash: latestManifest.hash,
+        activeGeneration: latestManifest.generation,
+        activeHash: latestManifest.hash,
+        applications: applicationMetadata,
+        errorCode: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await waitForProxySyncStatus(prisma, application.id, "SYNCHRONIZED");
+      const synchronized = await prisma.proxySynchronization.findUniqueOrThrow({
+        where: { proxyApplicationId: application.id },
+      });
+      assert.equal(synchronized.runtimeVersion, thirdVersion.version);
+      assert.equal(synchronized.runtimeHash, thirdVersion.snapshotHash);
+      assert.equal(synchronized.runtimeGeneration, 2);
+      assert.ok(synchronized.lastSuccessAt);
+    } finally {
+      await Promise.all([worker.stop(), duplicateWorker.stop()]);
+    }
+
+    const restartedWorker = startProxySynchronizationWorker(
+      app,
+      syncDirectory,
+      50,
+      3,
+    );
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      const recovered = await prisma.proxyRuntimeSyncState.findUniqueOrThrow({
+        where: { id: 1 },
+      });
+      assert.equal(recovered.status, "SYNCHRONIZED");
+      assert.equal(recovered.desiredGeneration, 2);
+      assert.equal(recovered.runtimeGeneration, 2);
+    } finally {
+      await restartedWorker.stop();
+      await rm(syncDirectory, { recursive: true, force: true });
+    }
+    assert.equal(
+      await prisma.proxyActivation.count({
+        where: { organizationId: organization.id, proxyApplicationId: application.id },
+      }),
+      2,
+    );
+
+    const invalidVersion = await prisma.proxyConfigurationVersion.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        projectId: project.id,
+        version: 4,
+        snapshotJson: { invalid: true },
+        snapshotHash: configurationHash({ invalid: true }),
+        validationStatus: "INVALID",
+        createdById: actor.id,
+      },
+    });
+    const failedActivation = await prisma.$transaction((transaction) =>
+      activateProxyConfigurationVersion(
+        transaction,
+        organization.id,
+        application.id,
+        invalidVersion.id,
+        actor.id,
+        "m822-invalid-test",
+      ),
+    );
+    assert.equal(failedActivation.status, "FAILED");
+    const retainedApplication = await prisma.proxyApplication.findUniqueOrThrow({
+      where: { id: application.id },
+    });
+    assert.equal(retainedApplication.activeConfigurationVersionId, thirdVersion.id);
+    const failedActivationSync = await prisma.proxySynchronization.findUniqueOrThrow({
+      where: { proxyApplicationId: application.id },
+    });
+    assert.equal(failedActivationSync.desiredVersionId, thirdVersion.id);
+    assert.equal(
+      await prisma.proxyActivation.count({
+        where: {
+          organizationId: organization.id,
+          proxyApplicationId: application.id,
+          status: "FAILED",
+        },
+      }),
+      1,
+    );
+
+    const deactivated = await prisma.$transaction((transaction) =>
+      deactivateProxyApplication(
+        transaction,
+        organization.id,
+        application.id,
+        actor.id,
+        "m822-deactivate-test",
+      ),
+    );
+    assert.equal(deactivated.status, "SUCCEEDED");
+    const deactivatedApplication = await prisma.proxyApplication.findUniqueOrThrow({
+      where: { id: application.id },
+    });
+    assert.equal(deactivatedApplication.status, "DISABLED");
+    assert.equal(deactivatedApplication.activeConfigurationVersionId, null);
+    const deactivatedSync = await prisma.proxySynchronization.findUniqueOrThrow({
+      where: { proxyApplicationId: application.id },
+    });
+    assert.equal(deactivatedSync.desiredVersionId, null);
+    assert.equal(deactivatedSync.desiredHash, null);
+  });
+
+  await suite.test("M8.2.4 proxy dashboard management APIs", async () => {
+    const organizationResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/organizations",
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { name: "M824 Dashboard Workspace", slug: "m824-dashboard-workspace" },
+    });
+    assert.equal(organizationResponse.statusCode, 201, organizationResponse.body);
+    const organizationId = organizationResponse.json<{
+      organization: { id: string };
+    }>().organization.id;
+    const projectResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/projects`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { name: "M824 Dashboard Project", slug: "m824-dashboard-project" },
+    });
+    assert.equal(projectResponse.statusCode, 201, projectResponse.body);
+    const projectId = projectResponse.json<{
+      project: { id: string };
+    }>().project.id;
+    const viewer = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "m824-viewer@example.test", password },
+    });
+    assert.equal(viewer.statusCode, 201);
+    const viewerUserId = viewer.json<{ user: { id: string } }>().user.id;
+    await prisma.organizationMember.create({
+      data: { organizationId, userId: viewerUserId, role: "VIEWER" },
+    });
+    const viewerCookie = cookieHeader(
+      responseCookie(viewer.headers, "novaedge_access"),
+      responseCookie(viewer.headers, "novaedge_refresh"),
+    );
+    const outsider = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "m825-outsider@example.test", password },
+    });
+    assert.equal(outsider.statusCode, 201);
+    const outsiderCookie = cookieHeader(
+      responseCookie(outsider.headers, "novaedge_access"),
+      responseCookie(outsider.headers, "novaedge_refresh"),
+    );
+
+    const createResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/proxy-applications",
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        organizationId,
+        projectId,
+        name: "Dashboard Proxy",
+        slug: "dashboard-proxy",
+        description: "Local dashboard integration fixture",
+      },
+    });
+    assert.equal(createResponse.statusCode, 201, createResponse.body);
+    const application = createResponse.json<{
+      application: { id: string; organizationId: string; status: string };
+    }>().application;
+
+    const applicationEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        name: "Dashboard Proxy Edited",
+        slug: "dashboard-proxy-edited",
+        description: "Updated through the M8.2.6 dashboard edit API",
+      },
+    });
+    assert.equal(applicationEdit.statusCode, 200, applicationEdit.body);
+    assert.equal(applicationEdit.json<{ application: { name: string; slug: string } }>()
+      .application.name, "Dashboard Proxy Edited");
+
+    const viewerApplicationEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { name: "Forbidden Application Edit" },
+    });
+    assert.equal(viewerApplicationEdit.statusCode, 403);
+    const outsiderApplicationEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { name: "Cross-Tenant Application Edit" },
+    });
+    assert.equal(outsiderApplicationEdit.statusCode, 404);
+
+    const viewerCreate = await app.inject({
+      method: "POST",
+      url: "/api/v1/proxy-applications",
+      headers: { origin, cookie: viewerCookie },
+      payload: {
+        organizationId,
+        projectId,
+        name: "Forbidden Proxy",
+        slug: "forbidden-proxy",
+      },
+    });
+    assert.equal(viewerCreate.statusCode, 403);
+
+    const listResponse = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications?organizationId=${encodeURIComponent(organizationId)}&projectId=${encodeURIComponent(projectId)}`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(listResponse.statusCode, 200);
+    assert.ok(
+      listResponse.json<{ applications: Array<{ id: string }> }>()
+        .applications.some((entry) => entry.id === application.id),
+    );
+
+    const outsiderDetail = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { cookie: outsiderCookie },
+    });
+    assert.equal(outsiderDetail.statusCode, 404);
+    const outsiderHostnameCreate = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { hostname: "cross-tenant.example.test" },
+    });
+    assert.equal(outsiderHostnameCreate.statusCode, 404);
+    const outsiderRetry = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/config/synchronization/retry`,
+      headers: { origin, cookie: outsiderCookie },
+    });
+    assert.equal(outsiderRetry.statusCode, 404);
+
+    const hostnameResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { hostname: "Dashboard.Example.Test." },
+    });
+    assert.equal(hostnameResponse.statusCode, 201, hostnameResponse.body);
+    const hostname = hostnameResponse.json<{
+      hostname: { id: string; hostname: string; status: string; verificationStatus: string; enabled: boolean };
+    }>().hostname;
+    assert.equal(hostname.hostname, "dashboard.example.test");
+    assert.equal(hostname.status, "PENDING");
+    assert.equal(hostname.verificationStatus, "PENDING");
+    assert.equal(hostname.enabled, false);
+
+    const hostnameList = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(hostnameList.statusCode, 200);
+
+    const hostnameEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { hostname: "Edited-Dashboard.Example.Test." },
+    });
+    assert.equal(hostnameEdit.statusCode, 200, hostnameEdit.body);
+    assert.equal(
+      hostnameEdit.json<{ hostname: { hostname: string } }>().hostname.hostname,
+      "edited-dashboard.example.test",
+    );
+    assert.equal(
+      hostnameEdit.json<{ hostname: { verificationStatus: string; enabled: boolean } }>()
+        .hostname.verificationStatus,
+      "PENDING",
+    );
+    const enableChangedHostname = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { hostname: "new-pending.example.test", enabled: true },
+    });
+    assert.equal(enableChangedHostname.statusCode, 409);
+    const invalidHostnameEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { hostname: "bad host/name" },
+    });
+    assert.equal(invalidHostnameEdit.statusCode, 400);
+    const viewerHostnameEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { enabled: false },
+    });
+    assert.equal(viewerHostnameEdit.statusCode, 403);
+    const outsiderHostnameEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { enabled: false },
+    });
+    assert.equal(outsiderHostnameEdit.statusCode, 404);
+
+    const enablingUnverified = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { enabled: true },
+    });
+    assert.equal(enablingUnverified.statusCode, 409);
+
+    const originResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/origins`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        originHostname: "8.8.8.8",
+        originPort: 443,
+        protocol: "HTTPS",
+        priority: 100,
+        weight: 100,
+        enabled: true,
+        tlsVerification: true,
+        connectTimeoutMs: 5000,
+        responseTimeoutMs: 30000,
+        requestTimeoutMs: 60000,
+        originBasePath: "",
+        secretReference: "vault://approved/dashboard-origin",
+      },
+    });
+    assert.equal(originResponse.statusCode, 201, originResponse.body);
+    const createdOrigin = originResponse.json<{
+      origin: { id: string; secretReferenceConfigured: boolean };
+    }>().origin;
+    assert.equal(createdOrigin.secretReferenceConfigured, true);
+    assert.equal(
+      JSON.stringify(originResponse.json()).includes("vault://approved/dashboard-origin"),
+      false,
+    );
+
+    const originEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        originHostname: "1.1.1.1",
+        originPort: 8443,
+        protocol: "HTTPS",
+        tlsVerification: true,
+        connectTimeoutMs: 6000,
+        responseTimeoutMs: 45000,
+        requestTimeoutMs: 70000,
+        originBasePath: "/updated",
+      },
+    });
+    assert.equal(originEdit.statusCode, 200, originEdit.body);
+    const invalidPrivateOriginEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { originHostname: "127.0.0.1" },
+    });
+    assert.equal(invalidPrivateOriginEdit.statusCode, 400);
+    const invalidTlsOriginEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { protocol: "HTTPS", tlsVerification: false },
+    });
+    assert.equal(invalidTlsOriginEdit.statusCode, 400);
+    const viewerOriginEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: viewerCookie },
+      payload: { originPort: 9443 },
+    });
+    assert.equal(viewerOriginEdit.statusCode, 403);
+    const outsiderOriginEdit = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { originPort: 9443 },
+    });
+    assert.equal(outsiderOriginEdit.statusCode, 404);
+
+    const originList = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}/origins`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(originList.statusCode, 200);
+    const listedOrigin = originList.json<{
+      origins: Array<{ id: string; secretReferenceConfigured: boolean; secretReference?: unknown }>;
+    }>().origins.find((entry) => entry.id === createdOrigin.id);
+    assert.equal(listedOrigin?.secretReferenceConfigured, true);
+    assert.equal(listedOrigin && "secretReference" in listedOrigin, false);
+
+    const privateOrigin = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${application.id}/origins`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        originHostname: "127.0.0.1",
+        originPort: 8080,
+        protocol: "HTTP",
+        tlsVerification: true,
+      },
+    });
+    assert.equal(privateOrigin.statusCode, 400);
+
+    const removeHostname = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames/${hostname.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(removeHostname.statusCode, 204);
+    const removedHostnameList = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}/hostnames`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(removedHostnameList.statusCode, 200);
+    assert.equal(
+      removedHostnameList.json<{ hostnames: Array<{ id: string }> }>()
+        .hostnames.some((entry) => entry.id === hostname.id),
+      false,
+    );
+
+    const removeOrigin = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(removeOrigin.statusCode, 204);
+    const removedOriginList = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}/origins`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(removedOriginList.statusCode, 200);
+    assert.equal(
+      removedOriginList.json<{ origins: Array<{ id: string }> }>()
+        .origins.some((entry) => entry.id === createdOrigin.id),
+      false,
+    );
+
+    const archive = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(archive.statusCode, 204);
+    const editArchived = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { name: "Archived Edit Must Fail" },
+    });
+    assert.equal(editArchived.statusCode, 404);
+  });
+
+  await suite.test("authentication throttling, CORS/CSRF checks and OpenAPI", async () => {
+    await prisma.rateLimitBucket.deleteMany();
+    const legacyNotFound = await app.inject({
+      method: "GET",
+      url: "/not-a-route",
+    });
+    assert.equal(legacyNotFound.statusCode, 404);
+    assert.deepEqual(legacyNotFound.json(), { error: "Not found" });
+    const apiNotFound = await app.inject({
+      method: "GET",
+      url: "/api/v1/not-a-route",
+    });
+    assert.equal(apiNotFound.statusCode, 404);
+    assert.equal(
+      apiNotFound.json<{ error: { code: string } }>().error.code,
+      "not_found",
+    );
+
+    const csrfRejected = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/logout",
+      headers: {
+        origin: "https://attacker.example",
+        cookie: ownerCookieForCsrf,
+      },
+    });
+    assert.equal(csrfRejected.statusCode, 403);
+
+    for (let attempt = 1; attempt <= 10; attempt += 1) {
+      const result = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/login",
+        headers: { origin },
+        payload: { email: "missing@example.test", password: "invalid-password" },
+      });
+      assert.equal(result.statusCode, 401);
+    }
+    const limited = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/login",
+      headers: { origin },
+      payload: { email: "missing@example.test", password: "invalid-password" },
+    });
+    assert.equal(limited.statusCode, 429);
+    assert.ok(limited.headers["retry-after"]);
+
+    const live = await app.inject({ method: "GET", url: "/health/live" });
+    assert.equal(live.statusCode, 200);
+    const ready = await app.inject({ method: "GET", url: "/health/ready" });
+    assert.equal(ready.statusCode, 200);
+    const specification = await app.inject({
+      method: "GET",
+      url: "/api/v1/openapi.json",
+    });
+    assert.equal(specification.statusCode, 200);
+    assert.ok(
+      Object.keys(specification.json<{ paths: Record<string, unknown> }>().paths).includes(
+        "/api/v1/auth/register",
+      ),
+    );
+  });
+});

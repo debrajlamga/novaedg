@@ -1,0 +1,111 @@
+name: novaedge
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?Set POSTGRES_USER in the local environment}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set a local POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:?Set POSTGRES_DB in the local environment}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - novaedge-postgres-data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "$${POSTGRES_USER}" -d "$${POSTGRES_DB}"
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  migrate:
+    build:
+      context: .
+      target: build
+    command:
+      - npm
+      - run
+      - db:deploy
+      - --workspace
+      - "@novaedge/api"
+    environment:
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      target: runtime
+    environment:
+      NODE_ENV: development
+      DEPLOYMENT_ENVIRONMENT: local_docker
+      DEPLOYMENT_ENABLED: false
+      REMOTE_DEPLOYMENT_ENABLED: false
+      HOST: 0.0.0.0
+      PORT: 3001
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random bytes}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit CORS_ORIGINS}
+      DNSSEC_MASTER_KEY: ${DNSSEC_MASTER_KEY:-}
+      DNS_RESOLVERS: ${DNS_RESOLVERS:-9.9.9.9,149.112.112.112}
+      DNS_LOOKUP_TIMEOUT_MS: ${DNS_LOOKUP_TIMEOUT_MS:-2000}
+      DOMAIN_VERIFICATION_RESOLVERS: ${DOMAIN_VERIFICATION_RESOLVERS:-9.9.9.9,1.1.1.1}
+      DOMAIN_VERIFICATION_TTL_HOURS: ${DOMAIN_VERIFICATION_TTL_HOURS:-24}
+      DOMAIN_VERIFICATION_TIMEOUT_MS: ${DOMAIN_VERIFICATION_TIMEOUT_MS:-2000}
+      WORKER_ENABLED: false
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-30000}
+      WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-8}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 3s
+      retries: 3
+
+  worker:
+    build:
+      context: .
+      target: worker
+    environment:
+      NODE_ENV: development
+      API_HOST: 127.0.0.1
+      API_PORT: ${WORKER_HEALTH_PORT:-3002}
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random bytes}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit CORS_ORIGINS}
+      DNSSEC_MASTER_KEY: ${DNSSEC_MASTER_KEY:-}
+      WEB_URL: ${WEB_URL:-http://localhost:3000}
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://localhost:3001}
+      DOMAIN_VERIFICATION_BASE_URL: ${DOMAIN_VERIFICATION_BASE_URL:-}
+      DOMAIN_VERIFICATION_RESOLVERS: ${DOMAIN_VERIFICATION_RESOLVERS:-9.9.9.9,1.1.1.1}
+      DOMAIN_VERIFICATION_TIMEOUT_MS: ${DOMAIN_VERIFICATION_TIMEOUT_MS:-2000}
+      DOMAIN_VERIFICATION_TTL_HOURS: ${DOMAIN_VERIFICATION_TTL_HOURS:-24}
+      WORKER_ENABLED: true
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
+      WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-30000}
+      WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-8}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    stop_grace_period: 30s
+
+volumes:
+  novaedge-postgres-data:

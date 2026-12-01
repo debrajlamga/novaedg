@@ -1,0 +1,865 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum OrganizationRole {
+  OWNER
+  ADMIN
+  DEVELOPER
+  VIEWER
+}
+
+enum DnsZoneStatus {
+  PENDING
+  ACTIVE
+  PAUSED
+  ERROR
+}
+
+enum DnsRecordType {
+  A
+  AAAA
+  CNAME
+  MX
+  TXT
+  NS
+  SRV
+  CAA
+  PTR
+}
+
+enum DnsImportStatus {
+  PREVIEWED
+  SUCCEEDED
+  FAILED
+}
+
+enum DomainVerificationMethod {
+  TXT
+  CNAME
+  HTTP
+  HTTPS
+}
+
+enum DomainVerificationStatus {
+  PENDING
+  RUNNING
+  VERIFIED
+  FAILED
+  RETRY_SCHEDULED
+  EXPIRED
+}
+
+enum DomainNameserverKind {
+  EXPECTED
+  OBSERVED
+}
+
+enum DomainMonitorStatus {
+  ENABLED
+  PAUSED
+  ERROR
+}
+
+enum DomainMonitorAttemptStatus {
+  SUCCEEDED
+  FAILED
+  TIMEOUT
+}
+
+enum AuthoritativeZoneLoadStatus {
+  NOT_LOADED
+  LOADED
+  ERROR
+  RELOADING
+}
+
+enum AuthoritativeReplicaRole {
+  PRIMARY
+  SECONDARY
+}
+
+enum AuthoritativeTransferStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
+enum DnssecKeyRole {
+  KSK
+  ZSK
+}
+
+enum DnssecKeyStatus {
+  PENDING
+  ACTIVE
+  ROLLOVER
+  REVOKED
+  RETIRED
+}
+
+enum DnssecSigningStatus {
+  DISABLED
+  ENABLED
+  SIGNING
+  VALID
+  INVALID
+  ERROR
+}
+
+enum DnssecSigningJobStatus {
+  PENDING
+  RUNNING
+  RETRY_SCHEDULED
+  WAITING_ROLLOVER
+  SUCCEEDED
+  FAILED
+}
+
+enum DnssecSigningJobPhase {
+  SIGN_CURRENT_KEYS
+  RETIRE_ROLLOVER_KEYS
+}
+
+enum ProxyApplicationStatus {
+  DRAFT
+  ACTIVE
+  DISABLED
+  ARCHIVED
+}
+
+enum ProxyHostnameStatus {
+  PENDING
+  ENABLED
+  DISABLED
+  REMOVED
+}
+
+enum ProxyHostnameVerificationStatus {
+  PENDING
+  VERIFIED
+  FAILED
+  EXPIRED
+}
+
+enum ProxyOriginProtocol {
+  HTTP
+  HTTPS
+}
+
+enum ProxyConfigurationValidationStatus {
+  VALID
+  INVALID
+}
+
+enum ProxyActivationKind {
+  ACTIVATE
+  ROLLBACK
+  DEACTIVATE
+}
+
+enum ProxyActivationStatus {
+  SUCCEEDED
+  FAILED
+}
+
+enum ProxySynchronizationStatus {
+  PENDING
+  SYNCHRONIZING
+  SYNCHRONIZED
+  FAILED
+  RETRY_SCHEDULED
+  RUNTIME_UNAVAILABLE
+}
+
+model User {
+  id                         String                      @id @default(uuid()) @db.Uuid
+  email                      String                      @unique @db.VarChar(320)
+  passwordHash               String                      @db.VarChar(255)
+  createdAt                  DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime                    @updatedAt @db.Timestamptz(6)
+  memberships                OrganizationMember[]
+  refreshTokens              RefreshToken[]
+  createdApiKeys             ApiKey[]                    @relation("ApiKeyCreator")
+  auditLogs                  AuditLog[]
+  dnsChangeLogs              DnsChangeLog[]
+  dnsImportJobs              DnsImportJob[]
+  domainEvents               DomainEvent[]
+  proxyConfigurationVersions ProxyConfigurationVersion[]
+  proxyActivations           ProxyActivation[]
+}
+
+model Organization {
+  id                         String                      @id @default(uuid()) @db.Uuid
+  name                       String                      @db.VarChar(120)
+  slug                       String                      @unique @db.VarChar(63)
+  createdAt                  DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime                    @updatedAt @db.Timestamptz(6)
+  members                    OrganizationMember[]
+  projects                   Project[]
+  apiKeys                    ApiKey[]
+  auditLogs                  AuditLog[]
+  dnsZones                   DnsZone[]
+  dnsChangeLogs              DnsChangeLog[]
+  dnsImportJobs              DnsImportJob[]
+  managedDomains             ManagedDomain[]
+  domainEvents               DomainEvent[]
+  proxyApplications          ProxyApplication[]
+  proxyHostnames             ProxyHostname[]
+  proxyOrigins               ProxyOrigin[]
+  proxyConfigurationVersions ProxyConfigurationVersion[]
+  proxyActivations           ProxyActivation[]
+  proxySynchronizations      ProxySynchronization[]
+}
+
+model OrganizationMember {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  userId         String           @db.Uuid
+  role           OrganizationRole @default(VIEWER)
+  createdAt      DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @db.Timestamptz(6)
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  user           User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, userId])
+  @@index([userId])
+  @@index([organizationId, role])
+}
+
+model Project {
+  id                         String                      @id @default(uuid()) @db.Uuid
+  organizationId             String                      @db.Uuid
+  name                       String                      @db.VarChar(120)
+  slug                       String                      @db.VarChar(63)
+  description                String?                     @db.VarChar(500)
+  archivedAt                 DateTime?                   @db.Timestamptz(6)
+  createdAt                  DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime                    @updatedAt @db.Timestamptz(6)
+  organization               Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  dnsZones                   DnsZone[]
+  managedDomains             ManagedDomain[]
+  proxyApplications          ProxyApplication[]
+  proxyConfigurationVersions ProxyConfigurationVersion[]
+
+  @@unique([organizationId, slug])
+  @@unique([organizationId, id])
+  @@index([organizationId, archivedAt])
+}
+
+model ProxyApplication {
+  id                           String                      @id @default(uuid()) @db.Uuid
+  organizationId               String                      @db.Uuid
+  projectId                    String?                     @db.Uuid
+  name                         String                      @db.VarChar(120)
+  slug                         String                      @db.VarChar(63)
+  description                  String?                     @db.VarChar(500)
+  status                       ProxyApplicationStatus      @default(DRAFT)
+  archivedAt                   DateTime?                   @db.Timestamptz(6)
+  createdAt                    DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                    DateTime                    @updatedAt @db.Timestamptz(6)
+  activeConfigurationVersionId String?                     @db.Uuid
+  organization                 Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project                      Project?                    @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict)
+  activeConfigurationVersion   ProxyConfigurationVersion?  @relation("ProxyApplicationActiveConfiguration", fields: [organizationId, id, activeConfigurationVersionId], references: [organizationId, proxyApplicationId, id], onDelete: Restrict)
+  hostnames                    ProxyHostname[]
+  origins                      ProxyOrigin[]
+  configurationVersions        ProxyConfigurationVersion[] @relation("ProxyApplicationVersions")
+  activations                  ProxyActivation[]
+  synchronization              ProxySynchronization?
+
+  @@unique([organizationId, slug])
+  @@unique([organizationId, id])
+  @@index([organizationId, status, createdAt])
+  @@index([organizationId, projectId])
+}
+
+model ProxyHostname {
+  id                 String                          @id @default(uuid()) @db.Uuid
+  organizationId     String                          @db.Uuid
+  proxyApplicationId String                          @db.Uuid
+  managedDomainId    String?                         @db.Uuid
+  hostname           String                          @db.VarChar(253)
+  status             ProxyHostnameStatus             @default(PENDING)
+  verificationStatus ProxyHostnameVerificationStatus @default(PENDING)
+  enabled            Boolean                         @default(false)
+  removedAt          DateTime?                       @db.Timestamptz(6)
+  createdAt          DateTime                        @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime                        @updatedAt @db.Timestamptz(6)
+  organization       Organization                    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication                @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  managedDomain      ManagedDomain?                  @relation(fields: [organizationId, managedDomainId], references: [organizationId, id], onDelete: Restrict)
+
+  @@unique([hostname])
+  @@unique([organizationId, hostname])
+  @@unique([organizationId, id])
+  @@index([proxyApplicationId, status])
+  @@index([organizationId, verificationStatus])
+  @@index([managedDomainId])
+}
+
+model ProxyOrigin {
+  id                 String              @id @default(uuid()) @db.Uuid
+  organizationId     String              @db.Uuid
+  proxyApplicationId String              @db.Uuid
+  originHostname     String              @db.VarChar(253)
+  originPort         Int
+  protocol           ProxyOriginProtocol @default(HTTPS)
+  priority           Int                 @default(100)
+  weight             Int                 @default(100)
+  enabled            Boolean             @default(true)
+  tlsVerification    Boolean             @default(true)
+  connectTimeoutMs   Int                 @default(5000)
+  responseTimeoutMs  Int                 @default(30000)
+  requestTimeoutMs   Int                 @default(60000)
+  originBasePath     String              @default("") @db.VarChar(512)
+  secretReference    String?             @db.VarChar(500)
+  removedAt          DateTime?           @db.Timestamptz(6)
+  createdAt          DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
+  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([proxyApplicationId, originHostname, originPort, protocol])
+  @@unique([organizationId, id])
+  @@index([organizationId, enabled, priority])
+  @@index([proxyApplicationId, enabled, priority])
+}
+
+model ProxyConfigurationVersion {
+  id                      String                             @id @default(uuid()) @db.Uuid
+  organizationId          String                             @db.Uuid
+  proxyApplicationId      String                             @db.Uuid
+  projectId               String?                            @db.Uuid
+  version                 Int
+  snapshotJson            Json
+  snapshotHash            String                             @db.Char(64)
+  validationStatus        ProxyConfigurationValidationStatus @default(VALID)
+  validationErrors        Json?
+  createdById             String?                            @db.Uuid
+  createdAt               DateTime                           @default(now()) @db.Timestamptz(6)
+  organization            Organization                       @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  application             ProxyApplication                   @relation("ProxyApplicationVersions", fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Restrict)
+  project                 Project?                           @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict)
+  createdBy               User?                              @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  activeApplications      ProxyApplication[]                 @relation("ProxyApplicationActiveConfiguration")
+  activations             ProxyActivation[]
+  pendingSynchronizations ProxySynchronization[]             @relation("ProxySynchronizationDesiredVersion")
+
+  @@unique([proxyApplicationId, version])
+  @@unique([organizationId, proxyApplicationId, id])
+  @@index([organizationId, createdAt])
+  @@index([proxyApplicationId, createdAt])
+  @@index([snapshotHash])
+}
+
+model ProxyActivation {
+  id                             String                     @id @default(uuid()) @db.Uuid
+  organizationId                 String                     @db.Uuid
+  proxyApplicationId             String                     @db.Uuid
+  configurationVersionId         String?                    @db.Uuid
+  previousConfigurationVersionId String?                    @db.Uuid
+  kind                           ProxyActivationKind
+  status                         ProxyActivationStatus
+  requestId                      String                     @db.VarChar(100)
+  errorCode                      String?                    @db.VarChar(80)
+  createdById                    String?                    @db.Uuid
+  createdAt                      DateTime                   @default(now()) @db.Timestamptz(6)
+  organization                   Organization               @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  application                    ProxyApplication           @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  configurationVersion           ProxyConfigurationVersion? @relation(fields: [organizationId, proxyApplicationId, configurationVersionId], references: [organizationId, proxyApplicationId, id], onDelete: Restrict)
+  createdBy                      User?                      @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, proxyApplicationId, createdAt])
+  @@index([configurationVersionId, createdAt])
+}
+
+model ProxySynchronization {
+  id                          String                     @id @default(uuid()) @db.Uuid
+  organizationId              String                     @db.Uuid
+  proxyApplicationId          String                     @unique @db.Uuid
+  desiredVersionId            String?                    @db.Uuid
+  desiredVersion              Int?
+  desiredHash                 String?                    @db.Char(64)
+  desiredConfigurationVersion ProxyConfigurationVersion? @relation("ProxySynchronizationDesiredVersion", fields: [organizationId, proxyApplicationId, desiredVersionId], references: [organizationId, proxyApplicationId, id], onDelete: Restrict)
+  runtimeVersion              Int?
+  runtimeHash                 String?                    @db.Char(64)
+  status                      ProxySynchronizationStatus @default(PENDING)
+  attemptCount                Int                        @default(0)
+  lastAttemptAt               DateTime?                  @db.Timestamptz(6)
+  lastSuccessAt               DateTime?                  @db.Timestamptz(6)
+  nextRetryAt                 DateTime?                  @db.Timestamptz(6)
+  runtimeGeneration           Int                        @default(0)
+  errorCode                   String?                    @db.VarChar(80)
+  createdAt                   DateTime                   @default(now()) @db.Timestamptz(6)
+  updatedAt                   DateTime                   @updatedAt @db.Timestamptz(6)
+  organization                Organization               @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  application                 ProxyApplication           @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId])
+  @@index([status, nextRetryAt])
+  @@index([organizationId, status])
+}
+
+model ProxyRuntimeSyncState {
+  id                  Int                        @id @default(1)
+  desiredGeneration   Int                        @default(0)
+  desiredManifestHash String?                    @db.Char(64)
+  runtimeGeneration   Int                        @default(0)
+  runtimeManifestHash String?                    @db.Char(64)
+  status              ProxySynchronizationStatus @default(RUNTIME_UNAVAILABLE)
+  attemptCount        Int                        @default(0)
+  lastAttemptAt       DateTime?                  @db.Timestamptz(6)
+  lastSuccessAt       DateTime?                  @db.Timestamptz(6)
+  nextRetryAt         DateTime?                  @db.Timestamptz(6)
+  errorCode           String?                    @db.VarChar(80)
+  updatedAt           DateTime                   @updatedAt @db.Timestamptz(6)
+}
+
+model DnsZone {
+  id                 String                  @id @default(uuid()) @db.Uuid
+  organizationId     String                  @db.Uuid
+  projectId          String?                 @db.Uuid
+  domain             String                  @unique @db.VarChar(253)
+  status             DnsZoneStatus           @default(PENDING)
+  defaultTtl         Int                     @default(3600)
+  createdAt          DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime                @updatedAt @db.Timestamptz(6)
+  organization       Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project            Project?                @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict)
+  records            DnsRecord[]
+  soa                DnsZoneSoa?
+  changeLogs         DnsChangeLog[]
+  importJobs         DnsImportJob[]
+  managedDomains     ManagedDomain[]
+  authoritativeState AuthoritativeZoneState?
+  dnssecState        DnssecState?
+  dnssecKeys         DnssecKey[]
+  dnssecSignatures   DnssecSignature[]
+  dnssecNsecs        DnssecNsec[]
+  dnssecSigningJob   DnssecSigningJob?
+
+  @@unique([organizationId, id])
+  @@index([organizationId, status, createdAt])
+  @@index([projectId])
+}
+
+model AuthoritativeZoneState {
+  id                      String                      @id @default(uuid()) @db.Uuid
+  zoneId                  String                      @unique @db.Uuid
+  role                    AuthoritativeReplicaRole    @default(PRIMARY)
+  loadStatus              AuthoritativeZoneLoadStatus @default(NOT_LOADED)
+  version                 Int                         @default(0)
+  serial                  BigInt                      @default(0)
+  sourceHash              String                      @db.Char(64)
+  loadedAt                DateTime?                   @db.Timestamptz(6)
+  lastReloadAt            DateTime?                   @db.Timestamptz(6)
+  lastError               String?                     @db.VarChar(500)
+  secondaryRefreshSeconds Int                         @default(3600)
+  secondaryRetrySeconds   Int                         @default(600)
+  secondaryExpireSeconds  Int                         @default(604800)
+  createdAt               DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt               DateTime                    @updatedAt @db.Timestamptz(6)
+  zone                    DnsZone                     @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  transfers               AuthoritativeTransfer[]
+
+  @@index([loadStatus, updatedAt])
+}
+
+model AuthoritativeTransfer {
+  id           String                      @id @default(uuid()) @db.Uuid
+  stateId      String                      @db.Uuid
+  transferType String                      @db.VarChar(10)
+  status       AuthoritativeTransferStatus @default(PENDING)
+  fromSerial   BigInt
+  toSerial     BigInt
+  requestedAt  DateTime                    @default(now()) @db.Timestamptz(6)
+  completedAt  DateTime?                   @db.Timestamptz(6)
+  errorCode    String?                     @db.VarChar(80)
+  state        AuthoritativeZoneState      @relation(fields: [stateId], references: [id], onDelete: Cascade)
+
+  @@index([stateId, requestedAt])
+  @@index([status, requestedAt])
+}
+
+model ManagedDomain {
+  id              String                 @id @default(uuid()) @db.Uuid
+  organizationId  String                 @db.Uuid
+  projectId       String?                @db.Uuid
+  dnsZoneId       String?                @db.Uuid
+  domain          String                 @unique @db.VarChar(253)
+  lastCheckedAt   DateTime?              @db.Timestamptz(6)
+  createdAt       DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime               @updatedAt @db.Timestamptz(6)
+  organization    Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  project         Project?               @relation(fields: [organizationId, projectId], references: [organizationId, id], onDelete: Restrict)
+  dnsZone         DnsZone?               @relation(fields: [organizationId, dnsZoneId], references: [organizationId, id], onDelete: Restrict)
+  verifications   DomainVerification[]
+  nameservers     DomainNameserver[]
+  settings        DomainSettings?
+  events          DomainEvent[]
+  monitoring      DomainMonitoringJob?
+  monitorAttempts DomainMonitorAttempt[]
+  proxyHostnames  ProxyHostname[]
+
+  @@unique([organizationId, id])
+  @@index([organizationId, createdAt])
+  @@index([projectId])
+  @@index([dnsZoneId])
+}
+
+model DomainVerification {
+  id            String                   @id @default(uuid()) @db.Uuid
+  domainId      String                   @db.Uuid
+  method        DomainVerificationMethod
+  status        DomainVerificationStatus @default(PENDING)
+  tokenHash     String                   @db.Char(64)
+  expiresAt     DateTime                 @db.Timestamptz(6)
+  attemptCount  Int                      @default(0)
+  attemptNumber Int                      @default(0)
+  runningAt     DateTime?                @db.Timestamptz(6)
+  leaseUntil    DateTime?                @db.Timestamptz(6)
+  retryAt       DateTime?                @db.Timestamptz(6)
+  completedAt   DateTime?                @db.Timestamptz(6)
+  errorCode     String?                  @db.VarChar(80)
+  lastCheckedAt DateTime?                @db.Timestamptz(6)
+  verifiedAt    DateTime?                @db.Timestamptz(6)
+  createdAt     DateTime                 @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime                 @updatedAt @db.Timestamptz(6)
+  domain        ManagedDomain            @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  @@index([domainId, createdAt])
+  @@index([status, expiresAt])
+}
+
+model DomainNameserver {
+  id            String               @id @default(uuid()) @db.Uuid
+  domainId      String               @db.Uuid
+  hostname      String               @db.VarChar(253)
+  kind          DomainNameserverKind
+  lastCheckedAt DateTime?            @db.Timestamptz(6)
+  createdAt     DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime             @updatedAt @db.Timestamptz(6)
+  domain        ManagedDomain        @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  @@unique([domainId, hostname, kind])
+  @@index([domainId, kind])
+}
+
+model DomainSettings {
+  id        String        @id @default(uuid()) @db.Uuid
+  domainId  String        @unique @db.Uuid
+  label     String?       @db.VarChar(120)
+  notes     String?       @db.VarChar(500)
+  createdAt DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime      @updatedAt @db.Timestamptz(6)
+  domain    ManagedDomain @relation(fields: [domainId], references: [id], onDelete: Cascade)
+}
+
+model DomainEvent {
+  id               String         @id @default(uuid()) @db.Uuid
+  organizationId   String         @db.Uuid
+  domainId         String?        @db.Uuid
+  domainIdSnapshot String         @db.Uuid
+  actorId          String?        @db.Uuid
+  operation        String         @db.VarChar(80)
+  previousValue    Json?
+  newValue         Json?
+  requestId        String         @db.VarChar(100)
+  createdAt        DateTime       @default(now()) @db.Timestamptz(6)
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  domain           ManagedDomain? @relation(fields: [domainId], references: [id], onDelete: SetNull)
+  actor            User?          @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([domainId, createdAt])
+  @@index([domainIdSnapshot, createdAt])
+}
+
+model DomainMonitoringJob {
+  id                  String              @id @default(uuid()) @db.Uuid
+  domainId            String              @unique @db.Uuid
+  status              DomainMonitorStatus @default(ENABLED)
+  intervalMs          Int
+  nextCheckAt         DateTime
+  lastCheckedAt       DateTime?           @db.Timestamptz(6)
+  lastSuccessAt       DateTime?           @db.Timestamptz(6)
+  lastFailureAt       DateTime?           @db.Timestamptz(6)
+  consecutiveFailures Int                 @default(0)
+  failureCount        Int                 @default(0)
+  runningAt           DateTime?           @db.Timestamptz(6)
+  leaseUntil          DateTime?           @db.Timestamptz(6)
+  createdAt           DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime            @updatedAt @db.Timestamptz(6)
+  domain              ManagedDomain       @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextCheckAt])
+}
+
+model DomainMonitorAttempt {
+  id             String                     @id @default(uuid()) @db.Uuid
+  domainId       String                     @db.Uuid
+  status         DomainMonitorAttemptStatus
+  durationMs     Int
+  responseStatus String                     @db.VarChar(40)
+  errorCode      String?                    @db.VarChar(80)
+  createdAt      DateTime                   @default(now()) @db.Timestamptz(6)
+  domain         ManagedDomain              @relation(fields: [domainId], references: [id], onDelete: Cascade)
+
+  @@index([domainId, createdAt])
+  @@index([status, createdAt])
+}
+
+model DnssecState {
+  id               String              @id @default(uuid()) @db.Uuid
+  zoneId           String              @unique @db.Uuid
+  status           DnssecSigningStatus @default(DISABLED)
+  nsecMode         String              @default("NSEC") @db.VarChar(10)
+  signedSerial     BigInt              @default(0)
+  signedSourceHash String              @default("") @db.Char(64)
+  inceptionAt      DateTime?           @db.Timestamptz(6)
+  expiresAt        DateTime?           @db.Timestamptz(6)
+  lastSignedAt     DateTime?           @db.Timestamptz(6)
+  lastValidationAt DateTime?           @db.Timestamptz(6)
+  lastError        String?             @db.VarChar(500)
+  createdAt        DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime            @updatedAt @db.Timestamptz(6)
+  zone             DnsZone             @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  ksk              DnssecKey?          @relation("DnssecKsk", fields: [kskId], references: [id], onDelete: SetNull)
+  zsk              DnssecKey?          @relation("DnssecZsk", fields: [zskId], references: [id], onDelete: SetNull)
+  kskId            String?             @db.Uuid
+  zskId            String?             @db.Uuid
+
+  @@index([status, updatedAt])
+}
+
+model DnssecSigningJob {
+  id            String                 @id @default(uuid()) @db.Uuid
+  zoneId        String                 @unique @db.Uuid
+  status        DnssecSigningJobStatus @default(PENDING)
+  phase         DnssecSigningJobPhase  @default(SIGN_CURRENT_KEYS)
+  attempts      Int                    @default(0)
+  availableAt   DateTime               @default(now()) @db.Timestamptz(6)
+  leaseUntil    DateTime?              @db.Timestamptz(6)
+  requestedById String                 @db.Uuid
+  requestId     String                 @db.VarChar(100)
+  lastError     String?                @db.VarChar(500)
+  createdAt     DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime               @updatedAt @db.Timestamptz(6)
+  zone          DnsZone                @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@index([status, availableAt])
+  @@index([status, leaseUntil])
+}
+
+model DnssecKey {
+  id                  String          @id @default(uuid()) @db.Uuid
+  zoneId              String          @db.Uuid
+  role                DnssecKeyRole
+  status              DnssecKeyStatus @default(PENDING)
+  algorithm           Int             @default(13)
+  flags               Int
+  keyTag              Int
+  publicKey           String          @db.Text
+  publicKeyHash       String          @db.Char(64)
+  privateKeyEncrypted String          @db.Text
+  privateKeyIv        String          @db.Char(24)
+  privateKeyTag       String          @db.Char(32)
+  activatedAt         DateTime?       @db.Timestamptz(6)
+  revokedAt           DateTime?       @db.Timestamptz(6)
+  retiredAt           DateTime?       @db.Timestamptz(6)
+  createdAt           DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime        @updatedAt @db.Timestamptz(6)
+  zone                DnsZone         @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  kskStates           DnssecState[]   @relation("DnssecKsk")
+  zskStates           DnssecState[]   @relation("DnssecZsk")
+
+  @@unique([zoneId, role, publicKeyHash])
+  @@index([zoneId, role, status])
+  @@index([keyTag])
+}
+
+model DnssecSignature {
+  id              String   @id @default(uuid()) @db.Uuid
+  zoneId          String   @db.Uuid
+  ownerName       String   @db.VarChar(253)
+  typeCovered     String   @db.VarChar(10)
+  keyTag          Int
+  algorithm       Int      @default(13)
+  labels          Int
+  originalTtl     Int
+  inceptionEpoch  Int
+  expirationEpoch Int
+  signature       String   @db.Text
+  signersName     String   @db.VarChar(253)
+  sourceHash      String   @db.Char(64)
+  createdAt       DateTime @default(now()) @db.Timestamptz(6)
+  zone            DnsZone  @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@unique([zoneId, ownerName, typeCovered, sourceHash, keyTag])
+  @@index([zoneId, ownerName, typeCovered])
+  @@index([expirationEpoch])
+}
+
+model DnssecNsec {
+  id         String   @id @default(uuid()) @db.Uuid
+  zoneId     String   @db.Uuid
+  ownerName  String   @db.VarChar(253)
+  nextDomain String   @db.VarChar(253)
+  rrtypes    String[]
+  sourceHash String   @db.Char(64)
+  createdAt  DateTime @default(now()) @db.Timestamptz(6)
+  zone       DnsZone  @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+
+  @@unique([zoneId, ownerName, sourceHash])
+  @@index([zoneId, ownerName])
+}
+
+model DnsRecord {
+  id         String         @id @default(uuid()) @db.Uuid
+  zoneId     String         @db.Uuid
+  name       String         @db.VarChar(253)
+  type       DnsRecordType
+  content    String         @db.VarChar(4096)
+  ttl        Int
+  priority   Int            @default(0)
+  weight     Int            @default(0)
+  port       Int            @default(0)
+  caaFlags   Int            @default(0)
+  caaTag     String         @default("") @db.VarChar(15)
+  createdAt  DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt  DateTime       @updatedAt @db.Timestamptz(6)
+  zone       DnsZone        @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+  changeLogs DnsChangeLog[]
+
+  @@unique([zoneId, name, type, content, priority, weight, port, caaFlags, caaTag])
+  @@index([zoneId, name, type])
+  @@index([zoneId, createdAt])
+}
+
+model DnsZoneSoa {
+  id        String   @id @default(uuid()) @db.Uuid
+  zoneId    String   @unique @db.Uuid
+  mname     String   @db.VarChar(253)
+  rname     String   @db.VarChar(253)
+  serial    BigInt
+  refresh   BigInt
+  retry     BigInt
+  expire    BigInt
+  minimum   BigInt
+  ttl       Int
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+  zone      DnsZone  @relation(fields: [zoneId], references: [id], onDelete: Cascade)
+}
+
+model DnsChangeLog {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  zoneId         String?      @db.Uuid
+  zoneIdSnapshot String       @db.Uuid
+  recordId       String?      @db.Uuid
+  actorId        String?      @db.Uuid
+  zoneDomain     String       @db.VarChar(253)
+  operation      String       @db.VarChar(80)
+  previousValue  Json?
+  newValue       Json?
+  requestId      String       @db.VarChar(100)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  zone           DnsZone?     @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  record         DnsRecord?   @relation(fields: [recordId], references: [id], onDelete: SetNull)
+  actor          User?        @relation(fields: [actorId], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([zoneId, createdAt])
+  @@index([zoneIdSnapshot, createdAt])
+}
+
+model DnsImportJob {
+  id               String          @id @default(uuid()) @db.Uuid
+  organizationId   String          @db.Uuid
+  zoneId           String?         @db.Uuid
+  requestedById    String?         @db.Uuid
+  requestId        String          @db.VarChar(100)
+  sourceSha256     String          @db.Char(64)
+  status           DnsImportStatus
+  recordsTotal     Int
+  importedRecords  Int             @default(0)
+  validationErrors Json?
+  createdAt        DateTime        @default(now()) @db.Timestamptz(6)
+  completedAt      DateTime?       @db.Timestamptz(6)
+  organization     Organization    @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  zone             DnsZone?        @relation(fields: [zoneId], references: [id], onDelete: SetNull)
+  requestedBy      User?           @relation(fields: [requestedById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, createdAt])
+  @@index([zoneId, createdAt])
+}
+
+model ApiKey {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  createdById    String       @db.Uuid
+  name           String       @db.VarChar(120)
+  keyHash        String       @unique @db.Char(64)
+  scopes         String[]     @default([])
+  expiresAt      DateTime?    @db.Timestamptz(6)
+  lastUsedAt     DateTime?    @db.Timestamptz(6)
+  revokedAt      DateTime?    @db.Timestamptz(6)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy      User         @relation("ApiKeyCreator", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, revokedAt])
+  @@index([createdById])
+}
+
+model RefreshToken {
+  id                String        @id @default(uuid()) @db.Uuid
+  userId            String        @db.Uuid
+  familyId          String        @db.Uuid
+  tokenHash         String        @unique @db.Char(64)
+  expiresAt         DateTime      @db.Timestamptz(6)
+  revokedAt         DateTime?     @db.Timestamptz(6)
+  replacedByTokenId String?       @unique @db.Uuid
+  createdAt         DateTime      @default(now()) @db.Timestamptz(6)
+  user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
+  replacedBy        RefreshToken? @relation("RefreshRotation", fields: [replacedByTokenId], references: [id], onDelete: SetNull)
+  replaces          RefreshToken? @relation("RefreshRotation")
+
+  @@index([userId, expiresAt])
+  @@index([familyId, revokedAt])
+}
+
+model AuditLog {
+  id             String        @id @default(uuid()) @db.Uuid
+  actorId        String?       @db.Uuid
+  organizationId String?       @db.Uuid
+  action         String        @db.VarChar(100)
+  resourceType   String        @db.VarChar(80)
+  resourceId     String?       @db.VarChar(80)
+  requestId      String        @db.VarChar(100)
+  metadata       Json?
+  createdAt      DateTime      @default(now()) @db.Timestamptz(6)
+  actor          User?         @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  organization   Organization? @relation(fields: [organizationId], references: [id], onDelete: SetNull)
+
+  @@index([actorId, createdAt])
+  @@index([organizationId, createdAt])
+  @@index([resourceType, resourceId])
+}
+
+model RateLimitBucket {
+  key       String   @id @db.Char(64)
+  count     Int
+  resetAt   DateTime @db.Timestamptz(6)
+  updatedAt DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([resetAt])
+}

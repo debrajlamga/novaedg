@@ -1,0 +1,9 @@
+CREATE TYPE "DnssecSigningJobPhase" AS ENUM (
+    'SIGN_CURRENT_KEYS',
+    'RETIRE_ROLLOVER_KEYS'
+);
+
+ALTER TYPE "DnssecSigningJobStatus" ADD VALUE 'WAITING_ROLLOVER';
+
+ALTER TABLE "DnssecSigningJob"
+    ADD COLUMN "phase" "DnssecSigningJobPhase" NOT NULL DEFAULT 'SIGN_CURRENT_KEYS';

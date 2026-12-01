@@ -1,0 +1,21 @@
+{
+  "mode": "local-development",
+  "listen": {
+    "host": "127.0.0.1",
+    "port": 3080
+  },
+  "allowedLocalOriginAddresses": [
+    "127.0.0.1"
+  ],
+  "routes": [
+    {
+      "hostname": "app.local.test",
+      "originProtocol": "http",
+      "originHostname": "127.0.0.1",
+      "originPort": 8081,
+      "enabled": true,
+      "requestTimeoutMs": 5000,
+      "originBasePath": ""
+    }
+  ]
+}

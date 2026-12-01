@@ -1,0 +1,1 @@
+The AI agent should create and maintain these living project files during Milestone 0: docs/DEVELOPMENT_STATUS.md, docs/TASKS.md, docs/DECISIONS.md, docs/KNOWN_LIMITATIONS.md, docs/SECURITY_REVIEW_LOG.md.

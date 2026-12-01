@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.test-dist/
+.next/
+**/.next/
+.turbo/
+coverage/
+.env
+.env.*
+!.env.example
+apps/api/src/generated/
+.DS_Store
+npm-debug.log*

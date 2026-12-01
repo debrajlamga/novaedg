@@ -1,0 +1,145 @@
+import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { once } from "node:events";
+import {
+  parseProxyConfiguration,
+} from "./proxy-config.js";
+import {
+  closeProxyServer,
+  startProxyRuntime,
+} from "./proxy-runtime.js";
+import { startProxyRuntimeSynchronization } from "./proxy-runtime-sync.js";
+import {
+  createProxyRuntimeManifest,
+  parseProxyRuntimeAcknowledgement,
+  readProxySyncFile,
+  writeProxySyncFile,
+  type ProxyRuntimeApplicationSnapshot,
+} from "./proxy-sync-protocol.js";
+import { configurationHash } from "./canonical-json.js";
+
+const quietLogger = {
+  info: () => undefined,
+  error: () => undefined,
+};
+
+async function reservePort(): Promise<number> {
+  const server = http.createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Expected a loopback TCP address");
+  }
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  });
+  return address.port;
+}
+
+async function waitForAcknowledgement(directory: string, generation: number) {
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    const raw = await readProxySyncFile(directory, "acknowledgement.json");
+    if (raw !== null) {
+      const acknowledgement = parseProxyRuntimeAcknowledgement(raw);
+      if (acknowledgement.observedGeneration === generation) {
+        return acknowledgement;
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("Proxy runtime did not acknowledge the manifest");
+}
+
+test("runtime file synchronization acknowledges verified snapshots and preserves live routes on failure", async () => {
+  const origin = http.createServer((_request, response) => response.end("last-known-good"));
+  origin.listen(0, "127.0.0.1");
+  await once(origin, "listening");
+  const originAddress = origin.address();
+  if (!originAddress || typeof originAddress === "string") {
+    throw new Error("Expected origin TCP address");
+  }
+  const configuration = parseProxyConfiguration({
+    mode: "local-development",
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    listen: { host: "127.0.0.1", port: await reservePort() },
+    routes: [{
+      hostname: "sync.example.test",
+      originProtocol: "http",
+      originHostname: "127.0.0.1",
+      originPort: originAddress.port,
+      enabled: true,
+      requestTimeoutMs: 2_000,
+    }],
+  });
+  const appSnapshot: ProxyRuntimeApplicationSnapshot = {
+    applicationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    versionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    version: 1,
+    hash: configurationHash(configuration),
+    configuration,
+  };
+  const manifest = createProxyRuntimeManifest(1, [appSnapshot], configuration);
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-runtime-sync-"));
+  const runtime = await startProxyRuntime(configuration, {
+    logger: quietLogger,
+    resolver: async () => [{
+      address: "127.0.0.1",
+      family: 4,
+    }],
+  });
+  const synchronization = startProxyRuntimeSynchronization(
+    runtime,
+    directory,
+    quietLogger,
+  );
+  try {
+    await writeProxySyncFile(directory, "manifest.json", manifest);
+    const success = await waitForAcknowledgement(directory, 1);
+    assert.equal(success.errorCode, null);
+    assert.equal(success.activeGeneration, 1);
+    assert.equal(success.activeHash, manifest.hash);
+    assert.deepEqual(runtime.status().applications, [{
+      applicationId: appSnapshot.applicationId,
+      organizationId: appSnapshot.organizationId,
+      versionId: appSnapshot.versionId,
+      version: appSnapshot.version,
+      hash: appSnapshot.hash,
+    }]);
+
+    await writeProxySyncFile(directory, "manifest.json", {
+      ...manifest,
+      generation: 2,
+      hash: "0".repeat(64),
+    });
+    const failure = await waitForAcknowledgement(directory, 2);
+    assert.equal(failure.observedGeneration, 2);
+    assert.equal(failure.errorCode, "snapshot_integrity_failed");
+    assert.equal(failure.activeGeneration, 1);
+    assert.equal(runtime.status().generation, 1);
+
+    const response = await new Promise<http.IncomingMessage>((resolve, reject) => {
+      const request = http.request(
+        `http://127.0.0.1:${runtime.address.port}/`,
+        { headers: { host: "sync.example.test" } },
+        resolve,
+      );
+      request.once("error", reject);
+      request.end();
+    });
+    const chunks: Buffer[] = [];
+    for await (const chunk of response) chunks.push(Buffer.from(chunk));
+    assert.equal(Buffer.concat(chunks).toString(), "last-known-good");
+  } finally {
+    await synchronization.stop();
+    await runtime.close();
+    await closeProxyServer(origin, 1_000);
+    await rm(directory, { recursive: true, force: true });
+  }
+});

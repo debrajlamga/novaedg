@@ -1,0 +1,199 @@
+# Development Status
+
+Last updated: 2026-12-01
+
+## Overall milestone status
+
+| Milestone | Status | Progress |
+|---|---|---|
+| M0 — Foundation | In Progress | 8/9 tasks (89%); Docker runtime and remote CI evidence remain outstanding. |
+| M1 — Public Website & Design System | Verified | 9/9 tasks (100%); 64 public routes, responsive design system and browser checks. |
+| M2 — Backend & Cloud Platform Foundation | PASS by stated completion criteria | 11/12 task groups (92%); implementation, tests and builds pass. Container runtime and remote CI remain unverified. |
+| M3 — DNS Management Control Plane | In Progress | 10/14 task groups (71%); backend checks and core browser/resolver flows passed. Some UI operations remain unverified. Authoritative DNS/DNSSEC are implemented in later M5–M7 local milestones, not by M3 itself. |
+| M4 — Domain Management System | In Progress / 12/13 task groups (92%) | Domain schema, API, verification, nameserver diagnostics and dashboard routes are implemented and the full workspace check passes. Registrar, live public challenge success and authoritative DNS remain blocked. |
+| M4.1 — Live Verification & Quality Gate | In Progress / 9/12 task groups (75%) | Independent resolver and HTTP-pinning implementation, persistent monitoring, security tests and six-width browser checks are implemented. Public TXT/CNAME/HTTP success is blocked without a controlled public domain and HTTPS endpoint. |
+| M4.2 — Public Verification Environment & Deployment | FAIL / BLOCKED / 8/12 implementation groups | Production env, Docker/worker targets, migration lifecycle, worker leases and CI scaffolding are implemented locally. Public TXT/CNAME/HTTP/HTTPS, Docker runtime deployment and remote CI remain blocked. |
+| M4.3 — External Deployment & Live Verification | BLOCKED / 6/12 locally complete | Production Caddy/API/web/worker topology and deployment docs are prepared. External server, domain/DNS, public TLS, public verification and remote CI require authorization. |
+| M4.4 — Infrastructure Configuration & Readiness | PASS / local-only | Environment separation, infrastructure variables, fail-safe deployment guards and a sanitized readiness API/dashboard are implemented and tested. M5 and external infrastructure remain gated. |
+| M5 — Authoritative DNS Core | LOCAL PASS / PUBLIC BLOCKED | Loopback UDP/TCP authoritative answers, zone reload/version/serial state, AXFR/IXFR simulation and dashboard status are implemented. Public nameservers and replication remain blocked; DNSSEC was added by later M6–M7 local work. |
+| M6 — DNSSEC Signing & Validation | LOCAL FOUNDATION PASS / PUBLIC DNSSEC BLOCKED | Real P-256 KSK/ZSK keys, AES-GCM private-key encryption, SHA-256 DS, RRSIG signing/validation and NSEC foundation are implemented. Public delegation and HSM/KMS custody remain blocked. |
+| M7 — DNSSEC Authoritative Integration | LOCAL ACCEPTANCE PASS / PUBLIC DNSSEC BLOCKED | M7.4 local recovery gaps, independent validation and database-backed ZSK rollover are documented as passed. Docker image builds and public DNSSEC remain blocked. See [M7.4 report](M7.4_IMPLEMENTATION_REPORT.md). |
+| M8.0 — Architecture Audit & Plan | PASS | Repository audit, selected local proxy/data-plane boundary, staged milestones, security risks, dependencies and gates are documented in [M8_IMPLEMENTATION_PLAN.md](M8_IMPLEMENTATION_PLAN.md). |
+| M8.1 — Secure Local Reverse Proxy | PASS (local acceptance) | Separate local runtime, strict JSON configuration and SSRF protections pass two full quality gates (API 95/95 including DB integration and 27 proxy tests; Web 6/6). HTTPS trusted success, hostname mismatch and untrusted-certificate tests pass. A real TCP SYN stall is confirmed in an ephemeral network namespace with bounded 504 and cleanup evidence. See [acceptance report](M8.1_ACCEPTANCE_REPORT.md), [M8.1.2 report](M8.1.2_IMPLEMENTATION_REPORT.md) and [runtime guide](M8.1_PROXY_RUNTIME_GUIDE.md). M8.2.0–M8.2.3 are now complete; M9 is not started. |
+| M8.2.0 — Hostname Routing & Origin Management Audit | PASS (audit only) | Repository, API, Prisma, domain verification, workers, dashboard and M8.1 runtime integration points audited. Database/API/UI/snapshot/testing/milestone proposals are in [M8.2.0 report](M8.2.0_ARCHITECTURE_AUDIT.md). No implementation, migrations or deployment occurred. |
+| M8.2.1 — Proxy Application Database Foundation | PASS | Prisma foundation adds `ProxyApplication`, `ProxyHostname` and `ProxyOrigin` with composite tenant relations, global lowercased hostname uniqueness, secure origin defaults and additive migration `20261130180000_m821_proxy_application_foundation`. Two isolated gates passed: API 96/96, proxy 27/27, Web 6/6, builds/types/lint/Prisma/Compose/audit pass. No APIs, UI or runtime changes. |
+| M8.2.2 — Versioned Proxy Configuration and Activation | PASS | Immutable `ProxyConfigurationVersion` and `ProxyActivation` models, deterministic runtime-compatible snapshots, SHA-256 hashes, monotonic sequencing, active pointers, rollback/deactivation history and control-plane API routes were added. Two isolated gates passed: API 97/97, proxy 27/27, Web 6/6. Runtime synchronization and UI remain unimplemented. |
+| M8.2.3 — Proxy Runtime Synchronization | PASS (local, opt-in) | The API worker publishes all active applications as a verified aggregate manifest over a private shared directory; the separate M8.1 runtime validates and atomically swaps in-memory route snapshots, then acknowledges active generation/hash. Desired and actual state are distinct; persisted status, bounded retry, reconciliation, status/retry APIs and audit are implemented. Two final full gates passed: API 104/104, proxy 33/33, Web 6/6, no skips. Disabled unless `PROXY_SYNC_DIR` is configured for both processes; not deployed. See [M8.2.3 report](M8.2.3_IMPLEMENTATION_REPORT.md). |
+| M8.2.4 — Proxy Dashboard Integration | PASS | `/dashboard/proxy` and application detail pages connect existing preview/version/activation/synchronization APIs. Tenant-safe application, hostname and origin CRUD APIs were added; secret-safe origin DTOs, hostname verification policy, runtime mismatch, retry and bounded polling are implemented. Two full gates passed: API 105/105, proxy 33/33, Web 8/8. No Playwright suite exists; real-browser navigation and six responsive widths passed. No M8.2.5 or later milestone started. |
+| M8.2.5 — Proxy Integration & Security Acceptance | PASS (local acceptance) | Existing proxy, control plane, synchronization, dashboard and security boundaries passed two final isolated gates: API 105/105, proxy 33/33, Web 8/8, builds/types/lint/Prisma/Compose/audit pass. Removed resources are excluded from counts/lists after an acceptance fix. Cross-tenant, SSRF/DNS, TLS, timeout, sync recovery and rollback coverage remain local-only. No critical/high unresolved finding. Browser E2E is unavailable and public deployment remains untested/out of scope. |
+| M8.2.6 — Proxy Dashboard Edit Controls | PASS | Application, hostname and origin edit forms now use existing tenant-safe PATCH APIs. Hostname changes reset verification and cannot enable immediately. HTTPS origin edits retain TLS verification. Browser application editing and six-width responsive checks passed. Two gates passed: API 105/105, proxy 33/33, Web 10/10. The M8.2.5 Medium edit-control finding is closed. |
+
+M2 is a local development backend, not a production cloud service. The PASS
+verdict is limited to the explicit M2 completion criteria: PostgreSQL
+integration/migrations, authentication, organization and project authorization,
+API-key lifecycle, real frontend integration, tests, production builds and
+documentation are verified. The additional container-runtime/remote-CI task is
+blocked by environment access; this report does not claim container startup,
+remote CI success or production readiness.
+
+## M2 evidence
+
+- `npm run check` passed: API/web TypeScript, ESLint, 11 API tests, 6 web tests,
+  and API/web production builds.
+- `npm audit --audit-level=low` reported 0 known vulnerabilities.
+- PostgreSQL migration `20261127052430_init` is applied; Prisma reports no
+  pending migrations. Both API liveness and PostgreSQL-backed readiness
+  returned healthy responses.
+- Owner/Admin/Developer/Viewer authorization, tenant isolation, project
+  lifecycle, API-key lifecycle, refresh-token rotation/reuse, logout, CORS/CSRF,
+  validation and rate limiting are covered by integration tests.
+- Browser verification used the actual local API for signup/login/logout,
+  organization/project creation, key create/hide/revoke, and account settings.
+  Dashboard overview, settings and API-key inventory showed no horizontal
+  overflow at 360, 390, 768, 1024, 1440 and 1920 pixels.
+- `docker compose config --quiet` passed. Docker daemon access is denied and
+  remote GitHub Actions was not run. No independent security or accessibility
+  audit is claimed.
+
+See [M2_TASKS.md](M2_TASKS.md), [M2_TESTING.md](M2_TESTING.md),
+[M2_SECURITY.md](M2_SECURITY.md) and [WEBSITE_ROUTES.md](WEBSITE_ROUTES.md).
+M3 implementation and evidence are tracked in [M3_TASKS.md](M3_TASKS.md) and
+[M3_DNS_TESTING.md](M3_DNS_TESTING.md).
+
+## M0 — Foundation
+
+**Status: In Progress — 8/9 tracked tasks complete (89%).** Local API checks,
+typecheck, lint, tests and builds pass. Docker runtime and remote CI remain
+unverified. See [TASKS.md](TASKS.md) and [KNOWN_LIMITATIONS.md](KNOWN_LIMITATIONS.md).
+
+## M1 — Public Website, Branding & Design System
+
+**Status: Verified — 9/9 tasks complete (100%).** The branded public site
+remains intact. Its 64 public routes and SEO/navigation behavior were tested;
+M2 adds three dashboard routes without replacing public pages. M1 details are
+in [M1_TASKS.md](M1_TASKS.md), [M1_DECISIONS.md](M1_DECISIONS.md) and
+[WEBSITE_ROUTES.md](WEBSITE_ROUTES.md).
+
+## M2 scope and remaining limitations
+
+- Email verification and password-reset architecture is documented, but
+  delivery and endpoints are unavailable until an email provider is configured.
+- MFA, social login, account editing, invitations, membership mutation,
+  ownership transfer and infrastructure services are not implemented.
+- API keys currently support only organization-scoped `projects:read`.
+- Docker container execution, remote CI, independent security review and
+  assistive-technology audit remain unverified.
+- M3 implements DNS configuration management and recursive diagnostics only.
+  Public authoritative DNS, DNSSEC signing, CDN, TLS, firewall, analytics,
+  billing, compute, storage, AI and other infrastructure services are not
+  claimed as live.
+
+## Progress log
+
+- 2026-11-27: Inspected the project blueprints and established the M0
+  foundation; local checks passed, while Docker runtime and remote CI remained
+  unverified.
+- 2026-11-27: Implemented M1 branding, the 64-route public site, design system,
+  accessibility/SEO basics and responsive interactions. Browser and build
+  checks passed; M1 verified at 9/9.
+- 2026-11-27: M2 approved. Inspected the existing API, workspaces, public
+  account pages, Compose, Docker, CI, security requirements and status records.
+  At that point PostgreSQL was reachable but no app role/database existed;
+  Docker socket access was denied and Redis was absent.
+- 2026-11-27: Recorded M2 architecture, schema, API, security, testing and task
+  plans. Selected Fastify, PostgreSQL/Prisma, Zod, Argon2id and PostgreSQL-backed
+  rate limits while preserving the M0/M1 workspaces.
+- 2026-11-27: Provisioned an isolated local NOVAEDGE development role/database,
+  applied the initial migration and implemented versioned authentication,
+  organization/project authorization, API keys, auditing, OpenAPI and security
+  middleware.
+- 2026-11-27: Integrated login/signup and API-backed dashboard routes. Browser
+  verification covered real auth and organization/project/API-key flows. Fixed
+  and rechecked mobile overflow in the API-key inventory at six viewport widths.
+- 2026-11-27: `npm run check`, full `npm audit`, migration deployment check,
+  live/readiness HTTP checks and Docker Compose configuration validation passed.
+  M2 completion criteria pass; container runtime and remote CI remain
+  unverified. Stopped before M3.
+- 2026-11-27: M7 local integration implemented signed-snapshot activation,
+  DNSKEY/RRSIG/NSEC responses, DO/EDNS-aware wire handling, signature
+  fail-closed behavior and independent BIND `delv` fixture validation. The
+  workspace quality gate and dependency audit passed; Prisma reports eight
+  migrations applied. Docker Compose configuration parsed, but image builds
+  could not access the Docker socket. Automatic update-triggered signing and
+  expanded independent negative/failure validation remain incomplete; public
+  DNSSEC remains blocked.
+- 2026-11-30: M7.4 local acceptance closed with active-signing crash recovery,
+  snapshot-construction failure recovery, retry-state persistence failure
+  handling and two successful full quality-gate runs. Public DNSSEC and Docker
+  image builds remain blocked; the historical intermittent signing failure's
+  root cause remains unknown.
+- 2026-11-30: Started M8.0 only. Audited repository architecture and recorded
+  the M8 local CDN/reverse-proxy plan. No M8 runtime, migration, API or
+  dashboard code was started; M9 was not started.
+- 2026-11-30: Started M8.1 only. Added the separate local proxy runtime,
+  validated file configuration, explicit loopback development-origin policy,
+  runtime/security tests and local run guide. Focused proxy tests pass; the
+  full two-run acceptance gate and remaining security cases are pending.
+  M8.2 and M9 remain not started.
+- 2026-11-30: M8.1.1 added temporary trusted-HTTPS/SAN tests, deterministic
+  connect-timeout handler coverage, and a stricter `_test` DB guard. Full API
+  integration ran against disposable PostgreSQL test DBs; the existing
+  `novaedge_m2_dev` row-count baseline remained unchanged. M8.1 remained
+  incomplete pending a real TCP stall.
+- 2026-11-30: M8.1.2 verified a real dropped-SYN TCP connect stall in an
+  ephemeral user/network namespace. Both full gates passed (API 95/95,
+  including 27 proxy tests and DB integration; Web 6/6), with no failures or
+  skips. Test DBs were disposable and the development DB fingerprint was
+  unchanged. M8.1 local acceptance is PASS; no M8.2, M9, or deployment work.
+- 2026-11-30: M8.2.0 completed the hostname-routing and origin-management
+  architecture audit. Existing runtime/API/Prisma/domain/worker/dashboard
+  patterns and gaps were documented. No database, migration, API, UI, runtime,
+  worker or infrastructure implementation was started. M8.2.1 remains gated by
+  explicit approval.
+- 2026-11-30: M8.2.1 added the proxy application, hostname and origin database
+  foundation with an additive migration and isolated database constraints.
+  Two complete gates passed (API 96/96, proxy 27/27, Web 6/6); no failures or
+  skips. Disposable `_test` databases were used and the existing development
+  DB fingerprint remained unchanged. No APIs, UI, runtime, worker or deployment
+  behavior was added. M8.2.2 and M9 are not started.
+- 2026-11-30: M8.2.2 added immutable control-plane snapshots, activation
+  history, active-version pointers, deactivation and rollback foundation plus
+  versioning API routes. Two complete isolated gates passed (API 97/97, proxy
+  27/27, Web 6/6). No proxy runtime synchronization, dashboard or health
+  monitoring was implemented. M8.2.3 and M9 are not started.
+- 2026-12-01: M8.2.3 added local opt-in control-plane/runtime synchronization
+  using aggregate manifests, hash verification, private atomic file handoff,
+  runtime generation acknowledgements, atomic in-memory snapshot replacement,
+  persisted desired/actual status, bounded retries and reconciliation. The
+  two final full workspace gates passed (API 104/104, proxy 33/33, Web 6/6;
+  zero failures or skips); all 13 migrations were applied on the disposable
+  `_test` database. An early activation-row placement error and missing
+  per-application success timestamp were corrected and rerun successfully.
+  Compose validation initially lacked required environment variables and
+  passed with placeholders. No development DB, public infrastructure or
+  deployment was used. At that M8.2.3 checkpoint, M8.2.4 and M9 were not started.
+- 2026-12-01: M8.2.4 added proxy dashboard navigation, application list/detail,
+  hostname/origin management, preview/version/activation history and runtime
+  status/retry views. Tenant-safe management APIs fill the previously identified
+  missing CRUD gap; origin secret values remain excluded from responses.
+  Two full gates passed (API 105/105, proxy 33/33, Web 8/8) and browser
+  navigation plus 360/390/768/1024/1440/1920px overflow checks passed. No
+  Playwright/E2E runner exists in the repository, so automated browser coverage
+  is not claimed. M8.2.5 and M9 remain not started.
+- 2026-12-01: M8.2.5 completed local proxy integration and security acceptance.
+  It passed two final gates (API 105/105, proxy 33/33, Web 8/8), SSRF/DNS/TLS/
+  runtime/recovery and tenant coverage, with no critical/high unresolved finding.
+  A removed-resource list/count defect was fixed and cross-tenant assertions
+  were added. A Medium M8.2.4 dashboard edit-control gap and missing Playwright
+  E2E automation remain documented. Public deployment and the next milestone
+  are not started.
+- 2026-11-27: M3 DNS control-plane development started after approval. Added
+  PostgreSQL DNS zone/record/SOA/history/import models, server-side validation,
+  authenticated APIs, import/export and recursive diagnostics. Added the
+  API-backed DNS dashboard and documented the current provider/DNSSEC boundary.
+- 2026-11-27: `npm run check` passed (26 API tests, 6 web tests, typechecks,
+  lint and production builds); migration status and Compose configuration
+  passed; `npm audit` reported zero vulnerabilities. A live recursive query
+  succeeded. Browser checks verified a Pending zone, record creation, history,
+  diagnostics and responsive widths. Provider-backed activation remains
+  unavailable; M3 is still in progress at 10/14 task groups (71%).

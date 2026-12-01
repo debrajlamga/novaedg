@@ -1,0 +1,264 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readConfig } from "./config.js";
+
+const databaseUrl = "postgresql://test:test@localhost:5432/novaedge_test";
+const jwtSecret = "test-only-secret-that-is-at-least-32-bytes";
+const baseEnvironment = {
+  DATABASE_URL: databaseUrl,
+  JWT_SECRET: jwtSecret,
+};
+
+test("readConfig applies explicit local-only CORS defaults", () => {
+  assert.deepEqual(readConfig(baseEnvironment), {
+    host: "127.0.0.1",
+    nodeEnv: "development",
+    port: 3001,
+    deploymentEnvironment: "local_development",
+    deploymentEnabled: false,
+    remoteDeploymentEnabled: false,
+    vpsHost: null,
+    serverPublicIpv4: null,
+    serverPublicIpv6: null,
+    sshPort: null,
+    deploymentUsername: null,
+    deploymentDirectory: null,
+    platformDomain: null,
+    apiDomain: null,
+    dashboardDomain: null,
+    dnsProvider: "none",
+    dnsProviderCredentialRef: null,
+    authoritativeNameserverHostnames: [],
+    authoritativeNameserverIpv4: [],
+    authoritativeNameserverIpv6: [],
+    tlsEnabled: false,
+    tlsMode: "disabled",
+    tlsCertificateEmail: null,
+    githubRepository: null,
+    githubDeploymentEnabled: false,
+    productionDatabaseEnabled: false,
+    backupEnabled: false,
+    backupProvider: null,
+    backupRetentionDays: null,
+    monitoringEnabled: false,
+    monitoringProvider: null,
+    authoritativeDnsEnabled: false,
+    authoritativeDnsHost: "127.0.0.1",
+    authoritativeDnsPort: 15353,
+    webUrl: null,
+    apiPublicUrl: null,
+    domainVerificationBaseUrl: null,
+    workerEnabled: true,
+    workerConcurrency: 4,
+    workerPollInterval: 30_000,
+    workerMaxRetries: 8,
+    proxySyncDirectory: null,
+    logLevel: "info",
+    databaseUrl,
+    jwtSecret,
+    allowedOrigins: ["http://localhost:3000", "http://127.0.0.1:3000"],
+    dnsResolvers: ["9.9.9.9", "149.112.112.112"],
+    dnsLookupTimeoutMs: 2_000,
+    domainVerificationResolvers: ["9.9.9.9", "1.1.1.1"],
+    domainVerificationTtlHours: 24,
+    domainVerificationTimeoutMs: 2_000,
+    domainMonitorIntervalMs: 300_000,
+    dnssecMasterKey: null,
+  });
+});
+
+test("readConfig accepts configured values and explicit production origins", () => {
+  assert.deepEqual(
+    readConfig({
+      ...baseEnvironment,
+      HOST: "0.0.0.0",
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: "production",
+      PORT: "8080",
+      CORS_ORIGINS: "https://console.example.com",
+      WEB_URL: "https://console.example.com",
+      API_PUBLIC_URL: "https://api.example.com",
+      DNS_RESOLVERS: "1.1.1.1,2606:4700:4700::1111",
+      DNS_LOOKUP_TIMEOUT_MS: "500",
+      DOMAIN_VERIFICATION_RESOLVERS: "8.8.8.8,1.0.0.1",
+      DOMAIN_MONITOR_INTERVAL_MS: "600000",
+    }),
+    {
+      host: "0.0.0.0",
+      nodeEnv: "production",
+      port: 8080,
+      deploymentEnvironment: "production",
+      deploymentEnabled: false,
+      remoteDeploymentEnabled: false,
+      vpsHost: null,
+      serverPublicIpv4: null,
+      serverPublicIpv6: null,
+      sshPort: null,
+      deploymentUsername: null,
+      deploymentDirectory: null,
+      platformDomain: null,
+      apiDomain: null,
+      dashboardDomain: null,
+      dnsProvider: "none",
+      dnsProviderCredentialRef: null,
+      authoritativeNameserverHostnames: [],
+      authoritativeNameserverIpv4: [],
+      authoritativeNameserverIpv6: [],
+      tlsEnabled: false,
+      tlsMode: "disabled",
+      tlsCertificateEmail: null,
+      githubRepository: null,
+      githubDeploymentEnabled: false,
+      productionDatabaseEnabled: false,
+      backupEnabled: false,
+      backupProvider: null,
+      backupRetentionDays: null,
+      monitoringEnabled: false,
+      monitoringProvider: null,
+      authoritativeDnsEnabled: false,
+      authoritativeDnsHost: "127.0.0.1",
+      authoritativeDnsPort: 15353,
+      webUrl: "https://console.example.com",
+      apiPublicUrl: "https://api.example.com",
+      domainVerificationBaseUrl: null,
+      workerEnabled: true,
+      workerConcurrency: 4,
+      workerPollInterval: 30_000,
+      workerMaxRetries: 8,
+      proxySyncDirectory: null,
+      logLevel: "info",
+      databaseUrl,
+      jwtSecret,
+      allowedOrigins: ["https://console.example.com"],
+      dnsResolvers: ["1.1.1.1", "2606:4700:4700::1111"],
+      dnsLookupTimeoutMs: 500,
+      domainVerificationResolvers: ["8.8.8.8", "1.0.0.1"],
+      domainVerificationTtlHours: 24,
+      domainVerificationTimeoutMs: 2_000,
+      domainMonitorIntervalMs: 600_000,
+      dnssecMasterKey: null,
+    },
+  );
+});
+
+test("proxy synchronization directory must be an absolute shared path", () => {
+  assert.equal(
+    readConfig({ ...baseEnvironment, PROXY_SYNC_DIR: "/tmp/novaedge-proxy-sync" })
+      .proxySyncDirectory,
+    "/tmp/novaedge-proxy-sync",
+  );
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, PROXY_SYNC_DIR: "relative/proxy-sync" }),
+    /PROXY_SYNC_DIR/,
+  );
+});
+
+test("readConfig rejects hostnames and invalid timeouts for DNS resolvers", () => {
+  for (const DNS_RESOLVERS of ["", "resolver.example", "1.1.1.1,1.1.1.1"]) {
+    assert.throws(
+      () => readConfig({ ...baseEnvironment, DNS_RESOLVERS }),
+      /DNS_RESOLVERS must contain unique IP addresses/,
+    );
+  }
+  for (const DNS_LOOKUP_TIMEOUT_MS of ["99", "10001", "1.5", "invalid"]) {
+    assert.throws(
+      () => readConfig({ ...baseEnvironment, DNS_LOOKUP_TIMEOUT_MS }),
+      /Invalid environment configuration: DNS_LOOKUP_TIMEOUT_MS/,
+    );
+  }
+  for (const DOMAIN_VERIFICATION_TTL_HOURS of ["0", "169", "1.5", "invalid"]) {
+    assert.throws(
+      () => readConfig({ ...baseEnvironment, DOMAIN_VERIFICATION_TTL_HOURS }),
+      /Invalid environment configuration: DOMAIN_VERIFICATION_TTL_HOURS/,
+    );
+  }
+  for (const DOMAIN_VERIFICATION_TIMEOUT_MS of ["99", "10001", "1.5", "invalid"]) {
+    assert.throws(
+      () => readConfig({ ...baseEnvironment, DOMAIN_VERIFICATION_TIMEOUT_MS }),
+      /Invalid environment configuration: DOMAIN_VERIFICATION_TIMEOUT_MS/,
+    );
+  }
+});
+
+test("readConfig validates independent verification resolvers and monitoring intervals", () => {
+  for (const DOMAIN_VERIFICATION_RESOLVERS of [
+    "",
+    "resolver.example",
+    "1.1.1.1,1.1.1.1",
+  ]) {
+    assert.throws(
+      () =>
+        readConfig({
+          ...baseEnvironment,
+          DOMAIN_VERIFICATION_RESOLVERS,
+        }),
+      /DOMAIN_VERIFICATION_RESOLVERS/,
+    );
+  }
+  for (const DOMAIN_MONITOR_INTERVAL_MS of ["59999", "86400001", "1.5"]) {
+    assert.throws(
+      () =>
+        readConfig({
+          ...baseEnvironment,
+          DOMAIN_MONITOR_INTERVAL_MS,
+        }),
+      /Invalid environment configuration: DOMAIN_MONITOR_INTERVAL_MS/,
+    );
+  }
+});
+
+test("readConfig rejects missing secrets and invalid ports without echoing values", () => {
+  assert.throws(() => readConfig({}), /DATABASE_URL, JWT_SECRET/);
+  for (const port of ["0", "65536", "1.5", "not-a-port"]) {
+    assert.throws(
+      () => readConfig({ ...baseEnvironment, PORT: port }),
+      /Invalid environment configuration: PORT/,
+    );
+  }
+});
+
+test("readConfig rejects invalid runtime environments and hosts", () => {
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, NODE_ENV: "staging" }),
+    /Invalid environment configuration: NODE_ENV/,
+  );
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, HOST: " " }),
+    /Invalid environment configuration: HOST/,
+  );
+});
+
+test("production CORS requires explicit HTTPS origins and rejects wildcards", () => {
+  assert.throws(
+    () => readConfig({
+      ...baseEnvironment,
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: "production",
+    }),
+    /CORS_ORIGINS must be configured in production/,
+  );
+  assert.throws(
+    () =>
+      readConfig({
+        ...baseEnvironment,
+        NODE_ENV: "production",
+        DEPLOYMENT_ENVIRONMENT: "production",
+        CORS_ORIGINS: "*",
+        WEB_URL: "https://console.example.com",
+        API_PUBLIC_URL: "https://api.example.com",
+      }),
+    /CORS_ORIGINS must contain explicit origins/,
+  );
+  assert.throws(
+    () =>
+      readConfig({
+        ...baseEnvironment,
+        NODE_ENV: "production",
+        DEPLOYMENT_ENVIRONMENT: "production",
+        CORS_ORIGINS: "http://console.example.com",
+        WEB_URL: "https://console.example.com",
+        API_PUBLIC_URL: "https://api.example.com",
+      }),
+    /CORS_ORIGINS must contain explicit origins/,
+  );
+});

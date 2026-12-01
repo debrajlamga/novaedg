@@ -1,0 +1,3 @@
+# Independent Milestone Review
+
+Review this milestone as a senior engineer, security reviewer, QA and product reviewer. Inspect diff and affected code. Check requirements/registry completeness, dead buttons, fake data/status, auth/authorization, tenant isolation, secrets, SSRF/DNS rebinding/metadata IPs, validation, migrations, rollback, responsive/accessibility, loading/error/empty states, test coverage, provider integration reality, docs and regressions. Run checks. List findings by severity with file/line and reproducible steps. Do not silently fix findings unless explicitly requested; provide verdict and feature statuses.

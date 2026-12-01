@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    env:
+      DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_test?schema=public
+      TEST_DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_test?schema=public
+      JWT_SECRET: test-only-secret-that-is-at-least-32-bytes
+      CORS_ORIGINS: http://localhost:3000
+      POSTGRES_USER: novaedge
+      POSTGRES_PASSWORD: novaedge_test
+      POSTGRES_DB: novaedge_test
+      COMPOSE_DATABASE_URL: postgresql://novaedge:novaedge_test@postgres:5432/novaedge_test?schema=public
+      API_PORT: "3001"
+      WEB_URL: http://localhost:3000
+      API_PUBLIC_URL: http://localhost:3001
+      DOMAIN_VERIFICATION_RESOLVERS: 9.9.9.9,1.1.1.1
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: novaedge
+          POSTGRES_PASSWORD: novaedge_test
+          POSTGRES_DB: novaedge_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U novaedge -d novaedge_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm exec --workspace @novaedge/api -- prisma validate
+      - run: npm exec --workspace @novaedge/api -- prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code
+      - run: docker compose --env-file .env.example config --quiet
+      - run: docker compose -f docker-compose.production.yml config --quiet
+      - run: npm run db:deploy --workspace @novaedge/api
+      - run: npm run check
+      - run: docker build --target runtime -t novaedge-api:${{ github.sha }} .
+      - run: docker build --target worker -t novaedge-worker:${{ github.sha }} .
+      - run: docker build --target web -t novaedge-web:${{ github.sha }} .
+      - run: npm audit --audit-level=low
