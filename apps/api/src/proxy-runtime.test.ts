@@ -26,8 +26,10 @@ import {
 import {
   parseProxyConfiguration,
   type OriginAddressResolver,
+  type ProxyRouteCacheSettings,
 } from "./proxy-config.js";
 import { configurationHash } from "./canonical-json.js";
+import { ProxyCacheStorage } from "./proxy-cache-store.js";
 
 type OriginHandler = (request: IncomingMessage, response: ServerResponse) => void;
 
@@ -36,6 +38,8 @@ const quietLogger: ProxyRuntimeLogger = {
   error: () => undefined,
 };
 const execFileAsync = promisify(execFile);
+const cacheOrganizationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+const cacheApplicationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 
 function addressOf(server: Server | net.Server): AddressInfo {
   const address = server.address();
@@ -98,6 +102,8 @@ async function createTestProxy(
     readonly originHostname?: string;
     readonly logger?: ProxyRuntimeLogger;
     readonly testOnlyCreateConnection?: () => net.Socket;
+    readonly cacheSettings?: ProxyRouteCacheSettings;
+    readonly cacheStorage?: ProxyCacheStorage;
   } = {},
 ): Promise<TestProxy> {
   const origin = http.createServer(handler);
@@ -108,6 +114,13 @@ async function createTestProxy(
     maxRequestBodyBytes: options.maxRequestBodyBytes ?? 1024 * 1024,
     maxConcurrentRequests: options.maxConcurrentRequests ?? 100,
     routes: [{
+      ...(options.cacheSettings
+        ? {
+          applicationId: cacheApplicationId,
+          organizationId: cacheOrganizationId,
+          cache: options.cacheSettings,
+        }
+        : {}),
       hostname: "app.example.test",
       originProtocol: "http",
       originHostname: options.originHostname ?? "127.0.0.1",
@@ -118,6 +131,7 @@ async function createTestProxy(
   });
   const proxy = await createProxyHttpServer(configuration, {
     logger: options.logger ?? quietLogger,
+    ...(options.cacheStorage ? { cacheStorage: options.cacheStorage } : {}),
     ...(options.resolver ? { resolver: options.resolver } : {}),
     ...(options.testOnlyCreateConnection
       ? { testOnlyCreateConnection: options.testOnlyCreateConnection }
@@ -1269,6 +1283,7 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
         version: 1,
         hash: configurationHash(replacement),
       }],
+      cacheMetrics: [],
     });
 
     await assert.rejects(
@@ -1817,5 +1832,345 @@ test("proxy request logs contain safe metadata but never credential values", asy
     ));
   } finally {
     await proxy.close();
+  }
+});
+
+function cacheSettings(
+  overrides: Partial<ProxyRouteCacheSettings> = {},
+): ProxyRouteCacheSettings {
+  return {
+    enabled: true,
+    defaultTtlSeconds: 60,
+    maxTtlSeconds: 3_600,
+    bypassPathPrefixes: [],
+    bypassQueryKeys: [],
+    ...overrides,
+  };
+}
+
+test("proxy serves cached GET and HEAD responses, expires them, and keeps query keys distinct", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-cache-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+  });
+  let originRequests = 0;
+  const proxy = await createTestProxy((request, response) => {
+    originRequests += 1;
+    const body = `origin:${request.url ?? "/"}`;
+    const responseHeaders: http.OutgoingHttpHeaders = {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength(body)),
+      "x-cache": "HIT",
+    };
+    if (request.url === "/expires") {
+      responseHeaders.date = new Date().toUTCString();
+      responseHeaders.expires = new Date(Date.now() + 30_000).toUTCString();
+    } else if (request.url !== "/default-ttl") {
+      responseHeaders["cache-control"] = "max-age=60";
+    }
+    response.writeHead(200, responseHeaders);
+    response.end(body);
+  }, {
+    cacheSettings: cacheSettings({ defaultTtlSeconds: 1, maxTtlSeconds: 1 }),
+    cacheStorage,
+  });
+  try {
+    const headMiss = await fetchRoute(proxy, "/head-only", { method: "HEAD" });
+    assert.equal(headMiss.headers.get("x-cache"), "MISS");
+    assert.equal(await headMiss.text(), "");
+    const repeatedHeadMiss = await fetchRoute(proxy, "/head-only", { method: "HEAD" });
+    assert.equal(repeatedHeadMiss.headers.get("x-cache"), "MISS");
+    assert.equal(await repeatedHeadMiss.text(), "");
+    assert.equal(originRequests, 2);
+
+    const first = await fetchRoute(proxy, "/item?x=1");
+    assert.equal(first.headers.get("x-cache"), "MISS");
+    assert.equal(await first.text(), "origin:/item?x=1");
+    assert.equal(
+      cacheStorage.metrics({
+        organizationId: cacheOrganizationId,
+        applicationId: cacheApplicationId,
+      }).stored,
+      1,
+    );
+
+    const hit = await fetchRoute(proxy, "/item?x=1");
+    assert.equal(hit.headers.get("x-cache"), "HIT");
+    assert.equal(await hit.text(), "origin:/item?x=1");
+    assert.equal(originRequests, 3);
+
+    const head = await fetchRoute(proxy, "/item?x=1", { method: "HEAD" });
+    assert.equal(head.headers.get("x-cache"), "HIT");
+    assert.equal(head.headers.get("content-length"), String(Buffer.byteLength("origin:/item?x=1")));
+    assert.equal(await head.text(), "");
+    assert.equal(originRequests, 3);
+
+    const differentQuery = await fetchRoute(proxy, "/item?x=2");
+    assert.equal(differentQuery.headers.get("x-cache"), "MISS");
+    assert.equal(await differentQuery.text(), "origin:/item?x=2");
+    assert.equal(originRequests, 4);
+
+    const defaultTtl = await fetchRoute(proxy, "/default-ttl");
+    assert.equal(defaultTtl.headers.get("x-cache"), "MISS");
+    await defaultTtl.text();
+    const defaultTtlHit = await fetchRoute(proxy, "/default-ttl");
+    assert.equal(defaultTtlHit.headers.get("x-cache"), "HIT");
+    await defaultTtlHit.text();
+    assert.equal(originRequests, 5);
+
+    const expires = await fetchRoute(proxy, "/expires");
+    assert.equal(expires.headers.get("x-cache"), "MISS");
+    await expires.text();
+    const expiresHit = await fetchRoute(proxy, "/expires");
+    assert.equal(expiresHit.headers.get("x-cache"), "HIT");
+    await expiresHit.text();
+    assert.equal(originRequests, 6);
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const expired = await fetchRoute(proxy, "/item?x=1");
+    assert.equal(expired.headers.get("x-cache"), "EXPIRED");
+    assert.equal(await expired.text(), "origin:/item?x=1");
+    assert.equal(originRequests, 7);
+    assert.equal(
+      cacheStorage.metrics({
+        organizationId: cacheOrganizationId,
+        applicationId: cacheApplicationId,
+      }).expired,
+      1,
+    );
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("proxy varies cache entries safely and bypasses unsupported Vary directives", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-cache-vary-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+  });
+  let originRequests = 0;
+  const proxy = await createTestProxy((request, response) => {
+    originRequests += 1;
+    const body = request.url === "/vary-star"
+      ? "star"
+      : request.headers["accept-language"] ?? "none";
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength(body)),
+      "cache-control": "max-age=60",
+      vary: request.url === "/vary-star" ? "*" : "Accept-Language",
+    });
+    response.end(body);
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+  });
+  try {
+    for (const [language, expected] of [["en", "en"], ["fr", "fr"]] as const) {
+      const first = await fetchRoute(proxy, "/localized", {
+        headers: { "accept-language": language },
+      });
+      assert.equal(first.headers.get("x-cache"), "MISS");
+      assert.equal(await first.text(), expected);
+      const hit = await fetchRoute(proxy, "/localized", {
+        headers: { "accept-language": language },
+      });
+      assert.equal(hit.headers.get("x-cache"), "HIT");
+      assert.equal(await hit.text(), expected);
+    }
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const unsupportedVary = await fetchRoute(proxy, "/vary-star");
+      assert.equal(unsupportedVary.headers.get("x-cache"), "BYPASS");
+      assert.equal(await unsupportedVary.text(), "star");
+    }
+    assert.equal(originRequests, 4);
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("cache capture preserves origin streaming and commits before ending the response", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-cache-stream-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+  });
+  let originRequests = 0;
+  let originFinished = false;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "content-length": "11",
+      "cache-control": "max-age=60",
+    });
+    response.write("first");
+    setTimeout(() => {
+      response.end("second");
+      originFinished = true;
+    }, 100);
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    const firstChunk = await new Promise<Buffer>((resolve, reject) => {
+      response.body.once("data", (chunk: Buffer) => resolve(Buffer.from(chunk)));
+      response.body.once("error", reject);
+    });
+    assert.equal(firstChunk.toString(), "first");
+    assert.equal(originFinished, false);
+    const remaining: Buffer[] = [];
+    for await (const chunk of response.body) remaining.push(Buffer.from(chunk));
+    assert.equal(Buffer.concat([firstChunk, ...remaining]).toString(), "firstsecond");
+    assert.equal(originFinished, true);
+    assert.equal(
+      cacheStorage.metrics({
+        organizationId: cacheOrganizationId,
+        applicationId: cacheApplicationId,
+      }).stored,
+      1,
+    );
+
+    const hit = await fetchRoute(proxy);
+    assert.equal(hit.headers.get("x-cache"), "HIT");
+    assert.equal(await hit.text(), "firstsecond");
+    assert.equal(originRequests, 1);
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("proxy bypasses disabled, authenticated, unsafe, rule-matched and private responses", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-cache-bypass-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+  });
+
+  let originRequests = 0;
+  const proxy = await createTestProxy((request, response) => {
+    originRequests += 1;
+    const target = request.url ?? "/";
+    const body = `${request.method}:${target}`;
+    const responseHeaders: http.OutgoingHttpHeaders = {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength(body)),
+    };
+    if (target === "/private-response") responseHeaders["cache-control"] = "private";
+    if (target === "/no-store") responseHeaders["cache-control"] = "no-store";
+    if (target === "/no-cache") responseHeaders["cache-control"] = "no-cache";
+    if (target === "/sets-cookie") responseHeaders["set-cookie"] = "session=sensitive";
+    if (target === "/expired") responseHeaders.expires = "Thu, 01 Jan 1970 00:00:00 GMT";
+    if (target === "/age-expired") {
+      responseHeaders["cache-control"] = "max-age=60";
+      responseHeaders.age = "60";
+    }
+    if (target === "/date-age-expired") {
+      responseHeaders["cache-control"] = "max-age=60";
+      responseHeaders.date = new Date(Date.now() - 60_000).toUTCString();
+    }
+    response.writeHead(200, responseHeaders);
+    response.end(body);
+  }, {
+    cacheSettings: cacheSettings({
+      bypassPathPrefixes: ["/private"],
+      bypassQueryKeys: ["preview"],
+    }),
+    cacheStorage,
+  });
+  try {
+    const cases: readonly {
+      readonly path: string;
+      readonly headers?: Record<string, string>;
+      readonly method?: string;
+      readonly body?: string;
+    }[] = [
+      { path: "/credentials", headers: { authorization: "Bearer token" } },
+      { path: "/cookies", headers: { cookie: "session=value" } },
+      { path: "/private/resource" },
+      { path: "/page?preview=1" },
+      { path: "/private-response" },
+      { path: "/no-store" },
+      { path: "/no-cache" },
+      { path: "/request-no-cache", headers: { "cache-control": "no-cache" } },
+      { path: "/sets-cookie" },
+      { path: "/expired" },
+      { path: "/age-expired" },
+      { path: "/date-age-expired" },
+      { path: "/unsafe", method: "POST", body: "write" },
+    ];
+    for (const request of cases) {
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const response = await fetchRoute(proxy, request.path, request);
+        assert.equal(response.headers.get("x-cache"), "BYPASS");
+        await response.text();
+      }
+    }
+    assert.equal(originRequests, cases.length * 2);
+
+    const disabledCache = await createTestProxy((_request, response) => {
+      response.writeHead(200, { "content-length": "2" });
+      response.end("ok");
+    }, {
+      cacheSettings: cacheSettings({ enabled: false }),
+      cacheStorage,
+    });
+    try {
+      const first = await fetchRoute(disabledCache);
+      const second = await fetchRoute(disabledCache);
+      assert.equal(first.headers.get("x-cache"), "BYPASS");
+      assert.equal(second.headers.get("x-cache"), "BYPASS");
+      await first.text();
+      await second.text();
+    } finally {
+      await disabledCache.close();
+    }
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("cache object-limit rejection serves the origin response without storing it", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-cache-limit-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+    maximumBytes: 16 * 1024 * 1024,
+    maximumObjectBytes: 1_024,
+  });
+  const body = "x".repeat(1_500);
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "content-length": String(body.length),
+      "cache-control": "max-age=60",
+    });
+    response.end(body);
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+  });
+  try {
+    const first = await fetchRoute(proxy);
+    assert.equal(first.headers.get("x-cache"), "BYPASS");
+    assert.equal(await first.text(), body);
+    const second = await fetchRoute(proxy);
+    assert.equal(second.headers.get("x-cache"), "BYPASS");
+    assert.equal(await second.text(), body);
+    assert.equal(originRequests, 2);
+    assert.equal(
+      cacheStorage.metrics({
+        organizationId: cacheOrganizationId,
+        applicationId: cacheApplicationId,
+      }).entries,
+      0,
+    );
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
   }
 });

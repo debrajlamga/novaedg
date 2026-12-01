@@ -34,6 +34,18 @@ const applicationCreateSchema = z.object({
   description: z.string().trim().max(500).nullable().optional(),
 });
 
+const cacheBypassPathPrefixesSchema = z.array(
+  z.string().trim().min(1).max(512).refine((value) =>
+    value.startsWith("/") &&
+    !/[?#\\\u0000-\u0020\u007f]/.test(value) &&
+    !value.split("/").some((segment) => segment === "." || segment === ".."),
+  ),
+).max(100).refine((values) => new Set(values).size === values.length);
+
+const cacheBypassQueryKeysSchema = z.array(
+  z.string().trim().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/),
+).max(100).refine((values) => new Set(values).size === values.length);
+
 const applicationUpdateSchema = z.object({
   name: z.string().trim().min(2).max(120).optional(),
   slug: z.string().trim().min(2).max(63)
@@ -54,6 +66,11 @@ const applicationUpdateSchema = z.object({
   failoverEnabled: z.boolean().optional(),
   maxFailoverAttempts: z.number().int().min(1).max(5).optional(),
   failoverTimeoutMs: z.number().int().min(250).max(120_000).optional(),
+  cacheEnabled: z.boolean().optional(),
+  cacheDefaultTtlSeconds: z.number().int().min(1).max(31_536_000).optional(),
+  cacheMaxTtlSeconds: z.number().int().min(1).max(31_536_000).optional(),
+  cacheBypassPathPrefixes: cacheBypassPathPrefixesSchema.optional(),
+  cacheBypassQueryKeys: cacheBypassQueryKeysSchema.optional(),
 }).refine((value) => Object.keys(value).length > 0, "At least one field is required");
 
 const hostnameCreateSchema = z.object({
@@ -442,7 +459,12 @@ export async function registerProxyManagementRoutes(
     async (request, reply) => {
       const application = await server.prisma.proxyApplication.findFirst({
         where: { id: request.params.id, archivedAt: null },
-        select: { id: true, organizationId: true },
+        select: {
+          id: true,
+          organizationId: true,
+          cacheDefaultTtlSeconds: true,
+          cacheMaxTtlSeconds: true,
+        },
       });
       if (!application) return sendApiError(reply, request.id, 404, "not_found", "Proxy application not found");
       const member = await requireOrganizationMember(
@@ -452,6 +474,18 @@ export async function registerProxyManagementRoutes(
         projectWriteRoles,
       );
       if (!member) return;
+      if (
+        (request.body.cacheDefaultTtlSeconds ?? application.cacheDefaultTtlSeconds) >
+        (request.body.cacheMaxTtlSeconds ?? application.cacheMaxTtlSeconds)
+      ) {
+        return sendApiError(
+          reply,
+          request.id,
+          400,
+          "invalid_cache_ttl",
+          "Maximum cache TTL must be at least the default TTL",
+        );
+      }
       if (request.body.projectId) {
         const project = await server.prisma.project.findFirst({
           where: { id: request.body.projectId, organizationId: application.organizationId },
@@ -477,6 +511,11 @@ export async function registerProxyManagementRoutes(
               ...(request.body.failoverEnabled !== undefined ? { failoverEnabled: request.body.failoverEnabled } : {}),
               ...(request.body.maxFailoverAttempts !== undefined ? { maxFailoverAttempts: request.body.maxFailoverAttempts } : {}),
               ...(request.body.failoverTimeoutMs !== undefined ? { failoverTimeoutMs: request.body.failoverTimeoutMs } : {}),
+              ...(request.body.cacheEnabled !== undefined ? { cacheEnabled: request.body.cacheEnabled } : {}),
+              ...(request.body.cacheDefaultTtlSeconds !== undefined ? { cacheDefaultTtlSeconds: request.body.cacheDefaultTtlSeconds } : {}),
+              ...(request.body.cacheMaxTtlSeconds !== undefined ? { cacheMaxTtlSeconds: request.body.cacheMaxTtlSeconds } : {}),
+              ...(request.body.cacheBypassPathPrefixes !== undefined ? { cacheBypassPathPrefixes: request.body.cacheBypassPathPrefixes } : {}),
+              ...(request.body.cacheBypassQueryKeys !== undefined ? { cacheBypassQueryKeys: request.body.cacheBypassQueryKeys } : {}),
             },
           });
           await recordAudit(transaction, {

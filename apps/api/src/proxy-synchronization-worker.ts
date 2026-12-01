@@ -13,6 +13,7 @@ import {
   type ProxyConfiguration,
 } from "./proxy-config.js";
 import {
+  parseProxyCachePurgeAcknowledgementBatch,
   createProxyRuntimeManifest,
   parseProxyRuntimeAcknowledgement,
   proxyRuntimeManifestHash,
@@ -20,12 +21,14 @@ import {
   writeProxySyncFile,
   type ProxyRuntimeAcknowledgement,
   type ProxyRuntimeApplicationSnapshot,
+  type ProxyCachePurgeCommand,
 } from "./proxy-sync-protocol.js";
 import type { RuntimeOriginHealth } from "./proxy-routing.js";
 
 const advisoryLockKey = 823_023_41;
 const maximumRetryDelayMs = 60_000;
 const runtimeHeartbeatTimeoutMs = 10_000;
+const cachePurgeAcknowledgementTimeoutMs = 120_000;
 
 export function calculateProxySynchronizationRetryDelay(
   attemptNumber: number,
@@ -467,11 +470,163 @@ async function runSweep(
     });
   }
 
+  let purgeAcknowledgements:
+    | ReturnType<typeof parseProxyCachePurgeAcknowledgementBatch>
+    | null = null;
+  try {
+    const raw = await readProxySyncFile(
+      directory,
+      "cache-purge-acknowledgements.json",
+    );
+    if (raw !== null) {
+      purgeAcknowledgements =
+        parseProxyCachePurgeAcknowledgementBatch(raw);
+    }
+  } catch (error) {
+    log("error", "Proxy cache purge acknowledgement could not be read", {
+      errorType: error instanceof Error ? error.name : "UnknownError",
+    });
+  }
+
   await server.prisma.$transaction(async (transaction) => {
     const locks = await transaction.$queryRaw<readonly { locked: boolean }[]>`
       SELECT pg_try_advisory_xact_lock(${advisoryLockKey}) AS locked
     `;
     if (locks[0]?.locked !== true) return;
+
+    for (const result of purgeAcknowledgements?.results ?? []) {
+      const request = await transaction.proxyCachePurgeRequest.findFirst({
+        where: { id: result.id, status: "PENDING" },
+      });
+      if (!request) continue;
+      const status = result.errorCode === null ? "SUCCEEDED" : "FAILED";
+      await transaction.proxyCachePurgeRequest.update({
+        where: { id: request.id },
+        data: {
+          status,
+          entriesRemoved: result.entriesRemoved,
+          bytesRemoved: BigInt(result.bytesRemoved),
+          errorCode: result.errorCode,
+          completedAt: new Date(),
+        },
+      });
+      await recordAudit(transaction, {
+        organizationId: request.organizationId,
+        action: status === "SUCCEEDED"
+          ? "proxy_cache.purge_succeeded"
+          : "proxy_cache.purge_failed",
+        resourceType: "proxy_application",
+        resourceId: request.proxyApplicationId,
+        requestId: `proxy-cache-purge:${request.id}`,
+        metadata: {
+          purgeId: request.id,
+          scope: request.scope,
+          entriesRemoved: result.entriesRemoved,
+          bytesRemoved: result.bytesRemoved,
+          errorCode: result.errorCode,
+        },
+      });
+    }
+
+    const purgeCutoff = new Date(Date.now() - cachePurgeAcknowledgementTimeoutMs);
+    const expiredPurges = await transaction.proxyCachePurgeRequest.findMany({
+      where: { status: "PENDING", createdAt: { lte: purgeCutoff } },
+      select: { id: true, organizationId: true, proxyApplicationId: true, scope: true },
+    });
+    for (const request of expiredPurges) {
+      await transaction.proxyCachePurgeRequest.update({
+        where: { id: request.id },
+        data: {
+          status: "FAILED",
+          errorCode: "runtime_ack_timeout",
+          completedAt: new Date(),
+        },
+      });
+      await recordAudit(transaction, {
+        organizationId: request.organizationId,
+        action: "proxy_cache.purge_failed",
+        resourceType: "proxy_application",
+        resourceId: request.proxyApplicationId,
+        requestId: `proxy-cache-purge:${request.id}`,
+        metadata: {
+          purgeId: request.id,
+          scope: request.scope,
+          errorCode: "runtime_ack_timeout",
+        },
+      });
+    }
+
+    const pendingPurges = await transaction.proxyCachePurgeRequest.findMany({
+      where: { status: "PENDING", createdAt: { gt: purgeCutoff } },
+      orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+      take: 100,
+      select: {
+        id: true,
+        organizationId: true,
+        proxyApplicationId: true,
+        scope: true,
+        hostname: true,
+        requestTarget: true,
+      },
+    });
+    const purgeCommands: ProxyCachePurgeCommand[] = pendingPurges.map((request) => {
+      if (
+        request.scope === "URL" &&
+        request.hostname !== null &&
+        request.requestTarget !== null
+      ) {
+        return {
+          id: request.id,
+          organizationId: request.organizationId,
+          applicationId: request.proxyApplicationId,
+          scope: "URL",
+          hostname: request.hostname,
+          requestTarget: request.requestTarget,
+        };
+      }
+      if (
+        request.scope === "HOSTNAME" &&
+        request.hostname !== null &&
+        request.requestTarget === null
+      ) {
+        return {
+          id: request.id,
+          organizationId: request.organizationId,
+          applicationId: request.proxyApplicationId,
+          scope: "HOSTNAME",
+          hostname: request.hostname,
+        };
+      }
+      if (
+        request.scope === "APPLICATION" &&
+        request.hostname === null &&
+        request.requestTarget === null
+      ) {
+        return {
+          id: request.id,
+          organizationId: request.organizationId,
+          applicationId: request.proxyApplicationId,
+          scope: "APPLICATION",
+        };
+      }
+      throw new Error("proxy_cache_purge_request_invalid");
+    });
+    if (pendingPurges.length > 0) {
+      await transaction.proxyCachePurgeRequest.updateMany({
+        where: { id: { in: pendingPurges.map((request) => request.id) } },
+        data: { attemptCount: { increment: 1 } },
+      });
+    }
+    try {
+      await writeProxySyncFile(directory, "cache-purges.json", {
+        schemaVersion: 1,
+        requests: purgeCommands,
+      });
+    } catch (error) {
+      log("error", "Proxy cache purge requests could not be published", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+    }
 
     const state = await transaction.proxyRuntimeSyncState.upsert({
       where: { id: 1 },

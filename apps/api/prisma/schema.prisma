@@ -212,6 +212,18 @@ enum ProxySynchronizationStatus {
   RUNTIME_UNAVAILABLE
 }
 
+enum ProxyCachePurgeScope {
+  URL
+  HOSTNAME
+  APPLICATION
+}
+
+enum ProxyCachePurgeStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+}
+
 model User {
   id                         String                      @id @default(uuid()) @db.Uuid
   email                      String                      @unique @db.VarChar(320)
@@ -227,6 +239,7 @@ model User {
   domainEvents               DomainEvent[]
   proxyConfigurationVersions ProxyConfigurationVersion[]
   proxyActivations           ProxyActivation[]
+  createdProxyCachePurgeRequests ProxyCachePurgeRequest[]
 }
 
 model Organization {
@@ -250,6 +263,7 @@ model Organization {
   proxyConfigurationVersions ProxyConfigurationVersion[]
   proxyActivations           ProxyActivation[]
   proxySynchronizations      ProxySynchronization[]
+  proxyCachePurgeRequests    ProxyCachePurgeRequest[]
 }
 
 model OrganizationMember {
@@ -304,6 +318,11 @@ model ProxyApplication {
   failoverEnabled              Boolean                     @default(true)
   maxFailoverAttempts          Int                         @default(3)
   failoverTimeoutMs            Int                         @default(10000)
+  cacheEnabled                 Boolean                     @default(false)
+  cacheDefaultTtlSeconds       Int                         @default(60)
+  cacheMaxTtlSeconds           Int                         @default(3600)
+  cacheBypassPathPrefixes      String[]                    @default([])
+  cacheBypassQueryKeys         String[]                    @default([])
   archivedAt                   DateTime?                   @db.Timestamptz(6)
   createdAt                    DateTime                    @default(now()) @db.Timestamptz(6)
   updatedAt                    DateTime                    @updatedAt @db.Timestamptz(6)
@@ -316,6 +335,7 @@ model ProxyApplication {
   configurationVersions        ProxyConfigurationVersion[] @relation("ProxyApplicationVersions")
   activations                  ProxyActivation[]
   synchronization              ProxySynchronization?
+  cachePurgeRequests           ProxyCachePurgeRequest[]
 
   @@unique([organizationId, slug])
   @@unique([organizationId, id])
@@ -521,6 +541,29 @@ model ProxyRuntimeSyncState {
   nextRetryAt         DateTime?                  @db.Timestamptz(6)
   errorCode           String?                    @db.VarChar(80)
   updatedAt           DateTime                   @updatedAt @db.Timestamptz(6)
+}
+
+model ProxyCachePurgeRequest {
+  id                 String                @id @default(uuid()) @db.Uuid
+  organizationId     String                @db.Uuid
+  proxyApplicationId String                @db.Uuid
+  createdById        String?               @db.Uuid
+  scope              ProxyCachePurgeScope
+  hostname           String?               @db.VarChar(253)
+  requestTarget      String?               @db.VarChar(2048)
+  status             ProxyCachePurgeStatus @default(PENDING)
+  entriesRemoved     Int?
+  bytesRemoved       BigInt?
+  errorCode          String?               @db.VarChar(80)
+  attemptCount       Int                   @default(0)
+  createdAt          DateTime              @default(now()) @db.Timestamptz(6)
+  completedAt        DateTime?             @db.Timestamptz(6)
+  organization       Organization          @relation(fields: [organizationId], references: [id], onDelete: Restrict)
+  application        ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  createdBy          User?                 @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([status, createdAt])
+  @@index([organizationId, proxyApplicationId, createdAt])
 }
 
 model DnsZone {

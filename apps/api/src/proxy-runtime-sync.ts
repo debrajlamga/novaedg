@@ -1,5 +1,7 @@
 import { log } from "./logger.js";
 import {
+  parseProxyCachePurgeAcknowledgementBatch,
+  parseProxyCachePurgeBatch,
   parseProxyRuntimeManifest,
   readProxySyncFile,
   writeProxySyncFile,
@@ -29,6 +31,9 @@ function observedManifestMetadata(value: unknown): {
 }
 
 function safeRuntimeErrorCode(error: unknown): string {
+  if (error instanceof Error && error.message.includes("cache storage")) {
+    return "cache_storage_unavailable";
+  }
   if (error instanceof Error && error.message.includes("hash")) {
     return "snapshot_integrity_failed";
   }
@@ -57,6 +62,12 @@ export function startProxyRuntimeSynchronization(
   let lastObservedGeneration: number | null = null;
   let lastObservedHash: string | null = null;
   let lastErrorCode: string | null = null;
+  const processedPurges = new Map<string, {
+    readonly id: string;
+    readonly entriesRemoved: number;
+    readonly bytesRemoved: number;
+    readonly errorCode: "cache_storage_unavailable" | "cache_purge_failed" | null;
+  }>();
 
   const acknowledge = async (
     observedGeneration: number | null,
@@ -71,7 +82,108 @@ export function startProxyRuntimeSynchronization(
       activeGeneration: active.generation,
       activeHash: active.hash,
       applications: active.applications,
+      cacheMetrics: active.cacheMetrics.map((application) => ({
+        organizationId: application.organizationId,
+        applicationId: application.applicationId,
+        settings: application.settings,
+        metrics: application.metrics,
+      })),
       errorCode,
+      updatedAt: new Date().toISOString(),
+    });
+  };
+
+  const processCachePurges = async (): Promise<void> => {
+    let raw: unknown | null;
+    try {
+      raw = await readProxySyncFile(directory, "cache-purges.json");
+    } catch (error) {
+      logger.error("Proxy cache purge request file could not be read", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+      return;
+    }
+    if (raw === null) return;
+
+    let batch;
+    try {
+      batch = parseProxyCachePurgeBatch(raw);
+    } catch (error) {
+      logger.error("Proxy cache purge request file is invalid", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+      return;
+    }
+
+    try {
+      const previousRaw = await readProxySyncFile(
+        directory,
+        "cache-purge-acknowledgements.json",
+      );
+      if (previousRaw !== null) {
+        const previous = parseProxyCachePurgeAcknowledgementBatch(previousRaw);
+        for (const result of previous.results) {
+          processedPurges.set(result.id, result);
+        }
+      }
+    } catch (error) {
+      logger.error("Previous proxy cache purge acknowledgements are invalid", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+    }
+
+    const activeIds = new Set(batch.requests.map((request) => request.id));
+    const results = [];
+    for (const request of batch.requests) {
+      let result = processedPurges.get(request.id);
+      if (!result) {
+        try {
+          const target = request.scope === "URL"
+            ? {
+              scope: request.scope,
+              hostname: request.hostname,
+              requestTarget: request.requestTarget,
+            }
+            : request.scope === "HOSTNAME"
+              ? { scope: request.scope, hostname: request.hostname }
+              : { scope: request.scope };
+          const purged = await runtime.purgeCache(
+            request.organizationId,
+            request.applicationId,
+            target,
+          );
+          result = {
+            id: request.id,
+            entriesRemoved: purged.entriesRemoved,
+            bytesRemoved: purged.bytesRemoved,
+            errorCode: null,
+          };
+        } catch (error) {
+          result = {
+            id: request.id,
+            entriesRemoved: 0,
+            bytesRemoved: 0,
+            errorCode: error instanceof Error &&
+                error.message.includes("storage is unavailable")
+              ? "cache_storage_unavailable"
+              : "cache_purge_failed",
+          };
+          logger.error("Proxy cache purge failed", {
+            requestId: request.id,
+            errorType: error instanceof Error ? error.name : "UnknownError",
+            errorCode: result.errorCode ?? "unknown",
+          });
+        }
+        processedPurges.set(request.id, result);
+      }
+      results.push(result);
+    }
+    for (const requestId of processedPurges.keys()) {
+      if (!activeIds.has(requestId)) processedPurges.delete(requestId);
+    }
+    await writeProxySyncFile(directory, "cache-purge-acknowledgements.json", {
+      schemaVersion: 1,
+      results,
       updatedAt: new Date().toISOString(),
     });
   };
@@ -123,6 +235,7 @@ export function startProxyRuntimeSynchronization(
   const tick = (): void => {
     if (stopping || inFlight) return;
     inFlight = processManifest()
+      .then(processCachePurges)
       .catch((error: unknown) => {
         logger.error("Proxy runtime synchronization failed", {
           errorType: error instanceof Error ? error.name : "UnknownError",

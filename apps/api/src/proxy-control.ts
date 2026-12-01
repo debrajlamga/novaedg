@@ -104,6 +104,8 @@ export async function generateProxyApplicationConfiguration(
       maxConcurrentRequests: 100,
       gracefulShutdownTimeoutMs: 5_000,
       routes: hostnames.map((hostname) => ({
+        applicationId: application.id,
+        organizationId: application.organizationId,
         hostname: hostname.hostname,
         enabled: true,
         routing: {
@@ -116,6 +118,13 @@ export async function generateProxyApplicationConfiguration(
           failoverEnabled: application.failoverEnabled,
           maxFailoverAttempts: application.maxFailoverAttempts,
           failoverTimeoutMs: application.failoverTimeoutMs,
+        },
+        cache: {
+          enabled: application.cacheEnabled,
+          defaultTtlSeconds: application.cacheDefaultTtlSeconds,
+          maxTtlSeconds: application.cacheMaxTtlSeconds,
+          bypassPathPrefixes: application.cacheBypassPathPrefixes,
+          bypassQueryKeys: application.cacheBypassQueryKeys,
         },
         origins: origins.map((origin) => ({
           originId: origin.id,

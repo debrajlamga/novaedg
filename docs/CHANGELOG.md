@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-12-01 — M8.5 Cache Engine & Purge (incomplete local implementation)
+
+- Added bounded filesystem cache storage, conservative GET/HEAD caching,
+  cache settings in immutable runtime snapshots, tenant-scoped purge commands,
+  real runtime purge acknowledgements and dashboard configuration/status UI.
+- Focused proxy/cache/runtime tests passed 74/74; Web tests passed 10/10.
+  Typechecks, lint, API/Web builds, Prisma validation and all 76 Web routes
+  passed.
+- Database-backed API/migration acceptance and authenticated browser checks
+  remain blocked because the configured test database is not isolated from
+  the application database and the local role cannot create a disposable DB.
+  No full workspace gates or production deployment are claimed.
+
 ## 2026-12-01 — M8.4 Load Balancing & Failover (incomplete local implementation)
 
 - Added multi-origin round robin, smooth weighted round robin and priority

@@ -332,7 +332,7 @@ automatically.
 - See [M8.3 implementation report](M8.3_ORIGIN_HEALTH_MONITORING.md) and
   [worker operations](M8.3_ORIGIN_HEALTH_WORKER.md).
 
-### M8.4 — Load Balancing & Failover — INCOMPLETE (LOCAL IMPLEMENTATION)
+### M8.4 — Load Balancing & Failover — PASS (LOCAL ACCEPTANCE)
 
 - Added immutable multi-origin route snapshots, round robin, smooth weighted
   round robin and priority-first routing with deterministic per-route state.
@@ -342,27 +342,39 @@ automatically.
 - Failover is limited to pre-body DNS/address resolution failures or
   bodyless idempotent requests that fail before transport connection. No
   retry follows request transmission, response headers, or streaming.
-- The focused proxy gate passes 59/59 and the Web suite passes 10/10; API/Web
-  typechecks, lint, production builds and Prisma schema validation pass.
-- Disposable database migration/API integration, complete two-run workspace
-  gates, live API-backed dashboard verification and dashboard settings at
-  responsive widths remain unverified. See
-  [M8.4 implementation report](M8.4_LOAD_BALANCING_FAILOVER.md).
-- M8.5 cache work has not started.
+- Focused proxy tests passed 59/59; two consecutive complete workspace gates
+  passed with API 132/132 and Web 10/10, no skips. Both built all 76 Web routes
+  with one worker. Separate disposable databases applied all 15 migrations;
+  the development DB was not contacted.
+- Real runtime acknowledgement matched desired/actual application version and
+  hash; authenticated dashboard and six-width responsive checks passed. See
+  [M8.4 implementation report](M8.4_LOAD_BALANCING_FAILOVER.md) and
+  [runtime/build closure report](M8.4_RUNTIME_BUILD_CLOSURE.md).
+- M8.5 has since started; cache implementation and acceptance status are
+  tracked below.
 
-### M8.5 — Cache Engine & Purge — NOT STARTED
+### M8.5 — Cache Engine & Purge — INCOMPLETE (LOCAL IMPLEMENTATION)
 
-- Per-route cache controls, GET/HEAD eligibility, HIT/MISS/BYPASS/EXPIRED,
-  TTL, bounded storage/entry limits, eviction, and URL/route/hostname/project
-  purge with tenant authorization and audit.
-- Respect the supported subset of HTTP cache directives and Vary; bypass
-  authenticated/personalized responses unless an explicitly reviewed safe
-  policy exists.
-- Tests cover freshness/expiry, purge effectiveness and isolation, unsafe
-  methods, Authorization/Cookie bypass, private/no-store/Vary handling,
-  poisoning attempts, size limits and eviction.
-- Document that this initial cache is local/process-bound and not a
-  distributed CDN cache.
+- Added persistent application cache settings to immutable runtime snapshots,
+  tenant/application/hostname/path/query/Vary-scoped cache keys, bounded local
+  filesystem storage, GET/HEAD semantics, origin freshness handling, bypass
+  rules, capacity limits, expiration cleanup and LRU eviction.
+- Added authenticated/audited URL, hostname and application purge APIs. The
+  worker publishes purge requests and persists success only after the runtime
+  reports actual deletion. Dashboard settings, live acknowledged metrics,
+  purge confirmation and pending/success/failure states are connected to APIs.
+- Focused proxy/cache/runtime tests pass 74/74 with no skips; Web tests pass
+  10/10. API/Web typecheck, ESLint, production builds (76 routes) and Prisma
+  validation pass.
+- Disposable database integration/migration and authenticated browser
+  acceptance are blocked: the configured test URL targets the same database
+  as the application URL and fails the `_test` guard; the local DB role lacks
+  `CREATEDB`. No database or public service was modified. Complete workspace
+  gates remain outstanding. See
+  [M8.5 report](M8.5_CACHE_ENGINE_PURGE.md) and
+  [runtime guide](M8.1_PROXY_RUNTIME_GUIDE.md).
+- This implementation is local to one runtime process/cache directory; it is
+  not a distributed CDN or multi-instance invalidation system.
 
 ### M8.6 — Analytics, Logs & Dashboard — NOT STARTED
 
@@ -370,8 +382,9 @@ automatically.
   origin latency/errors, cache outcomes, timeout and failover counters.
 - Recent logs are privacy-minimized, tenant-isolated, bounded/retained, and
   never contain bodies, credentials, cookies, tokens, or arbitrary headers.
-- Dashboard exposes proxy overview, route/origin/health state, cache controls,
-  purge and actual request metrics with loading/empty/error states.
+- Dashboard exposes proxy overview, route/origin/health state, and actual
+  request metrics with loading/empty/error states. Cache configuration and
+  purge controls are part of M8.5.
 - Responsive/accessibility checks cover 360, 768, 1024 and 1440 px; no
   horizontal overflow; destructive purge requires confirmation.
 - Tests compare dashboard/API metrics to requests actually sent.

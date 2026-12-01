@@ -168,7 +168,20 @@
   hashes, the dashboard reported `SYNCHRONIZED`, and authenticated responsive
   browser checks passed at 360/390/768/1024/1440/1920 px. The historical
   intermittent prerender error remains unexplained but did not recur in
-  targeted builds or either gate. M8.5 remains not started. See
+  targeted builds or either gate. M8.5 was subsequently started and remains
+  incomplete pending isolated database/browser acceptance and full gates. See
   [M8.4 report](docs/M8.4_LOAD_BALANCING_FAILOVER.md),
   [remediation report](docs/M8.4_ACCEPTANCE_REMEDIATION.md), and
   [runtime/build closure report](docs/M8.4_RUNTIME_BUILD_CLOSURE.md).
+- **M8.5 — INCOMPLETE (local implementation; acceptance blocked).** Added
+  persistent application cache settings, bounded filesystem storage, safe
+  GET/HEAD caching, tenant-separated keys, acknowledged URL/hostname/application
+  purges, runtime metrics and dashboard controls. Focused proxy/cache/runtime
+  tests pass 74/74; Web tests 10/10, types, lint, production builds (76 routes)
+  and Prisma validation pass. Database-backed API/migration and authenticated
+  browser acceptance were not run because the configured test DB points to the
+  development DB and the local role cannot create a separate `_test` database.
+  No full workspace gate has been claimed. The implementation is single-runtime
+  local storage, not a distributed CDN. See
+  [M8.5 report](docs/M8.5_CACHE_ENGINE_PURGE.md) and
+  [runtime guide](docs/M8.1_PROXY_RUNTIME_GUIDE.md).

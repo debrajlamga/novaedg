@@ -27,6 +27,7 @@ import {
   rollbackProxyConfigurationVersion,
 } from "./proxy-control.js";
 import {
+  parseProxyCachePurgeBatch,
   parseProxyRuntimeManifest,
   readProxySyncFile,
   writeProxySyncFile,
@@ -641,7 +642,8 @@ test("integration tests refuse non-local or non-dedicated databases", () => {
 
 async function clearTestData(prisma: PrismaClient): Promise<void> {
   await prisma.$executeRaw`
-    TRUNCATE TABLE "ProxySynchronization",
+    TRUNCATE TABLE "ProxyCachePurgeRequest",
+      "ProxySynchronization",
       "ProxyActivation",
       "ProxyConfigurationVersion",
       "ProxyOrigin",
@@ -3163,6 +3165,36 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         enabled: true,
       },
     });
+    const cacheSettingsUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        cacheEnabled: true,
+        cacheDefaultTtlSeconds: 30,
+        cacheMaxTtlSeconds: 300,
+        cacheBypassPathPrefixes: ["/private"],
+        cacheBypassQueryKeys: ["preview"],
+      },
+    });
+    assert.equal(cacheSettingsUpdate.statusCode, 200, cacheSettingsUpdate.body);
+    const persistedCacheSettings = await prisma.proxyApplication.findUniqueOrThrow({
+      where: { id: application.id },
+      select: {
+        cacheEnabled: true,
+        cacheDefaultTtlSeconds: true,
+        cacheMaxTtlSeconds: true,
+        cacheBypassPathPrefixes: true,
+        cacheBypassQueryKeys: true,
+      },
+    });
+    assert.deepEqual(persistedCacheSettings, {
+      cacheEnabled: true,
+      cacheDefaultTtlSeconds: 30,
+      cacheMaxTtlSeconds: 300,
+      cacheBypassPathPrefixes: ["/private"],
+      cacheBypassQueryKeys: ["preview"],
+    });
     const versionOrigin = await prisma.proxyOrigin.create({
       data: {
         organizationId: organization.id,
@@ -3318,7 +3350,38 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       );
       assert.equal(firstManifest.applications.length, 1);
       assert.equal(firstManifest.applications[0]?.versionId, firstVersion.id);
+      assert.equal(firstManifest.applications[0]?.configuration.routes[0]?.cache?.enabled, true);
       await waitForProxySyncStatus(prisma, application.id, "RUNTIME_UNAVAILABLE");
+
+      const unauthorizedCachePurge = await app.inject({
+        method: "POST",
+        url: `/api/v1/proxy-applications/${application.id}/cache/purges`,
+        payload: { scope: "APPLICATION" },
+      });
+      assert.equal(unauthorizedCachePurge.statusCode, 401);
+      const cachePurgeResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/proxy-applications/${application.id}/cache/purges`,
+        headers: { origin, cookie: ownerCookieForCsrf },
+        payload: {
+          scope: "URL",
+          url: "https://versioned.example.test/assets/app.js?lang=en",
+        },
+      });
+      assert.equal(cachePurgeResponse.statusCode, 202, cachePurgeResponse.body);
+      const requestedPurge = cachePurgeResponse.json<{
+        purge: { id: string; status: string };
+      }>().purge;
+      assert.equal(requestedPurge.status, "PENDING");
+      await waitForCondition(async () => {
+        const raw = await readProxySyncFile(syncDirectory, "cache-purges.json");
+        if (raw === null) return false;
+        const batch = parseProxyCachePurgeBatch(raw);
+        const command = batch.requests.find((entry) => entry.id === requestedPurge.id);
+        return command?.scope === "URL" &&
+          command.hostname === "versioned.example.test" &&
+          command.requestTarget === "/assets/app.js?lang=en";
+      }, "Proxy worker did not publish the authorized cache purge");
 
       const rolledBack = await prisma.$transaction((transaction) =>
         rollbackProxyConfigurationVersion(

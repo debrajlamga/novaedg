@@ -108,6 +108,60 @@ interface Synchronization {
   readonly errorCode: string | null;
 }
 
+interface ProxyCacheSettings {
+  readonly enabled: boolean;
+  readonly defaultTtlSeconds: number;
+  readonly maxTtlSeconds: number;
+  readonly bypassPathPrefixes: readonly string[];
+  readonly bypassQueryKeys: readonly string[];
+}
+
+interface ProxyCacheMetrics {
+  readonly maximumBytes: number;
+  readonly maximumObjectBytes: number;
+  readonly entries: number;
+  readonly bytes: number;
+  readonly hits: number;
+  readonly misses: number;
+  readonly bypasses: number;
+  readonly expired: number;
+  readonly stored: number;
+  readonly evictions: number;
+  readonly storageErrors: number;
+}
+
+interface ProxyCacheStatus {
+  readonly desired: ProxyCacheSettings;
+  readonly activeConfiguration: {
+    readonly version: number;
+    readonly hash: string;
+    readonly cache: ProxyCacheSettings | null;
+  } | null;
+  readonly runtime: {
+    readonly available: boolean;
+    readonly synchronized: boolean;
+    readonly version: number | null;
+    readonly hash: string | null;
+    readonly cache: ProxyCacheSettings | null;
+    readonly storageAvailable: boolean | null;
+    readonly metrics: ProxyCacheMetrics | null;
+    readonly errorCode: string | null;
+    readonly synchronizationStatus: string | null;
+  };
+}
+
+interface ProxyCachePurge {
+  readonly id: string;
+  readonly scope: "URL" | "HOSTNAME" | "APPLICATION";
+  readonly hostname: string | null;
+  readonly status: "PENDING" | "SUCCEEDED" | "FAILED";
+  readonly entriesRemoved: number | null;
+  readonly bytesRemoved: number | null;
+  readonly errorCode: string | null;
+  readonly createdAt: string;
+  readonly completedAt: string | null;
+}
+
 interface ActiveRoutingSettings {
   readonly loadBalancingPolicy: "ROUND_ROBIN" | "WEIGHTED_ROUND_ROBIN" | "PRIORITY";
   readonly healthAwareRouting: boolean;
@@ -207,6 +261,11 @@ export function ProxyApplicationDetails({
     readonly failoverEnabled: boolean;
     readonly maxFailoverAttempts: number;
     readonly failoverTimeoutMs: number;
+    readonly cacheEnabled: boolean;
+    readonly cacheDefaultTtlSeconds: number;
+    readonly cacheMaxTtlSeconds: number;
+    readonly cacheBypassPathPrefixes: readonly string[];
+    readonly cacheBypassQueryKeys: readonly string[];
     readonly activeConfigurationVersion: {
       readonly id: string;
       readonly version: number;
@@ -226,6 +285,8 @@ export function ProxyApplicationDetails({
   const [healthHistoryCursor, setHealthHistoryCursor] = useState<string | null>(null);
   const [healthHistoryLoading, setHealthHistoryLoading] = useState(false);
   const [synchronization, setSynchronization] = useState<Synchronization | null>(null);
+  const [cacheStatus, setCacheStatus] = useState<ProxyCacheStatus | null>(null);
+  const [cachePurge, setCachePurge] = useState<ProxyCachePurge | null>(null);
   const [activeRoutingSettings, setActiveRoutingSettings] = useState<ActiveRoutingSettings | null>(null);
   const [preview, setPreview] = useState<ConfigurationPreview | null>(null);
   const [versions, setVersions] = useState<readonly ConfigurationVersion[]>([]);
@@ -257,6 +318,14 @@ export function ProxyApplicationDetails({
   const [failoverEnabled, setFailoverEnabled] = useState(true);
   const [maxFailoverAttempts, setMaxFailoverAttempts] = useState("3");
   const [failoverTimeoutMs, setFailoverTimeoutMs] = useState("10000");
+  const [cacheEnabled, setCacheEnabled] = useState(false);
+  const [cacheDefaultTtlSeconds, setCacheDefaultTtlSeconds] = useState("60");
+  const [cacheMaxTtlSeconds, setCacheMaxTtlSeconds] = useState("3600");
+  const [cacheBypassPathPrefixes, setCacheBypassPathPrefixes] = useState("");
+  const [cacheBypassQueryKeys, setCacheBypassQueryKeys] = useState("");
+  const [cachePurgeScope, setCachePurgeScope] = useState<"URL" | "HOSTNAME" | "APPLICATION">("URL");
+  const [cachePurgeUrl, setCachePurgeUrl] = useState("");
+  const [cachePurgeHostname, setCachePurgeHostname] = useState("");
   const [editingHostnameId, setEditingHostnameId] = useState("");
   const [editingHostname, setEditingHostname] = useState("");
   const [editingHostnameEnabled, setEditingHostnameEnabled] = useState(false);
@@ -336,7 +405,7 @@ export function ProxyApplicationDetails({
     setLoading(true);
     setError("");
     try {
-      const [applicationResult, hostnameResult, originResult, syncResult, versionResult, historyResult, healthSummaryResult, healthOriginsResult] =
+      const [applicationResult, hostnameResult, originResult, syncResult, cacheResult, versionResult, historyResult, healthSummaryResult, healthOriginsResult] =
         await Promise.all([
           apiRequest<{
             application: typeof application;
@@ -345,6 +414,7 @@ export function ProxyApplicationDetails({
           apiRequest<{ hostnames: ProxyHostname[] }>(`/proxy-applications/${applicationId}/hostnames`),
           apiRequest<{ origins: ProxyOrigin[] }>(`/proxy-applications/${applicationId}/origins`),
           apiRequest<{ synchronization: Synchronization }>(`/proxy-applications/${applicationId}/config/synchronization`),
+          apiRequest<ProxyCacheStatus>(`/proxy-applications/${applicationId}/cache/status`),
           apiRequest<{ versions: ConfigurationVersion[] }>(`/proxy-applications/${applicationId}/config/versions`),
           apiRequest<{ activations: ActivationHistory[] }>(`/proxy-applications/${applicationId}/config/activations`),
           apiRequest<{ summary: OriginHealthSummary; recentFailures: RecentOriginFailure[] }>(`/proxy-applications/${applicationId}/origin-health`),
@@ -364,6 +434,11 @@ export function ProxyApplicationDetails({
       setFailoverEnabled(applicationResult.application?.failoverEnabled ?? true);
       setMaxFailoverAttempts(String(applicationResult.application?.maxFailoverAttempts ?? 3));
       setFailoverTimeoutMs(String(applicationResult.application?.failoverTimeoutMs ?? 10000));
+      setCacheEnabled(applicationResult.application?.cacheEnabled ?? false);
+      setCacheDefaultTtlSeconds(String(applicationResult.application?.cacheDefaultTtlSeconds ?? 60));
+      setCacheMaxTtlSeconds(String(applicationResult.application?.cacheMaxTtlSeconds ?? 3600));
+      setCacheBypassPathPrefixes((applicationResult.application?.cacheBypassPathPrefixes ?? []).join("\n"));
+      setCacheBypassQueryKeys((applicationResult.application?.cacheBypassQueryKeys ?? []).join("\n"));
       setHostnames(hostnameResult.hostnames);
       setOrigins(originResult.origins);
       setHealthSummary(healthSummaryResult.summary);
@@ -372,6 +447,7 @@ export function ProxyApplicationDetails({
         healthOriginsResult.origins.some((origin) => origin.id === current) ? current : "",
       );
       setSynchronization(syncResult.synchronization);
+      setCacheStatus(cacheResult);
       setVersions(versionResult.versions);
       setHistory(historyResult.activations);
     } catch (reason) {
@@ -400,6 +476,44 @@ export function ProxyApplicationDetails({
     }, 2_000);
     return () => window.clearInterval(timer);
   }, [applicationId, synchronization?.status]);
+
+  useEffect(() => {
+    if (!cachePurge || cachePurge.status !== "PENDING") return;
+    let requestInFlight = false;
+    let timer = 0;
+    const refresh = async (): Promise<void> => {
+      if (requestInFlight) return;
+      requestInFlight = true;
+      try {
+        const result = await apiRequest<{ purge: ProxyCachePurge }>(
+          `/proxy-applications/${applicationId}/cache/purges/${cachePurge.id}`,
+        );
+        setCachePurge(result.purge);
+        if (result.purge.status === "SUCCEEDED") {
+          setNotice(
+            `Runtime confirmed purge: ${result.purge.entriesRemoved ?? 0} entries removed.`,
+          );
+          const cacheResult = await apiRequest<ProxyCacheStatus>(
+            `/proxy-applications/${applicationId}/cache/status`,
+          );
+          setCacheStatus(cacheResult);
+        } else if (result.purge.status === "FAILED") {
+          setError(`Cache purge failed: ${result.purge.errorCode ?? "runtime_failure"}.`);
+        }
+      } catch (reason) {
+        window.clearInterval(timer);
+        setError(
+          reason instanceof Error
+            ? reason.message
+            : "Could not refresh cache purge status.",
+        );
+      } finally {
+        requestInFlight = false;
+      }
+    };
+    timer = window.setInterval(() => void refresh(), 2_000);
+    return () => window.clearInterval(timer);
+  }, [applicationId, cachePurge?.id, cachePurge?.status]);
 
   function cancelApplicationEdit() {
     const routingSettingsChanged = application !== null && (
@@ -437,6 +551,11 @@ export function ProxyApplicationDetails({
     setFailoverEnabled(application?.failoverEnabled ?? true);
     setMaxFailoverAttempts(String(application?.maxFailoverAttempts ?? 3));
     setFailoverTimeoutMs(String(application?.failoverTimeoutMs ?? 10000));
+    setCacheEnabled(application?.cacheEnabled ?? false);
+    setCacheDefaultTtlSeconds(String(application?.cacheDefaultTtlSeconds ?? 60));
+    setCacheMaxTtlSeconds(String(application?.cacheMaxTtlSeconds ?? 3600));
+    setCacheBypassPathPrefixes((application?.cacheBypassPathPrefixes ?? []).join("\n"));
+    setCacheBypassQueryKeys((application?.cacheBypassQueryKeys ?? []).join("\n"));
     setEditingApplication(false);
   }
 
@@ -445,12 +564,26 @@ export function ProxyApplicationDetails({
     const stalenessMs = Number(healthMaxStalenessMs);
     const attemptLimit = Number(maxFailoverAttempts);
     const timeoutBudgetMs = Number(failoverTimeoutMs);
+    const defaultTtl = Number(cacheDefaultTtlSeconds);
+    const maximumTtl = Number(cacheMaxTtlSeconds);
+    const bypassPathPrefixes = cacheBypassPathPrefixes
+      .split("\n")
+      .map((value) => value.trim())
+      .filter(Boolean);
+    const bypassQueryKeys = cacheBypassQueryKeys
+      .split("\n")
+      .map((value) => value.trim())
+      .filter(Boolean);
     if (
       !Number.isInteger(stalenessMs) || stalenessMs < 30_000 || stalenessMs > 86_400_000 ||
       !Number.isInteger(attemptLimit) || attemptLimit < 1 || attemptLimit > 5 ||
-      !Number.isInteger(timeoutBudgetMs) || timeoutBudgetMs < 250 || timeoutBudgetMs > 120_000
+      !Number.isInteger(timeoutBudgetMs) || timeoutBudgetMs < 250 || timeoutBudgetMs > 120_000 ||
+      !Number.isInteger(defaultTtl) || defaultTtl < 1 || defaultTtl > 31_536_000 ||
+      !Number.isInteger(maximumTtl) || maximumTtl < defaultTtl || maximumTtl > 31_536_000 ||
+      new Set(bypassPathPrefixes).size !== bypassPathPrefixes.length ||
+      new Set(bypassQueryKeys).size !== bypassQueryKeys.length
     ) {
-      setError("Check health staleness, maximum attempts, and failover timeout limits.");
+      setError("Check health, failover, cache TTL, and unique cache bypass rule limits.");
       return;
     }
     setSubmitting("application");
@@ -472,10 +605,15 @@ export function ProxyApplicationDetails({
           failoverEnabled,
           maxFailoverAttempts: attemptLimit,
           failoverTimeoutMs: timeoutBudgetMs,
+          cacheEnabled,
+          cacheDefaultTtlSeconds: defaultTtl,
+          cacheMaxTtlSeconds: maximumTtl,
+          cacheBypassPathPrefixes: bypassPathPrefixes,
+          cacheBypassQueryKeys: bypassQueryKeys,
         }),
       );
       setEditingApplication(false);
-      setNotice("Desired routing settings saved. Preview, create, and activate a configuration version to apply them.");
+      setNotice("Desired application and cache settings saved. Preview, create, and activate a configuration version to apply them.");
       await loadData();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not update the proxy application.");
@@ -849,6 +987,63 @@ export function ProxyApplicationDetails({
     }
   }
 
+  async function submitCachePurge(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const targetDescription = cachePurgeScope === "APPLICATION"
+      ? "every cached response for this application"
+      : `every cached response for ${cachePurgeHostname.trim()}`;
+    if (
+      cachePurgeScope !== "URL" &&
+      !window.confirm(`Confirm purge of ${targetDescription}?`)
+    ) return;
+    const body = cachePurgeScope === "URL"
+      ? { scope: "URL" as const, url: cachePurgeUrl.trim() }
+      : cachePurgeScope === "HOSTNAME"
+        ? { scope: "HOSTNAME" as const, hostname: cachePurgeHostname.trim() }
+        : { scope: "APPLICATION" as const };
+    setSubmitting("cache-purge");
+    setError("");
+    setNotice("");
+    try {
+      const result = await apiRequest<{ purge: ProxyCachePurge }>(
+        `/proxy-applications/${applicationId}/cache/purges`,
+        apiJson("POST", body),
+      );
+      setCachePurge(result.purge);
+      setNotice(
+        result.purge.status === "PENDING"
+          ? "Purge queued. Success is reported only after the runtime confirms deletion."
+          : `Purge ${result.purge.status.toLowerCase()}.`,
+      );
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not request the cache purge.");
+    } finally {
+      setSubmitting("");
+    }
+  }
+
+  async function refreshCachePurgeStatus() {
+    if (!cachePurge) return;
+    setSubmitting("cache-purge-status");
+    setError("");
+    try {
+      const result = await apiRequest<{ purge: ProxyCachePurge }>(
+        `/proxy-applications/${applicationId}/cache/purges/${cachePurge.id}`,
+      );
+      setCachePurge(result.purge);
+      if (result.purge.status === "SUCCEEDED") {
+        const cacheResult = await apiRequest<ProxyCacheStatus>(
+          `/proxy-applications/${applicationId}/cache/status`,
+        );
+        setCacheStatus(cacheResult);
+      }
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not refresh cache purge status.");
+    } finally {
+      setSubmitting("");
+    }
+  }
+
   if (loading) {
     return (
       <div className="dashboard-page">
@@ -1022,6 +1217,30 @@ export function ProxyApplicationDetails({
                 Failover timeout budget (milliseconds)
                 <input type="number" min="250" max="120000" step="1" value={failoverTimeoutMs} onChange={(event) => setFailoverTimeoutMs(event.target.value)} required />
               </label>
+              <label>
+                Response caching
+                <select value={cacheEnabled ? "true" : "false"} onChange={(event) => setCacheEnabled(event.target.value === "true")}>
+                  <option value="false">Disabled</option>
+                  <option value="true">Enabled</option>
+                </select>
+              </label>
+              <label>
+                Default cache TTL (seconds)
+                <input type="number" min="1" max="31536000" step="1" value={cacheDefaultTtlSeconds} onChange={(event) => setCacheDefaultTtlSeconds(event.target.value)} required />
+              </label>
+              <label>
+                Maximum cache TTL (seconds)
+                <input type="number" min="1" max="31536000" step="1" value={cacheMaxTtlSeconds} onChange={(event) => setCacheMaxTtlSeconds(event.target.value)} required />
+              </label>
+              <label>
+                Cache-bypass path prefixes (one per line)
+                <textarea value={cacheBypassPathPrefixes} onChange={(event) => setCacheBypassPathPrefixes(event.target.value)} rows={3} placeholder="/account&#10;/api/private" />
+              </label>
+              <label>
+                Cache-bypass query keys (one per line)
+                <textarea value={cacheBypassQueryKeys} onChange={(event) => setCacheBypassQueryKeys(event.target.value)} rows={3} placeholder="preview&#10;token" />
+              </label>
+              <p className="dashboard-note">Authorization and cookie requests, sensitive responses, unsafe methods, and private/no-store responses always bypass cache. Origin freshness directives are respected and capped by the maximum TTL. Settings reach the proxy only after configuration activation and runtime acknowledgement.</p>
               <p className="dashboard-note">Least-connections is not supported. Desired settings become active only after preview, version creation, and activation.</p>
               <div className="proxy-edit-actions">
                 <button className="button button--primary" type="submit" disabled={submitting === "application"}>
@@ -1043,6 +1262,8 @@ export function ProxyApplicationDetails({
               <div><dt>Acknowledged health-aware routing</dt><dd>{activeVersionAcknowledged && activeRoutingSettings ? activeRoutingSettings.healthAwareRouting ? "Enabled" : "Disabled" : "Unknown"}</dd></div>
               <div><dt>Desired failover</dt><dd>{failoverEnabled ? `Enabled · up to ${maxFailoverAttempts} attempts` : "Disabled"}</dd></div>
               <div><dt>Acknowledged failover</dt><dd>{activeVersionAcknowledged && activeRoutingSettings ? activeRoutingSettings.failoverEnabled ? `Enabled · up to ${activeRoutingSettings.maxFailoverAttempts} attempts` : "Disabled" : "Unknown"}</dd></div>
+              <div><dt>Desired response cache</dt><dd>{application.cacheEnabled ? `Enabled · default ${application.cacheDefaultTtlSeconds}s · max ${application.cacheMaxTtlSeconds}s` : "Disabled"}</dd></div>
+              <div><dt>Cache bypass rules</dt><dd>{application.cacheBypassPathPrefixes.length + application.cacheBypassQueryKeys.length} configured</dd></div>
               <div><dt>Active config version</dt><dd>{application.activeConfigurationVersion ? `v${application.activeConfigurationVersion.version}` : "None"}</dd></div>
               <div><dt>Updated</dt><dd>{new Date(application.updatedAt).toLocaleString()}</dd></div>
             </dl>
@@ -1089,6 +1310,113 @@ export function ProxyApplicationDetails({
           </>
         ) : (
           <p role="status">Runtime status is unavailable.</p>
+        )}
+      </section>
+
+      <section className="dashboard-card proxy-runtime-card">
+        <div className="dashboard-card__heading">
+          <div>
+            <h2>Response cache and purge</h2>
+            <p className="dashboard-note">Usage and active settings come from the proxy runtime acknowledgement, not from desired configuration.</p>
+          </div>
+          <button
+            className="button button--outline button--small"
+            type="button"
+            onClick={() => void loadData()}
+            disabled={loading}
+          >
+            {loading ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+        {cacheStatus ? (
+          <>
+            <dl className="dashboard-details">
+              <div><dt>Desired cache</dt><dd>{cacheStatus.desired.enabled ? `Enabled · ${cacheStatus.desired.defaultTtlSeconds}s default · ${cacheStatus.desired.maxTtlSeconds}s maximum` : "Disabled"}</dd></div>
+              <div><dt>Active configuration</dt><dd>{cacheStatus.activeConfiguration ? `v${cacheStatus.activeConfiguration.version} · ${cacheStatus.activeConfiguration.cache?.enabled ? "enabled" : "disabled"}` : "None"}</dd></div>
+              <div><dt>Runtime cache</dt><dd>{cacheStatus.runtime.synchronized ? cacheStatus.runtime.cache?.enabled ? "Synchronized and enabled" : "Synchronized and disabled" : cacheStatus.runtime.available ? "Runtime configuration mismatch" : "Runtime unavailable"}</dd></div>
+              <div><dt>Runtime version / hash</dt><dd>{cacheStatus.runtime.version ? `v${cacheStatus.runtime.version} · ${cacheStatus.runtime.hash}` : "Unknown"}</dd></div>
+              <div><dt>Cache storage</dt><dd>{cacheStatus.runtime.storageAvailable === true ? "Available" : cacheStatus.runtime.storageAvailable === false ? "Not configured" : "Unknown"}</dd></div>
+            </dl>
+            {cacheStatus.runtime.storageAvailable === false &&
+              cacheStatus.runtime.synchronized &&
+              cacheStatus.runtime.cache?.enabled && (
+                <p className="dashboard-note dashboard-note--warning">The proxy has no local cache storage configured; cache requests bypass storage. Configure private <code>PROXY_CACHE_DIR</code> on the proxy process.</p>
+              )}
+            {cacheStatus.runtime.errorCode && (
+              <p className="dashboard-note dashboard-note--warning">Runtime status: <code>{cacheStatus.runtime.errorCode}</code></p>
+            )}
+            {cacheStatus.runtime.metrics ? (
+              <div className="proxy-health-summary">
+                <div className="proxy-health-stat"><span>Entries</span><strong>{cacheStatus.runtime.metrics.entries.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Stored / capacity bytes</span><strong>{cacheStatus.runtime.metrics.bytes.toLocaleString()} / {cacheStatus.runtime.metrics.maximumBytes.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Maximum object bytes</span><strong>{cacheStatus.runtime.metrics.maximumObjectBytes.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Hits</span><strong>{cacheStatus.runtime.metrics.hits.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Misses</span><strong>{cacheStatus.runtime.metrics.misses.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Bypasses</span><strong>{cacheStatus.runtime.metrics.bypasses.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Expired</span><strong>{cacheStatus.runtime.metrics.expired.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Evictions</span><strong>{cacheStatus.runtime.metrics.evictions.toLocaleString()}</strong></div>
+                <div className="proxy-health-stat"><span>Storage errors</span><strong>{cacheStatus.runtime.metrics.storageErrors.toLocaleString()}</strong></div>
+              </div>
+            ) : (
+              <p className="dashboard-note">Live cache metrics are unavailable until a fresh acknowledgement matches the active configuration.</p>
+            )}
+          </>
+        ) : (
+          <p role="status">Cache runtime status is unavailable.</p>
+        )}
+
+        {canManage && (
+          <form className="dashboard-form proxy-cache-purge-form" onSubmit={submitCachePurge}>
+            <label>
+              Purge scope
+              <select value={cachePurgeScope} onChange={(event) => setCachePurgeScope(event.target.value as typeof cachePurgeScope)}>
+                <option value="URL">Exact URL</option>
+                <option value="HOSTNAME">Hostname</option>
+                <option value="APPLICATION">Entire application</option>
+              </select>
+            </label>
+            {cachePurgeScope === "URL" ? (
+              <label>
+                Exact URL
+                <input type="url" value={cachePurgeUrl} onChange={(event) => setCachePurgeUrl(event.target.value)} placeholder="https://app.example.test/path?key=value" required />
+              </label>
+            ) : cachePurgeScope === "HOSTNAME" ? (
+              <label>
+                Application hostname
+                <select value={cachePurgeHostname} onChange={(event) => setCachePurgeHostname(event.target.value)} required>
+                  <option value="">Select a hostname</option>
+                  {hostnames.filter((hostname) => hostname.status !== "REMOVED").map((hostname) => (
+                    <option key={hostname.id} value={hostname.hostname}>{hostname.hostname}</option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <p className="dashboard-note">This removes every cache entry belonging to the application.</p>
+            )}
+            <button className="button button--outline" type="submit" disabled={submitting === "cache-purge"}>
+              {submitting === "cache-purge" ? "Requesting…" : "Request purge"}
+            </button>
+          </form>
+        )}
+        {cachePurge && (
+          <div className="proxy-cache-purge-status" role="status">
+            <dl className="dashboard-details">
+              <div><dt>Latest purge</dt><dd>{cachePurge.scope} · {cachePurge.status}</dd></div>
+              <div><dt>Entries deleted</dt><dd>{cachePurge.entriesRemoved ?? "Awaiting runtime"}</dd></div>
+              <div><dt>Bytes deleted</dt><dd>{cachePurge.bytesRemoved ?? "Awaiting runtime"}</dd></div>
+              {cachePurge.errorCode && <div><dt>Failure reason</dt><dd><code>{cachePurge.errorCode}</code></dd></div>}
+            </dl>
+            {cachePurge.status !== "PENDING" && (
+              <button
+                className="button button--outline button--small"
+                type="button"
+                onClick={() => void refreshCachePurgeStatus()}
+                disabled={submitting === "cache-purge-status"}
+              >
+                {submitting === "cache-purge-status" ? "Refreshing…" : "Refresh purge status"}
+              </button>
+            )}
+          </div>
         )}
       </section>
 

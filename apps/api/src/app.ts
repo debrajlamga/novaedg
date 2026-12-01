@@ -28,6 +28,7 @@ import { registerAuthoritativeDnsRoutes } from "./authoritative-dns-routes.js";
 import { registerDnssecRoutes } from "./dnssec-routes.js";
 import { registerProxyControlRoutes } from "./proxy-control-routes.js";
 import { registerProxyManagementRoutes } from "./proxy-management-routes.js";
+import { registerProxyCacheRoutes } from "./proxy-cache-routes.js";
 import { registerProxyOriginHealthRoutes } from "./proxy-origin-health-routes.js";
 
 export function createAppServer(
@@ -219,6 +220,7 @@ export function createAppServer(
   server.register(registerDnssecRoutes, { prefix: "/api/v1" });
   server.register(registerProxyControlRoutes, { prefix: "/api/v1" });
   server.register(registerProxyManagementRoutes, { prefix: "/api/v1" });
+  server.register(registerProxyCacheRoutes, { prefix: "/api/v1" });
   server.register(registerProxyOriginHealthRoutes, { prefix: "/api/v1" });
 
   server.addHook("onReady", async () => {

@@ -9,7 +9,7 @@
     "dev:worker": "node --env-file-if-exists=.env --watch-path=src --import tsx src/worker.ts",
     "dev:proxy": "node --env-file-if-exists=.env --watch-path=src --import tsx src/proxy-server.ts",
     "lint": "eslint src --max-warnings=0",
-    "test:proxy": "prisma generate && tsc -p tsconfig.test.json && node --test .test-dist/proxy-config.test.js .test-dist/proxy-routing.test.js .test-dist/proxy-runtime.test.js .test-dist/proxy-runtime-sync.test.js .test-dist/proxy-sync-protocol.test.js .test-dist/proxy-synchronization-worker.test.js .test-dist/proxy-origin-health.test.js .test-dist/proxy-origin-health-worker.test.js",
+    "test:proxy": "prisma generate && tsc -p tsconfig.test.json && node --test .test-dist/proxy-cache-store.test.js .test-dist/proxy-config.test.js .test-dist/proxy-routing.test.js .test-dist/proxy-runtime.test.js .test-dist/proxy-runtime-sync.test.js .test-dist/proxy-sync-protocol.test.js .test-dist/proxy-synchronization-worker.test.js .test-dist/proxy-origin-health.test.js .test-dist/proxy-origin-health-worker.test.js",
     "test": "prisma generate && rm -rf .test-dist && tsc -p tsconfig.test.json && node --env-file-if-exists=.env --test .test-dist/*.test.js",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "db:generate": "prisma generate",

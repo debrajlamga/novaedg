@@ -1029,6 +1029,10 @@ body:has(.dashboard-shell) .announcement { display: none; }
 .proxy-title p:last-child { display: flex; flex-wrap: wrap; gap: 7px; }
 .proxy-back { justify-self: start; }
 .proxy-runtime-card .dashboard-details { margin-bottom: 18px; }
+.proxy-runtime-card .proxy-health-summary { grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); }
+.proxy-runtime-card .proxy-health-stat strong { font-size: clamp(14px, 1.2vw, 20px); overflow-wrap: anywhere; }
+.proxy-cache-purge-form { grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); max-width: none; align-items: end; margin-top: 20px; }
+.proxy-cache-purge-status { margin-top: 18px; }
 .dashboard-note--warning { border-left-color: #c58a35; background: #fbf7ee; }
 .proxy-two-column { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 20px; }
 .proxy-status--synchronized { border-color: #b7d9ca; background: #edf8f1; color: #225d43; }

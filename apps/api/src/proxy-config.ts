@@ -146,7 +146,46 @@ const routingSettingsSchema = z.object({
   failoverTimeoutMs: z.number().int().min(250).max(120_000),
 }).strict();
 
+const cacheSettingsSchema = z.object({
+  enabled: z.boolean(),
+  defaultTtlSeconds: z.number().int().min(1).max(31_536_000),
+  maxTtlSeconds: z.number().int().min(1).max(31_536_000),
+  bypassPathPrefixes: z.array(
+    z.string().min(1).max(512)
+      .refine((value) =>
+        value.startsWith("/") &&
+        !/[?#\\\u0000-\u0020\u007f]/.test(value) &&
+        !value.split("/").some((segment) => segment === "." || segment === ".."),
+      ),
+  ).max(100),
+  bypassQueryKeys: z.array(
+    z.string().min(1).max(128).regex(/^[A-Za-z0-9._~-]+$/),
+  ).max(100),
+}).strict().superRefine((settings, context) => {
+  if (settings.maxTtlSeconds < settings.defaultTtlSeconds) {
+    context.addIssue({
+      code: "custom",
+      path: ["maxTtlSeconds"],
+      message: "Maximum cache TTL must be at least the default TTL",
+    });
+  }
+  for (const [field, values] of [
+    ["bypassPathPrefixes", settings.bypassPathPrefixes],
+    ["bypassQueryKeys", settings.bypassQueryKeys],
+  ] as const) {
+    if (new Set(values).size !== values.length) {
+      context.addIssue({
+        code: "custom",
+        path: [field],
+        message: "Cache bypass rules must be unique",
+      });
+    }
+  }
+});
+
 const legacyRouteSchema = z.object({
+  applicationId: z.uuid().optional(),
+  organizationId: z.uuid().optional(),
   hostname: z.string().trim().min(1).max(maximumHostnameLength)
     .transform((value) => normalizeProxyHostname(value)),
   originProtocol: z.enum(["http", "https"]),
@@ -159,14 +198,18 @@ const legacyRouteSchema = z.object({
     .transform((value) => normalizeOriginPath(value))
     .optional()
     .default(""),
+  cache: cacheSettingsSchema.optional(),
 }).strict();
 
 const multiOriginRouteSchema = z.object({
+  applicationId: z.uuid().optional(),
+  organizationId: z.uuid().optional(),
   hostname: z.string().trim().min(1).max(maximumHostnameLength)
     .transform((value) => normalizeProxyHostname(value)),
   enabled: z.boolean(),
   routing: routingSettingsSchema,
   origins: z.array(originRouteSchema).min(1).max(50),
+  cache: cacheSettingsSchema.optional(),
 }).strict().superRefine((route, context) => {
   const originIds = new Set<string>();
   const originKeys = new Set<string>();
@@ -198,7 +241,25 @@ const multiOriginRouteSchema = z.object({
   });
 });
 
-const routeSchema = z.union([legacyRouteSchema, multiOriginRouteSchema]);
+const routeSchema = z.union([legacyRouteSchema, multiOriginRouteSchema])
+  .superRefine((route, context) => {
+    const hasApplicationId = route.applicationId !== undefined;
+    const hasOrganizationId = route.organizationId !== undefined;
+    if (hasApplicationId !== hasOrganizationId) {
+      context.addIssue({
+        code: "custom",
+        path: ["applicationId"],
+        message: "Application and organization IDs must be provided together",
+      });
+    }
+    if (route.cache?.enabled && !hasApplicationId) {
+      context.addIssue({
+        code: "custom",
+        path: ["cache"],
+        message: "Enabled caching requires application and organization IDs",
+      });
+    }
+  });
 
 const proxyConfigurationSchema = z.object({
   mode: z.enum(["local-development", "production"]),
@@ -334,6 +395,28 @@ export interface ProxyRouteRoutingSettings {
   readonly failoverEnabled: boolean;
   readonly maxFailoverAttempts: number;
   readonly failoverTimeoutMs: number;
+}
+
+export interface ProxyRouteCacheSettings {
+  readonly enabled: boolean;
+  readonly defaultTtlSeconds: number;
+  readonly maxTtlSeconds: number;
+  readonly bypassPathPrefixes: readonly string[];
+  readonly bypassQueryKeys: readonly string[];
+}
+
+const disabledCacheSettings: ProxyRouteCacheSettings = {
+  enabled: false,
+  defaultTtlSeconds: 60,
+  maxTtlSeconds: 3_600,
+  bypassPathPrefixes: [],
+  bypassQueryKeys: [],
+};
+
+export function getProxyRouteCacheSettings(
+  route: ProxyRouteConfiguration,
+): ProxyRouteCacheSettings {
+  return route.cache ?? disabledCacheSettings;
 }
 
 export function getProxyRouteOrigins(

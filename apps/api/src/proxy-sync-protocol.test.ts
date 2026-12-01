@@ -7,6 +7,9 @@ import { configurationHash } from "./canonical-json.js";
 import { parseProxyConfiguration } from "./proxy-config.js";
 import {
   createProxyRuntimeManifest,
+  parseProxyCachePurgeAcknowledgementBatch,
+  parseProxyCachePurgeBatch,
+  parseProxyRuntimeAcknowledgement,
   parseProxyRuntimeManifest,
   proxyRuntimeManifestHash,
   readProxySyncFile,
@@ -146,6 +149,98 @@ test("runtime synchronization files are atomically persisted with private permis
     await writeProxySyncFile(directory, "manifest.json", {
       schemaVersion: 1,
       generation: 1,
+    });
+
+    test("cache purge protocol validates requests, results, and bounded runtime metrics", () => {
+      const purge = parseProxyCachePurgeBatch({
+        schemaVersion: 1,
+        requests: [{
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          applicationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          scope: "URL",
+          hostname: "CACHE.EXAMPLE.TEST",
+          requestTarget: "/asset?size=large",
+        }],
+      });
+      const parsedUrlPurge = purge.requests[0];
+      assert.ok(parsedUrlPurge?.scope === "URL");
+      assert.equal(parsedUrlPurge.hostname, "cache.example.test");
+      assert.equal(parsedUrlPurge.requestTarget, "/asset?size=large");
+      assert.throws(
+        () => parseProxyCachePurgeBatch({
+          schemaVersion: 1,
+          requests: [{
+            id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+            applicationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+            scope: "URL",
+            hostname: "cache.example.test",
+            requestTarget: "//other.example/asset",
+          }],
+        }),
+        /invalid/,
+      );
+      assert.deepEqual(
+        parseProxyCachePurgeAcknowledgementBatch({
+          schemaVersion: 1,
+          results: [{
+            id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            entriesRemoved: 2,
+            bytesRemoved: 2048,
+            errorCode: null,
+          }],
+          updatedAt: new Date().toISOString(),
+        }).results[0],
+        {
+          id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+          entriesRemoved: 2,
+          bytesRemoved: 2048,
+          errorCode: null,
+        },
+      );
+
+      const acknowledgement = parseProxyRuntimeAcknowledgement({
+        schemaVersion: 1,
+        observedGeneration: 1,
+        observedHash: "a".repeat(64),
+        activeGeneration: 1,
+        activeHash: "b".repeat(64),
+        applications: [{
+          applicationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          versionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+          version: 1,
+          hash: "c".repeat(64),
+        }],
+        cacheMetrics: [{
+          organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+          applicationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+          settings: {
+            enabled: true,
+            defaultTtlSeconds: 60,
+            maxTtlSeconds: 300,
+            bypassPathPrefixes: [],
+            bypassQueryKeys: [],
+          },
+          metrics: {
+            maximumBytes: 512 * 1024 * 1024,
+            maximumObjectBytes: 8 * 1024 * 1024,
+            entries: 2,
+            bytes: 2048,
+            hits: 3,
+            misses: 4,
+            bypasses: 1,
+            expired: 0,
+            stored: 2,
+            evictions: 0,
+            storageErrors: 0,
+          },
+        }],
+        errorCode: null,
+        updatedAt: new Date().toISOString(),
+      });
+      assert.equal(acknowledgement.cacheMetrics?.[0]?.metrics?.maximumBytes, 512 * 1024 * 1024);
     });
     const contents = await readProxySyncFile(directory, "manifest.json");
     const directoryStats = await stat(directory);

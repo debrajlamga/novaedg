@@ -4,12 +4,22 @@ import { loadProxyConfiguration } from "./proxy-config.js";
 import { log } from "./logger.js";
 import { startProxyRuntime } from "./proxy-runtime.js";
 import { startProxyRuntimeSynchronization } from "./proxy-runtime-sync.js";
+import {
+  ProxyCacheStorage,
+  proxyCacheStorageOptionsFromEnvironment,
+} from "./proxy-cache-store.js";
 
 async function runProxyProcess(): Promise<void> {
   let runtime: Awaited<ReturnType<typeof startProxyRuntime>>;
   try {
     const configuration = await loadProxyConfiguration();
-    runtime = await startProxyRuntime(configuration);
+    const cacheOptions = proxyCacheStorageOptionsFromEnvironment(process.env);
+    const cacheStorage = cacheOptions
+      ? new ProxyCacheStorage(cacheOptions)
+      : undefined;
+    runtime = await startProxyRuntime(configuration, {
+      ...(cacheStorage ? { cacheStorage } : {}),
+    });
   } catch (error) {
     log("error", "Proxy runtime failed to start", {
       errorType: error instanceof Error ? error.name : "UnknownError",

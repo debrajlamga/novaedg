@@ -12,6 +12,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import { canonicalJson, configurationHash } from "./canonical-json.js";
 import {
+  getProxyRouteCacheSettings,
   getProxyRouteOrigins,
   normalizeProxyHostname,
   parseProxyConfiguration,
@@ -56,7 +57,74 @@ export interface ProxyRuntimeAcknowledgement {
   readonly activeGeneration: number;
   readonly activeHash: string | null;
   readonly applications: readonly ProxyRuntimeApplication[];
+  readonly cacheMetrics?: readonly ProxyRuntimeCacheMetrics[] | undefined;
   readonly errorCode: string | null;
+  readonly updatedAt: string;
+}
+
+export interface ProxyRuntimeCacheMetrics {
+  readonly organizationId: string;
+  readonly applicationId: string;
+  readonly settings: {
+    readonly enabled: boolean;
+    readonly defaultTtlSeconds: number;
+    readonly maxTtlSeconds: number;
+    readonly bypassPathPrefixes: readonly string[];
+    readonly bypassQueryKeys: readonly string[];
+  };
+  readonly metrics: {
+    readonly maximumBytes: number;
+    readonly maximumObjectBytes: number;
+    readonly entries: number;
+    readonly bytes: number;
+    readonly hits: number;
+    readonly misses: number;
+    readonly bypasses: number;
+    readonly expired: number;
+    readonly stored: number;
+    readonly evictions: number;
+    readonly storageErrors: number;
+  } | null;
+}
+
+export type ProxyCachePurgeCommand =
+  | {
+    readonly id: string;
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly scope: "URL";
+    readonly hostname: string;
+    readonly requestTarget: string;
+  }
+  | {
+    readonly id: string;
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly scope: "HOSTNAME";
+    readonly hostname: string;
+  }
+  | {
+    readonly id: string;
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly scope: "APPLICATION";
+  };
+
+export interface ProxyCachePurgeAcknowledgement {
+  readonly id: string;
+  readonly entriesRemoved: number;
+  readonly bytesRemoved: number;
+  readonly errorCode: "cache_storage_unavailable" | "cache_purge_failed" | null;
+}
+
+export interface ProxyCachePurgeBatch {
+  readonly schemaVersion: 1;
+  readonly requests: readonly ProxyCachePurgeCommand[];
+}
+
+export interface ProxyCachePurgeAcknowledgementBatch {
+  readonly schemaVersion: 1;
+  readonly results: readonly ProxyCachePurgeAcknowledgement[];
   readonly updatedAt: string;
 }
 
@@ -75,12 +143,92 @@ const acknowledgementSchema = z.object({
   activeGeneration: z.number().int().nonnegative(),
   activeHash: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   applications: z.array(applicationMetadataSchema).max(1_000),
+  cacheMetrics: z.array(z.object({
+    organizationId: z.string().uuid(),
+    applicationId: z.string().uuid(),
+    settings: z.object({
+      enabled: z.boolean(),
+      defaultTtlSeconds: z.number().int().min(1).max(31_536_000),
+      maxTtlSeconds: z.number().int().min(1).max(31_536_000),
+      bypassPathPrefixes: z.array(z.string().max(512)).max(100),
+      bypassQueryKeys: z.array(z.string().max(128)).max(100),
+    }).strict(),
+    metrics: z.object({
+      maximumBytes: z.number().int().positive(),
+      maximumObjectBytes: z.number().int().positive(),
+      entries: z.number().int().nonnegative(),
+      bytes: z.number().int().nonnegative(),
+      hits: z.number().int().nonnegative(),
+      misses: z.number().int().nonnegative(),
+      bypasses: z.number().int().nonnegative(),
+      expired: z.number().int().nonnegative(),
+      stored: z.number().int().nonnegative(),
+      evictions: z.number().int().nonnegative(),
+      storageErrors: z.number().int().nonnegative(),
+    }).strict().nullable(),
+  }).strict()).max(1_000).optional(),
   errorCode: z.string().regex(/^[a-z0-9_]{1,80}$/).nullable(),
   updatedAt: z.string().datetime(),
 }).strict();
 
+const cachePurgeCommandSchema = z.discriminatedUnion("scope", [
+  z.object({
+    id: z.string().uuid(),
+    organizationId: z.string().uuid(),
+    applicationId: z.string().uuid(),
+    scope: z.literal("URL"),
+    hostname: z.string().min(1).max(253)
+      .transform((value) => normalizeProxyHostname(value)),
+    requestTarget: z.string().startsWith("/").max(2_048)
+      .refine((value) =>
+        !value.startsWith("//") &&
+        !value.includes("#") &&
+        !value.includes("\\") &&
+        !/[\u0000-\u001f\u007f]/.test(value),
+      ),
+  }).strict(),
+  z.object({
+    id: z.string().uuid(),
+    organizationId: z.string().uuid(),
+    applicationId: z.string().uuid(),
+    scope: z.literal("HOSTNAME"),
+    hostname: z.string().min(1).max(253)
+      .transform((value) => normalizeProxyHostname(value)),
+  }).strict(),
+  z.object({
+    id: z.string().uuid(),
+    organizationId: z.string().uuid(),
+    applicationId: z.string().uuid(),
+    scope: z.literal("APPLICATION"),
+  }).strict(),
+]);
+
+const cachePurgeBatchSchema = z.object({
+  schemaVersion: z.literal(1),
+  requests: z.array(cachePurgeCommandSchema).max(100),
+}).strict();
+
+const cachePurgeAcknowledgementBatchSchema = z.object({
+  schemaVersion: z.literal(1),
+  results: z.array(z.object({
+    id: z.string().uuid(),
+    entriesRemoved: z.number().int().nonnegative(),
+    bytesRemoved: z.number().int().nonnegative(),
+    errorCode: z.enum([
+      "cache_storage_unavailable",
+      "cache_purge_failed",
+    ]).nullable(),
+  }).strict()).max(100),
+  updatedAt: z.string().datetime(),
+}).strict();
+
 const maximumSyncFileBytes = 16 * 1024 * 1024;
-const allowedSyncFiles = new Set(["manifest.json", "acknowledgement.json"]);
+const allowedSyncFiles = new Set([
+  "manifest.json",
+  "acknowledgement.json",
+  "cache-purges.json",
+  "cache-purge-acknowledgements.json",
+]);
 
 export function proxyRuntimeManifestHash(
   applications: readonly ProxyRuntimeApplicationSnapshot[],
@@ -235,6 +383,28 @@ export function parseProxyRuntimeManifest(input: unknown): ProxyRuntimeManifest 
     if (configurationHash(appConfiguration) !== metadata.data.hash) {
       throw new Error("Application snapshot hash does not match");
     }
+    for (const route of appConfiguration.routes) {
+      if (
+        (route.applicationId !== undefined &&
+          route.applicationId !== metadata.data.applicationId) ||
+        (route.organizationId !== undefined &&
+          route.organizationId !== metadata.data.organizationId)
+      ) {
+        throw new Error("Runtime route tenant metadata does not match its application");
+      }
+    }
+    const cacheSettings = appConfiguration.routes[0]
+      ? getProxyRouteCacheSettings(appConfiguration.routes[0])
+      : null;
+    if (
+      cacheSettings &&
+      appConfiguration.routes.some((route) =>
+        canonicalJson(getProxyRouteCacheSettings(route)) !==
+        canonicalJson(cacheSettings),
+      )
+    ) {
+      throw new Error("Runtime application cache settings are inconsistent");
+    }
     applications.push({
       ...metadata.data,
       configuration: appConfiguration,
@@ -310,6 +480,40 @@ export function parseProxyRuntimeAcknowledgement(
     }
     ids.add(application.applicationId);
   }
+  const cacheMetrics = parsed.data.cacheMetrics ?? [];
+  const metricsByApplication = new Set<string>();
+  const applicationsById = new Map(
+    parsed.data.applications.map((application) => [
+      application.applicationId,
+      application.organizationId,
+    ]),
+  );
+  for (const metrics of cacheMetrics) {
+    const key = `${metrics.organizationId}\0${metrics.applicationId}`;
+    if (
+      metricsByApplication.has(key) ||
+      applicationsById.get(metrics.applicationId) !== metrics.organizationId
+    ) {
+      throw new Error("Runtime acknowledgement cache metrics are invalid");
+    }
+    metricsByApplication.add(key);
+  }
+  return parsed.data;
+}
+
+export function parseProxyCachePurgeBatch(input: unknown): ProxyCachePurgeBatch {
+  const parsed = cachePurgeBatchSchema.safeParse(input);
+  if (!parsed.success) throw new Error("Proxy cache purge batch is invalid");
+  return parsed.data;
+}
+
+export function parseProxyCachePurgeAcknowledgementBatch(
+  input: unknown,
+): ProxyCachePurgeAcknowledgementBatch {
+  const parsed = cachePurgeAcknowledgementBatchSchema.safeParse(input);
+  if (!parsed.success) {
+    throw new Error("Proxy cache purge acknowledgement batch is invalid");
+  }
   return parsed.data;
 }
 
@@ -336,7 +540,11 @@ function isMissingFileError(error: unknown): boolean {
 
 export async function writeProxySyncFile(
   directory: string,
-  fileName: "manifest.json" | "acknowledgement.json",
+  fileName:
+    | "manifest.json"
+    | "acknowledgement.json"
+    | "cache-purges.json"
+    | "cache-purge-acknowledgements.json",
   value: unknown,
 ): Promise<void> {
   await ensurePrivateDirectory(directory);
@@ -357,7 +565,11 @@ export async function writeProxySyncFile(
 
 export async function readProxySyncFile(
   directory: string,
-  fileName: "manifest.json" | "acknowledgement.json",
+  fileName:
+    | "manifest.json"
+    | "acknowledgement.json"
+    | "cache-purges.json"
+    | "cache-purge-acknowledgements.json",
 ): Promise<unknown | null> {
   const path = syncFilePath(directory, fileName);
   let fileStats;

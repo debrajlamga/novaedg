@@ -18,13 +18,21 @@ import {
   systemOriginAddressResolver,
   validateResolvedOriginAddresses,
   getProxyRouteOrigins,
+  getProxyRouteCacheSettings,
   getProxyRouteRoutingSettings,
   type ProxyOriginRouteConfiguration,
   type OriginAddressResolver,
   type ProxyConfiguration,
   type ProxyRouteConfiguration,
+  type ProxyRouteCacheSettings,
   type ResolvedOriginAddress,
 } from "./proxy-config.js";
+import {
+  ProxyCacheStorage,
+  type ProxyCacheMetrics,
+  type ProxyCachePurgeTarget,
+  type ProxyCacheScope,
+} from "./proxy-cache-store.js";
 import { log } from "./logger.js";
 import { configurationHash } from "./canonical-json.js";
 import type {
@@ -93,6 +101,7 @@ export interface ProxyRuntimeOptions {
   readonly logger?: ProxyRuntimeLogger;
   readonly testOnlyHttpsCa?: Buffer;
   readonly testOnlyCreateConnection?: () => Socket;
+  readonly cacheStorage?: ProxyCacheStorage;
 }
 
 export interface StartedProxyRuntime {
@@ -106,6 +115,11 @@ export interface StartedProxyRuntime {
     applications: readonly ProxyRuntimeApplicationSnapshot[],
   ) => Promise<void>;
   readonly status: () => ProxyRuntimeStatus;
+  readonly purgeCache: (
+    organizationId: string,
+    applicationId: string,
+    target: ProxyCachePurgeTarget,
+  ) => Promise<{ readonly entriesRemoved: number; readonly bytesRemoved: number }>;
 }
 
 export interface ProxyRuntimeStatus {
@@ -113,6 +127,12 @@ export interface ProxyRuntimeStatus {
   readonly hash: string | null;
   readonly routeCount: number;
   readonly applications: readonly ProxyRuntimeApplication[];
+  readonly cacheMetrics: readonly {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly settings: ProxyRouteCacheSettings;
+    readonly metrics: ProxyCacheMetrics | null;
+  }[];
 }
 
 const reloadableProxyServers = new WeakMap<
@@ -125,9 +145,201 @@ const reloadableProxyServers = new WeakMap<
       applications: readonly ProxyRuntimeApplicationSnapshot[],
     ) => Promise<void>;
     readonly status: () => ProxyRuntimeStatus;
+    readonly purgeCache: StartedProxyRuntime["purgeCache"];
     readonly configuration: () => ProxyConfiguration;
   }
 >();
+
+function requestHeaderValue(headers: IncomingHttpHeaders, name: string): string {
+  const value = headers[name];
+  return Array.isArray(value) ? value.join(", ") : value ?? "";
+}
+
+function requestMustBypassCache(headers: IncomingHttpHeaders): boolean {
+  if (
+    headers.authorization !== undefined ||
+    headers.cookie !== undefined ||
+    headers["proxy-authorization"] !== undefined ||
+    headers.range !== undefined ||
+    headers["if-range"] !== undefined ||
+    headers["if-match"] !== undefined ||
+    headers["if-none-match"] !== undefined ||
+    headers["if-modified-since"] !== undefined ||
+    headers["if-unmodified-since"] !== undefined
+  ) return true;
+  const cacheControl = requestHeaderValue(headers, "cache-control")
+    .toLowerCase()
+    .split(",");
+  if (cacheControl.some((directive) =>
+    /^\s*(?:no-cache|no-store)(?:\s|=|$)/.test(directive) ||
+    /^\s*max-age\s*=\s*"?0"?\s*$/.test(directive),
+  )) return true;
+  return requestHeaderValue(headers, "pragma")
+    .toLowerCase()
+    .split(",")
+    .some((directive) => directive.trim() === "no-cache");
+}
+
+function requestMatchesCacheBypassRule(
+  requestTarget: string,
+  settings: ReturnType<typeof getProxyRouteCacheSettings>,
+): boolean {
+  const queryIndex = requestTarget.indexOf("?");
+  const pathname = queryIndex < 0
+    ? requestTarget
+    : requestTarget.slice(0, queryIndex);
+  if (settings.bypassPathPrefixes.some((prefix) => pathname.startsWith(prefix))) {
+    return true;
+  }
+  if (settings.bypassQueryKeys.length === 0 || queryIndex < 0) return false;
+  const query = new URLSearchParams(requestTarget.slice(queryIndex + 1));
+  return settings.bypassQueryKeys.some((key) => query.has(key));
+}
+
+function parseCacheControl(
+  headers: IncomingHttpHeaders,
+): ReadonlyMap<string, string | null> | null {
+  const raw = headers["cache-control"];
+  if (raw === undefined) return new Map();
+  const values = Array.isArray(raw) ? raw : [raw];
+  const directives = new Map<string, string | null>();
+  for (const value of values) {
+    for (const part of value.split(",")) {
+      const match = /^\s*([!#$%&'*+.^_`|~0-9A-Za-z-]+)\s*(?:=\s*(?:"([^"]*)"|([^,\s]*)))?\s*$/.exec(part);
+      if (!match) return null;
+      const name = match[1]!.toLowerCase();
+      const value = match[2] ?? match[3] ?? null;
+      if (directives.has(name) && directives.get(name) !== value) return null;
+      directives.set(name, value);
+    }
+  }
+  return directives;
+}
+
+function parseCacheVary(headers: IncomingHttpHeaders): readonly string[] | null {
+  const raw = headers.vary;
+  if (raw === undefined) return [];
+  const values = Array.isArray(raw) ? raw : [raw];
+  const names = new Set<string>();
+  for (const value of values) {
+    for (const name of value.split(",")) {
+      const normalized = name.trim().toLowerCase();
+      if (!/^[!#$%&'*+.^_`|~0-9a-z-]+$/.test(normalized)) return null;
+      names.add(normalized);
+    }
+  }
+  if (names.has("*") || names.size > 4) return null;
+  return [...names].sort();
+}
+
+function cacheFreshness(
+  headers: IncomingHttpHeaders,
+  settings: ReturnType<typeof getProxyRouteCacheSettings>,
+  now: number,
+): { readonly expiresAt: number; readonly varyNames: readonly string[] } | null {
+  if (
+    headers["set-cookie"] !== undefined ||
+    headers["www-authenticate"] !== undefined ||
+    headers["proxy-authenticate"] !== undefined
+  ) return null;
+  const directives = parseCacheControl(headers);
+  if (
+    directives === null ||
+    directives.has("no-store") ||
+    directives.has("private") ||
+    directives.has("no-cache")
+  ) return null;
+
+  let responseDate = now;
+  if (headers.date !== undefined) {
+    if (Array.isArray(headers.date)) return null;
+    responseDate = Date.parse(headers.date);
+    if (!Number.isFinite(responseDate)) return null;
+  }
+  let ttlSeconds = settings.defaultTtlSeconds;
+  const hasSharedMaxAge = directives.has("s-maxage");
+  const hasMaxAge = directives.has("max-age");
+  if (hasSharedMaxAge || hasMaxAge) {
+    const explicitTtl = directives.get(hasSharedMaxAge ? "s-maxage" : "max-age");
+    if (explicitTtl === undefined || explicitTtl === null) return null;
+    if (!/^(?:0|[1-9][0-9]*)$/.test(explicitTtl)) return null;
+    ttlSeconds = Number(explicitTtl);
+    if (!Number.isSafeInteger(ttlSeconds) || ttlSeconds <= 0) return null;
+  } else if (headers.expires !== undefined) {
+    if (Array.isArray(headers.expires)) return null;
+    const expiresAt = Date.parse(headers.expires);
+    if (!Number.isFinite(expiresAt)) return null;
+    ttlSeconds = Math.floor((expiresAt - responseDate) / 1_000);
+    if (ttlSeconds <= 0) return null;
+  }
+
+  let currentAgeSeconds = Math.max(0, Math.floor((now - responseDate) / 1_000));
+  if (headers.age !== undefined) {
+    if (Array.isArray(headers.age) || !/^(?:0|[1-9][0-9]*)$/.test(headers.age)) {
+      return null;
+    }
+    currentAgeSeconds = Number(headers.age);
+    if (!Number.isSafeInteger(currentAgeSeconds)) return null;
+  }
+  const remainingTtl = Math.min(ttlSeconds, settings.maxTtlSeconds) -
+    currentAgeSeconds;
+  if (remainingTtl <= 0) return null;
+
+  const varyNames = parseCacheVary(headers);
+  if (
+    varyNames === null ||
+    varyNames.some((name) =>
+      !["accept", "accept-encoding", "accept-language", "origin"].includes(name),
+    )
+  ) return null;
+  return {
+    expiresAt: now + remainingTtl * 1_000,
+    varyNames,
+  };
+}
+
+function cacheResponseHeaders(
+  headers: OutgoingHttpHeaders,
+): Readonly<Record<string, string | readonly string[]>> {
+  const result: Record<string, string | readonly string[]> = {};
+  for (const [name, value] of Object.entries(headers)) {
+    const normalized = name.toLowerCase();
+    if (
+      value === undefined ||
+      normalized === "x-request-id" ||
+      normalized === "x-cache" ||
+      normalized === "age" ||
+      normalized === "set-cookie"
+    ) continue;
+    if (typeof value === "string") result[normalized] = value;
+    else if (typeof value === "number") result[normalized] = String(value);
+    else if (Array.isArray(value) && value.every((item) => typeof item === "string")) {
+      result[normalized] = value;
+    }
+  }
+  return result;
+}
+
+function cacheMetricsForConfiguration(
+  configuration: ProxyConfiguration,
+  activeApplications: readonly ProxyRuntimeApplication[],
+  storage: ProxyCacheStorage | undefined,
+): ProxyRuntimeStatus["cacheMetrics"] {
+  return activeApplications.flatMap((application) => {
+    const route = configuration.routes.find(
+      (candidate) =>
+        candidate.applicationId === application.applicationId &&
+        candidate.organizationId === application.organizationId,
+    );
+    if (!route) return [];
+    return [{
+      organizationId: application.organizationId,
+      applicationId: application.applicationId,
+      settings: getProxyRouteCacheSettings(route),
+      metrics: storage?.metrics(application) ?? null,
+    }];
+  });
+}
 
 class ProxyTimeoutError extends Error {
   constructor(readonly phase: "request" | "connect" | "resolution") {
@@ -385,6 +597,17 @@ export async function createProxyHttpServer(
   const resolver = options.resolver ?? systemOriginAddressResolver;
   const logger = options.logger ?? defaultLogger();
   const initialConfiguration = parseProxyConfiguration(configuration);
+  await options.cacheStorage?.initialize();
+  if (
+    initialConfiguration.routes.some((route) =>
+      getProxyRouteCacheSettings(route).enabled,
+    ) &&
+    !options.cacheStorage
+  ) {
+    throw new ProxyConfigurationError(
+      "Enabled proxy caching requires configured cache storage",
+    );
+  }
 
   let activeSnapshot = {
     configuration: initialConfiguration,
@@ -443,6 +666,7 @@ export async function createProxyHttpServer(
       };
 
       response.setHeader("x-request-id", requestId);
+      response.setHeader("x-cache", "BYPASS");
       response.once("finish", finish);
       response.once("close", () => {
         if (!response.writableEnded) {
@@ -539,10 +763,96 @@ export async function createProxyHttpServer(
           return;
         }
 
-        const settings = getProxyRouteRoutingSettings(selectedRoute);
         const bodyIsEmpty =
           request.headers["transfer-encoding"] === undefined &&
           (contentLength === null || contentLength === 0);
+        const cacheSettings = getProxyRouteCacheSettings(selectedRoute);
+        const cacheScope: ProxyCacheScope | null =
+          selectedRoute.applicationId && selectedRoute.organizationId
+            ? {
+              applicationId: selectedRoute.applicationId,
+              organizationId: selectedRoute.organizationId,
+              hostname: selectedRoute.hostname,
+            }
+            : null;
+        const cacheMethod = request.method === "GET" || request.method === "HEAD";
+        const cacheRequestEligible =
+          cacheSettings.enabled &&
+          cacheScope !== null &&
+          options.cacheStorage !== undefined &&
+          cacheMethod &&
+          bodyIsEmpty &&
+          !requestMustBypassCache(request.headers) &&
+          !requestMatchesCacheBypassRule(requestTarget, cacheSettings);
+        let cacheResponseStatus: "MISS" | "EXPIRED" | "BYPASS" = "BYPASS";
+        let canStoreCacheResponse = false;
+        let cacheWriteGeneration: string | undefined;
+        if (cacheRequestEligible && cacheScope && options.cacheStorage) {
+          try {
+            const lookup = await options.cacheStorage.lookup(
+              cacheScope,
+              requestTarget,
+              request.headers,
+              cacheSettings.maxTtlSeconds,
+            );
+            if (lookup.kind === "hit" && lookup.entry && lookup.bodyPath) {
+              let cachedBody: Awaited<ReturnType<ProxyCacheStorage["openBody"]>> | null =
+                null;
+              if (request.method !== "HEAD") {
+                try {
+                  cachedBody = await options.cacheStorage.openBody(lookup);
+                } catch (error) {
+                  await options.cacheStorage.invalidate(lookup.bodyPath);
+                  options.cacheStorage.recordBypass(cacheScope);
+                  logger.error("Proxy cache entry failed integrity validation", {
+                    requestId,
+                    errorType: error instanceof Error ? error.name : "UnknownError",
+                  });
+                }
+              }
+              if (request.method === "HEAD" || cachedBody) {
+                const ageSeconds = Math.max(
+                  0,
+                  Math.floor((Date.now() - lookup.entry.storedAt) / 1_000),
+                );
+                const cachedHeaders: OutgoingHttpHeaders = {
+                  ...lookup.entry.headers,
+                  "x-request-id": requestId,
+                  "x-cache": "HIT",
+                  age: String(ageSeconds),
+                };
+                response.writeHead(lookup.entry.statusCode, cachedHeaders);
+                if (request.method === "HEAD") {
+                  options.cacheStorage.recordHit(cacheScope);
+                  response.end();
+                } else if (cachedBody) {
+                  options.cacheStorage.recordHit(cacheScope);
+                  cachedBody.body.once("error", () => {
+                    if (!response.destroyed) response.destroy();
+                  });
+                  cachedBody.body.pipe(response);
+                }
+                return;
+              }
+              cacheResponseStatus = "BYPASS";
+            } else {
+              cacheResponseStatus = lookup.kind === "expired" ? "EXPIRED" : "MISS";
+              canStoreCacheResponse = true;
+              cacheWriteGeneration = lookup.generation;
+            }
+          } catch (error) {
+            options.cacheStorage.recordBypass(cacheScope);
+            logger.error("Proxy cache lookup failed safely", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+          }
+        } else if (cacheScope) {
+          options.cacheStorage?.recordBypass(cacheScope);
+        }
+        response.setHeader("x-cache", cacheResponseStatus);
+
+        const settings = getProxyRouteRoutingSettings(selectedRoute);
         const methodIsIdempotent = new Set([
           "GET",
           "HEAD",
@@ -715,31 +1025,119 @@ export async function createProxyHttpServer(
                 "response",
               );
               responseHeaders["x-request-id"] = requestId;
-              try {
-                response.writeHead(statusCode, responseHeaders);
-              } catch {
-                errorCategory = "invalid_upstream_headers";
+
+              void (async () => {
+                let cacheWriter: Transform | null = null;
+                let finalCacheStatus = cacheResponseStatus;
+                if (
+                  canStoreCacheResponse &&
+                  request.method === "GET" &&
+                  cacheScope &&
+                  options.cacheStorage
+                ) {
+                  const now = Date.now();
+                  const freshness = statusCode === 200
+                    ? cacheFreshness(
+                      upstreamResponse.headers,
+                      cacheSettings,
+                      now,
+                    )
+                    : null;
+                  const responseLength = normalizeContentLength(
+                    upstreamResponse.headers,
+                  );
+                  if (
+                    freshness &&
+                    responseLength !== null &&
+                    Number.isSafeInteger(responseLength) &&
+                    responseLength >= 0 &&
+                    responseLength <= options.cacheStorage.maximumObjectBytes
+                  ) {
+                    try {
+                      cacheWriter = await options.cacheStorage.createWriter({
+                        scope: cacheScope,
+                        requestTarget,
+                        requestHeaders: request.headers,
+                        responseHeaders: cacheResponseHeaders(responseHeaders),
+                        varyNames: freshness.varyNames,
+                        expiresAt: freshness.expiresAt,
+                        expectedBytes: responseLength,
+                        ...(cacheWriteGeneration === undefined
+                          ? {}
+                          : { generation: cacheWriteGeneration }),
+                        onStorageError: (error) => {
+                          logger.error("Proxy cache write failed safely", {
+                            requestId,
+                            errorType: error instanceof Error ? error.name : "UnknownError",
+                          });
+                        },
+                      });
+                    } catch (error) {
+                      logger.error("Proxy cache storage could not accept an origin response", {
+                        requestId,
+                        errorType: error instanceof Error ? error.name : "UnknownError",
+                      });
+                    }
+                  }
+                  if (
+                    !cacheWriter &&
+                    finalCacheStatus === "MISS" &&
+                    request.method === "GET"
+                  ) {
+                    finalCacheStatus = "BYPASS";
+                  }
+                }
+                response.setHeader("x-cache", finalCacheStatus);
+                responseHeaders["x-cache"] = finalCacheStatus;
+                try {
+                  response.writeHead(statusCode, responseHeaders);
+                } catch {
+                  errorCategory = "invalid_upstream_headers";
+                  cacheWriter?.destroy();
+                  upstreamResponse.destroy();
+                  response.destroy();
+                  resolve({ kind: "response" });
+                  return;
+                }
+                temporaryOriginExclusions.delete(`${host.hostname}\0${originKey}`);
+                upstreamResponse.once("aborted", () => {
+                  errorCategory = "upstream_response_failed";
+                  cacheWriter?.destroy();
+                  if (!response.destroyed) response.destroy();
+                });
+                upstreamResponse.once("error", () => {
+                  errorCategory = "upstream_response_failed";
+                  cacheWriter?.destroy();
+                  if (!response.destroyed) response.destroy();
+                });
+                cacheWriter?.once("error", (error: Error) => {
+                  if (cacheScope) options.cacheStorage?.recordStorageError(cacheScope);
+                  logger.error("Proxy cache write failed safely", {
+                    requestId,
+                    errorType: error.name,
+                  });
+                });
+                upstreamResponse.once("end", () => {
+                  if (totalTimeout) clearTimeout(totalTimeout);
+                  if (requestTimeout === totalTimeout) requestTimeout = undefined;
+                  totalTimeout = undefined;
+                });
+                if (cacheWriter) {
+                  upstreamResponse.pipe(cacheWriter).pipe(response);
+                } else {
+                  upstreamResponse.pipe(response);
+                }
+                resolve({ kind: "response" });
+              })().catch((error: unknown) => {
+                if (response.destroyed || response.writableEnded) return;
+                logger.error("Proxy response preparation failed", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
                 upstreamResponse.destroy();
                 response.destroy();
                 resolve({ kind: "response" });
-                return;
-              }
-              temporaryOriginExclusions.delete(`${host.hostname}\0${originKey}`);
-              upstreamResponse.once("aborted", () => {
-                errorCategory = "upstream_response_failed";
-                if (!response.destroyed) response.destroy();
               });
-              upstreamResponse.once("error", () => {
-                errorCategory = "upstream_response_failed";
-                if (!response.destroyed) response.destroy();
-              });
-              upstreamResponse.once("end", () => {
-                if (totalTimeout) clearTimeout(totalTimeout);
-                if (requestTimeout === totalTimeout) requestTimeout = undefined;
-                totalTimeout = undefined;
-              });
-              upstreamResponse.pipe(response);
-              resolve({ kind: "response" });
             };
 
             const connectionFactory = options.testOnlyCreateConnection;
@@ -988,6 +1386,16 @@ export async function createProxyHttpServer(
       const validatedConfiguration =
         parseProxyRuntimeConfiguration(nextConfiguration);
       if (
+        validatedConfiguration.routes.some((route) =>
+          getProxyRouteCacheSettings(route).enabled,
+        ) &&
+        !options.cacheStorage
+      ) {
+        throw new ProxyConfigurationError(
+          "Enabled proxy caching requires configured cache storage",
+        );
+      }
+      if (
         validatedConfiguration.listen.host !== initialConfiguration.listen.host ||
         validatedConfiguration.listen.port !== initialConfiguration.listen.port ||
         validatedConfiguration.maxHeaderSizeBytes !==
@@ -1033,6 +1441,16 @@ export async function createProxyHttpServer(
           }
         }
         for (const route of appConfiguration.routes) {
+          if (
+            (route.applicationId !== undefined &&
+              route.applicationId !== application.applicationId) ||
+            (route.organizationId !== undefined &&
+              route.organizationId !== application.organizationId)
+          ) {
+            throw new ProxyConfigurationError(
+              "Runtime route tenant metadata does not match its application",
+            );
+          }
           if (
             !validatedConfiguration.routes.some(
               (configuredRoute) => configuredRoute.hostname === route.hostname,
@@ -1107,7 +1525,21 @@ export async function createProxyHttpServer(
       hash: activeSnapshot.hash,
       routeCount: activeSnapshot.routes.size,
       applications: activeSnapshot.applications,
+      cacheMetrics: cacheMetricsForConfiguration(
+        activeSnapshot.configuration,
+        activeSnapshot.applications,
+        options.cacheStorage,
+      ),
     }),
+    purgeCache: async (organizationId, applicationId, target) => {
+      if (!options.cacheStorage) {
+        throw new ProxyConfigurationError("Proxy cache storage is unavailable");
+      }
+      return options.cacheStorage.purge(
+        { organizationId, applicationId },
+        target,
+      );
+    },
     configuration: () => activeSnapshot.configuration,
   });
 
@@ -1138,6 +1570,16 @@ export async function startProxyRuntime(
     throw new Error("Proxy listener did not provide a TCP address");
   }
   const logger = options.logger ?? defaultLogger();
+  const cacheCleanupTimer = options.cacheStorage
+    ? setInterval(() => {
+      void options.cacheStorage!.cleanupExpired().catch((error: unknown) => {
+        logger.error("Proxy cache expiration cleanup failed", {
+          errorType: error instanceof Error ? error.name : "UnknownError",
+        });
+      });
+    }, 60_000)
+    : null;
+  cacheCleanupTimer?.unref();
   logger.info("Local reverse proxy listening", {
     host: address.address,
     port: address.port,
@@ -1148,6 +1590,7 @@ export async function startProxyRuntime(
     server,
     address,
     close: () => {
+      if (cacheCleanupTimer) clearInterval(cacheCleanupTimer);
       const controller = reloadableProxyServers.get(server);
       return closeProxyServer(
         server,
@@ -1173,6 +1616,13 @@ export async function startProxyRuntime(
         throw new Error("Proxy runtime status controller is unavailable");
       }
       return controller.status();
+    },
+    purgeCache: (organizationId, applicationId, target) => {
+      const controller = reloadableProxyServers.get(server);
+      if (!controller) {
+        throw new Error("Proxy runtime purge controller is unavailable");
+      }
+      return controller.purgeCache(organizationId, applicationId, target);
     },
   };
 }
