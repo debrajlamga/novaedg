@@ -141,10 +141,11 @@ must remain distinct from the M8 user-configured data plane.
    forwarding metadata from the socket/request context. Set upstream `Host`
    from the configured origin, not user headers. Propagate client cancellation
    to the upstream request and close streams on timeout/shutdown.
-5. **Scheduling:** use existing worker patterns for health checks (claim,
-   lease, bounded concurrency, persisted attempts and recovery), not unbounded
-   timers per origin. Enforce minimum check intervals, per-origin overlap
-   protection, and a global concurrency cap.
+5. **Scheduling:** M8.3 implements a PostgreSQL-backed origin-health worker
+   with atomic claims, 30-second leases, bounded per-process concurrency,
+   retries, restart/configuration reconciliation and history retention; see
+   [worker operations](M8.3_ORIGIN_HEALTH_WORKER.md). It does not yet provide a
+   cluster-wide semaphore or tenant-weighted scheduler.
 6. **Cache and purge:** start with a bounded in-memory cache, explicitly
    process-local and non-shared. Only GET/HEAD may be candidates. Bypass
    authenticated/cookie-bearing requests and personalized/private/no-store
@@ -179,10 +180,11 @@ These are design proposals, not migrations or finalized contracts:
    path, priority/weight, enabled state, connect/request timeout, TLS
    verification (on by default), health status and timestamps. Do not store
    arbitrary user URLs, embedded credentials, or unreviewed custom headers.
-- `OriginHealthCheck` and `OriginHealthAttempt`: interval/path/expected status
-   range, failure/recovery thresholds, next-check time, lease/attempt state,
-   last success/failure, duration, and sanitized failure code. Never persist
-   response bodies or authorization data.
+- Origin health monitoring (M8.3) reuses `ProxyOrigin` for configuration and
+   current state, with separate `ProxyOriginHealthJob` and
+   `ProxyOriginHealthAttempt` tables for durable scheduling/leases and bounded
+   evidence. See [the M8.3 report](M8.3_ORIGIN_HEALTH_MONITORING.md) for the
+   applied schema, API and policy. Never persist response bodies or credentials.
 - `ProxyCacheConfig` (or typed route fields): enabled, bounded TTL and size
    settings; keep cache runtime data separate from tenant configuration.
 - `ProxyRequestLog`/aggregate models are deferred to M8.6. Retention,
@@ -313,16 +315,22 @@ automatically.
   WAF/DDoS, TLS/ACME and public deployment remain outside this milestone.
 - See [M8.2.4 implementation report](M8.2.4_IMPLEMENTATION_REPORT.md).
 
-### M8.3 — Origin Health Monitoring — NOT STARTED
+### M8.3 — Origin Health Monitoring — PASS (LOCAL ACCEPTANCE)
 
-- Persist interval, timeout, path, expected status range, thresholds, lease,
-  next/last check, last success/failure, status, and bounded failure reason.
-- Worker restart safely reclaims expired leases; no overlapping checks for an
-  origin; global and per-tenant concurrency/interval limits.
-- Every probe passes the same SSRF/address pinning policy as request traffic.
-- Test healthy/unhealthy/recovery, threshold transitions, timeout, lease
-  expiry/restart, concurrency, manual-check authorization and no false-healthy
-  state.
+- Added monitoring configuration/current state to `ProxyOrigin`, durable
+  per-origin jobs and leases, and sanitized bounded attempt history.
+- Added bounded HTTP(S) checks with shared SSRF/address validation, pinned DNS,
+  no redirects, strict TLS verification, thresholds, recovery and retry policy.
+- Added tenant/RBAC-protected summary, status/configuration, history and manual
+  check APIs; integrated real status and controls into the Proxy dashboard.
+- Two final full workspace gates passed: API 115/115, Web 10/10, TypeScript,
+  ESLint and production builds. Focused Proxy/security/worker tests passed
+  42/42. Disposable PostgreSQL, Prisma, Compose and audit checks passed.
+- Real-browser health detail was checked at 360, 390, 768, 1024, 1440 and
+  1920 px without document overflow. No public production monitoring is
+  claimed. M8.4 has not started.
+- See [M8.3 implementation report](M8.3_ORIGIN_HEALTH_MONITORING.md) and
+  [worker operations](M8.3_ORIGIN_HEALTH_WORKER.md).
 
 ### M8.4 — Load Balancing & Failover — NOT STARTED
 
@@ -396,6 +404,6 @@ gate were run in this phase; no test result is claimed. The latest M7.4 report
 records two passing full local quality-gate runs (68 API / 6 Web tests each),
 but that is prior-milestone evidence, not M8 validation.
 
-**M8.0: PASS. M8.1: PASS (local acceptance). M8.2.0: PASS. M8.2.1: PASS. M8.2.2: PASS. M8.2.3: PASS (local, opt-in). M8.2.4: PASS (dashboard integration). M8.2.5: PASS (local integration/security acceptance). M8.2.6: PASS (edit controls). M8.2.7+ and M9: NOT STARTED.**
+**M8.0: PASS. M8.1: PASS (local acceptance). M8.2.0: PASS. M8.2.1: PASS. M8.2.2: PASS. M8.2.3: PASS (local, opt-in). M8.2.4: PASS (dashboard integration). M8.2.5: PASS (local integration/security acceptance). M8.2.6: PASS (edit controls). M8.3: PASS (local origin-health acceptance). M8.4+ and M9: NOT STARTED.**
 
 No subsequent sub-milestone is started automatically.

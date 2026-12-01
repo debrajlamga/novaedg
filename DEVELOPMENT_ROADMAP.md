@@ -147,3 +147,12 @@
   origin edits cannot disable verification. Two gates passed (API 105/105,
   proxy 33/33, Web 10/10; no skips). Real-browser application edit and
   360–1920px responsive checks passed. The M8.2.5 Medium finding is closed.
+- **M8.3 — Origin Health Monitoring PASS (local acceptance).** Persistent
+  monitoring state/jobs/history, leased PostgreSQL worker, SSRF-safe HTTP(S)
+  checks, thresholds/retries, tenant/RBAC APIs and API-backed Proxy dashboard
+  controls are implemented. Two final workspace gates passed (API 115/115,
+  Web 10/10); focused Proxy/security tests passed 42/42; Prisma, migrations,
+  Compose and audit passed. Disposable PostgreSQL only; responsive browser
+  checks at 360, 390, 768, 1024, 1440 and 1920 px found no document overflow.
+  No public production monitoring is claimed. M8.4 and all later work remain
+  not started. See [M8.3 report](docs/M8.3_ORIGIN_HEALTH_MONITORING.md).

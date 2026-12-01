@@ -28,6 +28,8 @@ Last updated: 2026-12-01
 | M8.2.5 — Proxy Integration & Security Acceptance | PASS (local acceptance) | Existing proxy, control plane, synchronization, dashboard and security boundaries passed two final isolated gates: API 105/105, proxy 33/33, Web 8/8, builds/types/lint/Prisma/Compose/audit pass. Removed resources are excluded from counts/lists after an acceptance fix. Cross-tenant, SSRF/DNS, TLS, timeout, sync recovery and rollback coverage remain local-only. No critical/high unresolved finding. Browser E2E is unavailable and public deployment remains untested/out of scope. |
 | M8.2.6 — Proxy Dashboard Edit Controls | PASS | Application, hostname and origin edit forms now use existing tenant-safe PATCH APIs. Hostname changes reset verification and cannot enable immediately. HTTPS origin edits retain TLS verification. Browser application editing and six-width responsive checks passed. Two gates passed: API 105/105, proxy 33/33, Web 10/10. The M8.2.5 Medium edit-control finding is closed. |
 
+| M8.3 — Origin Health Monitoring | PASS (local acceptance) | PostgreSQL-backed monitoring configuration/state, leased/reconciling worker, SSRF-safe HTTP(S) checks, bounded retries/history, tenant/RBAC APIs and real dashboard controls. Two final workspace gates passed (API 115/115, Web 10/10); focused proxy/security tests 42/42; builds, Prisma/migrations, Compose and audit pass. Disposable PostgreSQL only; no public production monitoring. Browser verified six widths without document overflow. M8.4 not started. See [M8.3 report](M8.3_ORIGIN_HEALTH_MONITORING.md). |
+
 M2 is a local development backend, not a production cloud service. The PASS
 verdict is limited to the explicit M2 completion criteria: PostgreSQL
 integration/migrations, authentication, organization and project authorization,
@@ -197,3 +199,16 @@ in [M1_TASKS.md](M1_TASKS.md), [M1_DECISIONS.md](M1_DECISIONS.md) and
   succeeded. Browser checks verified a Pending zone, record creation, history,
   diagnostics and responsive widths. Provider-backed activation remains
   unavailable; M3 is still in progress at 10/14 task groups (71%).
+- 2026-12-01: M8.3 added persistent origin-health configuration/state, leased
+  PostgreSQL jobs, bounded HTTP(S) checks with pinned/validated DNS, sanitized
+  attempts, tenant-safe APIs and dashboard controls. An initial DNS timeout
+  test cancellation, advisory-lock serialization error and dashboard page-size
+  mismatch were corrected and rerun. Two final workspace gates passed (API
+  115/115, Web 10/10), focused Proxy/security tests passed 42/42, Prisma
+  reported 14 migrations up to date on the disposable PostgreSQL database,
+  Compose validation passed, and npm audit found zero vulnerabilities. The
+  configured `novaedge_m2_dev` database had no M8.3 migration applied. Actual
+  browser checks at 360, 390, 768, 1024, 1440 and 1920 px found no document
+  horizontal overflow; there is no automated browser/E2E runner. M8.3 is
+  local acceptance only; public monitoring is not claimed. M8.4 and M9 remain
+  not started.

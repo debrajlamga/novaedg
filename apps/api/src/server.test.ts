@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { once } from "node:events";
 import dgram from "node:dgram";
+import http from "node:http";
 import net from "node:net";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -30,6 +32,7 @@ import {
   writeProxySyncFile,
 } from "./proxy-sync-protocol.js";
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
+import { startProxyOriginHealthWorker } from "./proxy-origin-health-worker.js";
 import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
 
 const origin = "http://localhost:3000";
@@ -543,6 +546,19 @@ async function waitForProxySyncStatus(
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   throw new Error(`Proxy synchronization did not reach ${status}`);
+}
+
+async function waitForCondition(
+  predicate: () => Promise<boolean>,
+  failureMessage: string,
+  timeoutMs = 5_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(failureMessage);
 }
 
 function getTestDatabaseUrl(): string {
@@ -3785,6 +3801,480 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       payload: { name: "Archived Edit Must Fail" },
     });
     assert.equal(editArchived.statusCode, 404);
+  });
+
+  await suite.test("M8.3 origin health API, worker lifecycle and tenant isolation", async () => {
+    const organizationResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/organizations",
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { name: "M83 Health Workspace", slug: "m83-health-workspace" },
+    });
+    assert.equal(organizationResponse.statusCode, 201, organizationResponse.body);
+    const organizationId = organizationResponse.json<{
+      organization: { id: string };
+    }>().organization.id;
+    const viewerResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "m83-health-viewer@example.test", password },
+    });
+    assert.equal(viewerResponse.statusCode, 201);
+    const viewerUserId = viewerResponse.json<{ user: { id: string } }>().user.id;
+    await prisma.organizationMember.create({
+      data: { organizationId, userId: viewerUserId, role: "VIEWER" },
+    });
+    const viewerCookie = cookieHeader(
+      responseCookie(viewerResponse.headers, "novaedge_access"),
+      responseCookie(viewerResponse.headers, "novaedge_refresh"),
+    );
+    const outsiderResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/auth/register",
+      headers: { origin },
+      payload: { email: "m83-health-outsider@example.test", password },
+    });
+    assert.equal(outsiderResponse.statusCode, 201);
+    const outsiderCookie = cookieHeader(
+      responseCookie(outsiderResponse.headers, "novaedge_access"),
+      responseCookie(outsiderResponse.headers, "novaedge_refresh"),
+    );
+
+    const applicationResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/proxy-applications",
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        organizationId,
+        name: "Origin Health Fixture",
+        slug: "origin-health-fixture",
+      },
+    });
+    assert.equal(applicationResponse.statusCode, 201, applicationResponse.body);
+    const applicationId = applicationResponse.json<{
+      application: { id: string };
+    }>().application.id;
+    const originResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${applicationId}/origins`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        originHostname: "8.8.8.8",
+        originPort: 8080,
+        protocol: "HTTP",
+        tlsVerification: true,
+        secretReference: "vault://approved/health-fixture",
+      },
+    });
+    assert.equal(originResponse.statusCode, 201, originResponse.body);
+    const originId = originResponse.json<{ origin: { id: string } }>().origin.id;
+    const basePath = `/api/v1/proxy-applications/${applicationId}/origins/${originId}/health`;
+
+    const anonymousSummary = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${applicationId}/origin-health`,
+    });
+    assert.equal(anonymousSummary.statusCode, 401);
+    const viewerSummary = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${applicationId}/origin-health`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(viewerSummary.statusCode, 200, viewerSummary.body);
+    assert.equal(
+      viewerSummary.json<{ summary: { disabled: number } }>().summary.disabled,
+      1,
+    );
+    const outsiderSummary = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${applicationId}/origin-health`,
+      headers: { cookie: outsiderCookie },
+    });
+    assert.equal(outsiderSummary.statusCode, 404);
+    const viewerConfigUpdate = await app.inject({
+      method: "PATCH",
+      url: basePath,
+      headers: { origin, cookie: viewerCookie },
+      payload: { monitoringEnabled: true },
+    });
+    assert.equal(viewerConfigUpdate.statusCode, 403);
+    const invalidConfig = await app.inject({
+      method: "PATCH",
+      url: basePath,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { healthCheckPath: "/../admin" },
+    });
+    assert.equal(invalidConfig.statusCode, 400);
+    const enabled = await app.inject({
+      method: "PATCH",
+      url: basePath,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        monitoringEnabled: true,
+        monitorIntervalMs: 30_000,
+        monitorTimeoutMs: 1000,
+        healthCheckPath: "/health",
+        expectedStatusCodes: [200, 204],
+        failureThreshold: 3,
+        recoveryThreshold: 2,
+      },
+    });
+    assert.equal(enabled.statusCode, 200, enabled.body);
+    assert.equal(enabled.json<{ health: { healthStatus: string } }>().health.healthStatus, "UNKNOWN");
+    assert.equal(
+      JSON.stringify(enabled.json()).includes("vault://approved/health-fixture"),
+      false,
+    );
+    const unsupportedManualOrigin = await prisma.proxyOrigin.create({
+      data: {
+        organizationId,
+        proxyApplicationId: applicationId,
+        originHostname: "9.9.9.9",
+        originPort: 9443,
+        protocol: "HTTPS",
+        tlsVerification: true,
+      },
+    });
+    const unsupportedPort = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${applicationId}/origins/${unsupportedManualOrigin.id}/health`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { monitoringEnabled: true },
+    });
+    assert.equal(unsupportedPort.statusCode, 400);
+    const manualRequest = await app.inject({
+      method: "POST",
+      url: `${basePath}/check`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(manualRequest.statusCode, 202, manualRequest.body);
+    const duplicateManualRequest = await app.inject({
+      method: "POST",
+      url: `${basePath}/check`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(duplicateManualRequest.statusCode, 409);
+    const disabledManualRequest = await app.inject({
+      method: "POST",
+      url: `/api/v1/proxy-applications/${applicationId}/origins/${unsupportedManualOrigin.id}/health/check`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(disabledManualRequest.statusCode, 409);
+    const outsiderManualRequest = await app.inject({
+      method: "POST",
+      url: `${basePath}/check`,
+      headers: { origin, cookie: outsiderCookie },
+    });
+    assert.equal(outsiderManualRequest.statusCode, 404);
+    const anotherManualRequest = await app.inject({
+      method: "POST",
+      url: `${basePath}/check`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(anotherManualRequest.statusCode, 409);
+    const rateLimitedManualRequest = await app.inject({
+      method: "POST",
+      url: `${basePath}/check`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(rateLimitedManualRequest.statusCode, 429);
+    const queuedJobBeforeConfigChange = await prisma.proxyOriginHealthJob.findUniqueOrThrow({
+      where: { proxyOriginId: originId },
+    });
+    const changedWhileQueued = await app.inject({
+      method: "PATCH",
+      url: basePath,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { healthCheckPath: "/ready" },
+    });
+    assert.equal(changedWhileQueued.statusCode, 200, changedWhileQueued.body);
+    const queuedJobAfterConfigChange = await prisma.proxyOriginHealthJob.findUniqueOrThrow({
+      where: { proxyOriginId: originId },
+    });
+    assert.ok(
+      queuedJobAfterConfigChange.configurationVersion >
+        queuedJobBeforeConfigChange.configurationVersion,
+    );
+    const emptyHistory = await app.inject({
+      method: "GET",
+      url: `${basePath}/history?limit=1`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(emptyHistory.statusCode, 200, emptyHistory.body);
+    assert.equal(emptyHistory.json<{ attempts: unknown[] }>().attempts.length, 0);
+
+    let responseStatus = 200;
+    let requestCount = 0;
+    const requestedPaths: string[] = [];
+    const fixture = http.createServer((_request, response) => {
+      requestCount += 1;
+      requestedPaths.push(_request.url ?? "");
+      response.writeHead(responseStatus, { "content-length": "0" }).end();
+    });
+    fixture.listen(0, "127.0.0.1");
+    await once(fixture, "listening");
+    const fixtureAddress = fixture.address();
+    if (!fixtureAddress || typeof fixtureAddress === "string") {
+      throw new Error("Origin health fixture did not bind to a TCP address");
+    }
+    const fixturePort = fixtureAddress.port;
+    const existingOrigin = await prisma.proxyOrigin.findUniqueOrThrow({
+      where: { id: originId },
+    });
+    const testConfigurationVersion = existingOrigin.healthConfigVersion + 1;
+    await prisma.proxyOrigin.update({
+      where: { id: originId },
+      data: {
+        originHostname: "127.0.0.1",
+        originPort: fixturePort,
+        protocol: "HTTP",
+        originBasePath: "",
+        monitorIntervalMs: 30_000,
+        healthConfigVersion: testConfigurationVersion,
+        healthStatus: "UNKNOWN",
+        consecutiveFailures: 0,
+        consecutiveSuccesses: 0,
+        lastCheckAt: null,
+        lastSuccessAt: null,
+        lastFailureAt: null,
+        failureReason: null,
+        responseTimeMs: null,
+      },
+    });
+    await prisma.proxyOriginHealthJob.upsert({
+      where: { proxyOriginId: originId },
+      create: {
+        organizationId,
+        proxyOriginId: originId,
+        status: "ENABLED",
+        nextCheckAt: new Date(),
+        configurationVersion: testConfigurationVersion,
+      },
+      update: {
+        status: "ENABLED",
+        nextCheckAt: new Date(),
+        retryCount: 0,
+        attemptType: "SCHEDULED",
+        configurationVersion: testConfigurationVersion,
+        runningAt: null,
+        leaseUntil: null,
+      },
+    });
+
+    const testOnlyCheckOptions = {
+      resolver: async (hostname: string) => {
+        assert.equal(hostname, "127.0.0.1");
+        return [{ address: "127.0.0.1", family: 4 as const }];
+      },
+      testOnlyLocalAddresses: ["127.0.0.1"],
+      testOnlyAllowedPorts: [fixturePort],
+    };
+    const workerOne = startProxyOriginHealthWorker(
+      app,
+      50,
+      1,
+      1,
+      testOnlyCheckOptions,
+    );
+    let workerTwo: ReturnType<typeof startProxyOriginHealthWorker> | null = null;
+    let workerThree: ReturnType<typeof startProxyOriginHealthWorker> | null = null;
+    try {
+      await waitForCondition(async () => {
+        const row = await prisma.proxyOrigin.findUniqueOrThrow({
+          where: { id: originId },
+          select: { healthStatus: true, lastCheckAt: true },
+        });
+        return row.healthStatus === "HEALTHY" && row.lastCheckAt !== null;
+      }, "Origin health worker did not record its first successful check");
+      assert.equal(requestedPaths.at(-1), "/ready");
+
+      const forceCheck = async (): Promise<void> => {
+        await prisma.proxyOriginHealthJob.update({
+          where: { proxyOriginId: originId },
+          data: { nextCheckAt: new Date(), leaseUntil: null, runningAt: null },
+        });
+      };
+      responseStatus = 503;
+      await forceCheck();
+      await waitForCondition(async () => (
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } }))
+          .consecutiveFailures === 1
+      ), "A transient origin failure was not recorded");
+      assert.equal(
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } })).healthStatus,
+        "DEGRADED",
+      );
+      await forceCheck();
+      await waitForCondition(async () => (
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } }))
+          .consecutiveFailures === 2
+      ), "Origin retry was not recorded");
+      assert.equal(
+        (await prisma.proxyOriginHealthJob.findUniqueOrThrow({
+          where: { proxyOriginId: originId },
+        })).retryCount,
+        0,
+        "Immediate retry limit should reset after exhaustion",
+      );
+      await forceCheck();
+      await waitForCondition(async () => (
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } }))
+          .healthStatus === "UNHEALTHY"
+      ), "Failure threshold did not transition the origin to unhealthy");
+
+      responseStatus = 200;
+      await forceCheck();
+      await waitForCondition(async () => (
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } }))
+          .consecutiveSuccesses === 1
+      ), "Recovery check one was not recorded");
+      assert.equal(
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } })).healthStatus,
+        "UNHEALTHY",
+      );
+      await forceCheck();
+      await waitForCondition(async () => (
+        (await prisma.proxyOrigin.findUniqueOrThrow({ where: { id: originId } }))
+          .healthStatus === "HEALTHY"
+      ), "Recovery threshold did not restore healthy status");
+
+      workerTwo = startProxyOriginHealthWorker(
+        app,
+        50,
+        1,
+        1,
+        testOnlyCheckOptions,
+      );
+      const beforeConcurrentCheck = requestCount;
+      await forceCheck();
+      await waitForCondition(
+        async () => requestCount === beforeConcurrentCheck + 1,
+        "Concurrent workers did not execute one claimed check",
+      );
+      await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(requestCount, beforeConcurrentCheck + 1);
+
+      await Promise.all([workerOne.stop(), workerTwo.stop()]);
+      workerTwo = null;
+      const beforeRestart = requestCount;
+      const lastCheckBeforeRestart = (
+        await prisma.proxyOrigin.findUniqueOrThrow({
+          where: { id: originId },
+          select: { lastCheckAt: true },
+        })
+      ).lastCheckAt;
+      await prisma.proxyOriginHealthJob.update({
+        where: { proxyOriginId: originId },
+        data: {
+          nextCheckAt: new Date(),
+          runningAt: new Date(Date.now() - 60_000),
+          leaseUntil: new Date(Date.now() - 30_000),
+        },
+      });
+      workerThree = startProxyOriginHealthWorker(
+        app,
+        50,
+        1,
+        1,
+        testOnlyCheckOptions,
+      );
+      await waitForCondition(
+        async () => requestCount === beforeRestart + 1,
+        "Restarted worker did not recover an expired job lease",
+      );
+      await waitForCondition(async () => {
+        const row = await prisma.proxyOrigin.findUniqueOrThrow({
+          where: { id: originId },
+          select: { lastCheckAt: true },
+        });
+        return row.lastCheckAt !== null &&
+          (lastCheckBeforeRestart === null ||
+            row.lastCheckAt.getTime() > lastCheckBeforeRestart.getTime());
+      }, "Restarted worker did not persist the recovered attempt");
+
+      const disabled = await app.inject({
+        method: "PATCH",
+        url: basePath,
+        headers: { origin, cookie: ownerCookieForCsrf },
+        payload: { monitoringEnabled: false },
+      });
+      assert.equal(disabled.statusCode, 200, disabled.body);
+      assert.equal(disabled.json<{ health: { healthStatus: string } }>().health.healthStatus, "DISABLED");
+      const jobAfterDisable = await prisma.proxyOriginHealthJob.findUniqueOrThrow({
+        where: { proxyOriginId: originId },
+      });
+      assert.equal(jobAfterDisable.status, "DISABLED");
+      assert.equal(jobAfterDisable.nextCheckAt, null);
+      const checksBeforeDisabledWait = requestCount;
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(requestCount, checksBeforeDisabledWait);
+    } finally {
+      await workerOne.stop();
+      await workerTwo?.stop();
+      await workerThree?.stop();
+      await new Promise<void>((resolve, reject) => {
+        fixture.close((error) => error ? reject(error) : resolve());
+        fixture.closeAllConnections();
+      });
+    }
+
+    const pagedHistory = await app.inject({
+      method: "GET",
+      url: `${basePath}/history?limit=1`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(pagedHistory.statusCode, 200, pagedHistory.body);
+    const firstPage = pagedHistory.json<{
+      attempts: Array<{ id: string; outcome: string; configurationVersion: number }>;
+      pagination: { nextCursor: string | null };
+    }>();
+    assert.equal(firstPage.attempts.length, 1);
+    assert.ok(firstPage.pagination.nextCursor);
+    assert.ok(firstPage.attempts[0]?.configurationVersion);
+    const nextPage = await app.inject({
+      method: "GET",
+      url: `${basePath}/history?limit=1&cursor=${firstPage.pagination.nextCursor}`,
+      headers: { cookie: viewerCookie },
+    });
+    assert.equal(nextPage.statusCode, 200, nextPage.body);
+    assert.equal(nextPage.json<{ attempts: Array<{ id: string }> }>().attempts.length, 1);
+
+    const attemptCountBeforeRemoval = await prisma.proxyOriginHealthAttempt.count({
+      where: { proxyOriginId: originId },
+    });
+    assert.ok(attemptCountBeforeRemoval >= 8);
+    const removeMonitoredOrigin = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/proxy-applications/${applicationId}/origins/${originId}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(removeMonitoredOrigin.statusCode, 204);
+    assert.equal(
+      await prisma.proxyOriginHealthAttempt.count({ where: { proxyOriginId: originId } }),
+      attemptCountBeforeRemoval,
+      "Soft-removal must retain bounded monitoring history",
+    );
+    const archived = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/proxy-applications/${applicationId}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+    });
+    assert.equal(archived.statusCode, 204);
+    const archivedSummary = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${applicationId}/origin-health`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(archivedSummary.statusCode, 404);
+    assert.ok(await prisma.auditLog.count({
+      where: {
+        organizationId,
+        action: "proxy_origin.health_monitoring_updated",
+        resourceType: "proxy_origin",
+        resourceId: originId,
+      },
+    }) > 0);
   });
 
   await suite.test("authentication throttling, CORS/CSRF checks and OpenAPI", async () => {

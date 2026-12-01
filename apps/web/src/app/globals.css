@@ -1040,9 +1040,37 @@ body:has(.dashboard-shell) .announcement { display: none; }
 .proxy-row-actions .button { margin: 0; }
 .proxy-edit-form { max-width: none; margin: 18px 0 0; padding: 18px; border: 1px solid #dfe8e3; border-radius: 8px; background: #fbfdfc; }
 .proxy-edit-form h3 { margin: 0 0 4px; font-size: 16px; }
+.proxy-health-summary { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.proxy-health-overview { display: grid; gap: 3px; min-width: 175px; color: #65747a; font-size: 11px; }
+.proxy-health-overview strong { color: #263a40; }
+.proxy-health-stat { display: grid; min-height: 76px; align-content: space-between; gap: 8px; padding: 12px; border: 1px solid #e0e7e3; border-radius: 7px; background: #fbfcfb; }
+.proxy-health-stat span { color: #65747a; font-size: 11px; }
+.proxy-health-stat strong { color: #263a40; font-size: 22px; }
+.proxy-health-stat--healthy { border-color: #b7d9ca; background: #edf8f1; }
+.proxy-health-stat--degraded { border-color: #eadfc8; background: #fbf7ee; }
+.proxy-health-stat--unhealthy { border-color: #e9c9c4; background: #fff4f2; }
+.proxy-health-subheading { margin: 24px 0 10px; font-size: 15px; }
+.proxy-origin-health-list { display: grid; gap: 14px; }
+.proxy-origin-health { min-width: 0; padding: 18px; border: 1px solid #e0e7e3; border-radius: 8px; background: #fbfdfc; }
+.proxy-origin-health__heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; }
+.proxy-origin-health__heading h3 { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.proxy-origin-health__heading p { margin: 6px 0 0; color: #65747a; font-size: 12px; }
+.proxy-origin-health__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 15px; }
+.proxy-monitoring-config { margin-top: 16px; padding-top: 14px; border-top: 1px solid #e2e8e4; }
+.proxy-monitoring-config summary { width: fit-content; color: #006f62; font-size: 12px; font-weight: 700; cursor: pointer; }
+.proxy-monitoring-form { grid-template-columns: repeat(2, minmax(0, 1fr)); max-width: none; }
+.proxy-monitoring-form .button { grid-column: 1 / -1; }
+.proxy-health-history { margin-top: 14px; }
+.proxy-health-history > p { color: #65747a; font-size: 12px; }
+.proxy-health--healthy { border-color: #b7d9ca; background: #edf8f1; color: #225d43; }
+.proxy-health--degraded,
+.proxy-health--unknown { border-color: #eadfc8; background: #fbf7ee; color: #7a5a25; }
+.proxy-health--unhealthy { border-color: #e9c9c4; background: #fff4f2; color: #91483f; }
+.proxy-health--disabled { border-color: #d9e0dc; background: #f2f5f3; color: #596a66; }
 
 @media (max-width: 900px) {
   .proxy-two-column { grid-template-columns: 1fr; }
+  .proxy-health-summary { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .domain-stat-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .domain-summary-grid { grid-template-columns: 1fr; }
   .dashboard-header { flex-wrap: wrap; padding-inline: 24px; }
@@ -1086,6 +1114,9 @@ body:has(.dashboard-shell) .announcement { display: none; }
   .dashboard-project-focus { align-items: flex-start; flex-wrap: wrap; padding: 14px; }
   .dashboard-project-focus .dashboard-badge { margin-left: 0; }
   .dashboard-details > div { grid-template-columns: 1fr; gap: 4px; }
+  .proxy-origin-health__heading { align-items: flex-start; flex-direction: column; }
+  .proxy-monitoring-form { grid-template-columns: 1fr; }
+  .proxy-monitoring-form .button { grid-column: auto; }
   .api-key-reveal > div { align-items: stretch; flex-wrap: wrap; }
   .api-key-reveal input { flex-basis: 100%; }
   .account-card { max-width: calc(100vw - 30px); }

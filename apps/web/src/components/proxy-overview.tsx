@@ -19,6 +19,14 @@ interface ProxyApplicationSummary {
   readonly status: "DRAFT" | "ACTIVE" | "DISABLED" | "ARCHIVED";
   readonly hostnameCount: number;
   readonly originCount: number;
+  readonly healthSummary: {
+    readonly totalOrigins: number;
+    readonly healthy: number;
+    readonly degraded: number;
+    readonly unhealthy: number;
+    readonly unknown: number;
+    readonly disabled: number;
+  };
   readonly activeConfigurationVersion: {
     readonly id: string;
     readonly version: number;
@@ -154,7 +162,7 @@ export function ProxyOverview() {
             </label>
             <label>
               Slug
-              <input value={slug} onChange={(event) => setSlug(event.target.value.toLowerCase())} pattern="[a-z0-9][a-z0-9-]*[a-z0-9]|[a-z0-9]" required />
+              <input value={slug} onChange={(event) => setSlug(event.target.value.toLowerCase())} pattern="[a-z0-9](?:[a-z0-9]|-(?:[a-z0-9]|-)*[a-z0-9])*" required />
             </label>
             <label>
               Project
@@ -198,6 +206,7 @@ export function ProxyOverview() {
                   <th>Application</th>
                   <th>Status</th>
                   <th>Hostnames / origins</th>
+                  <th>Origin health</th>
                   <th>Active</th>
                   <th>Desired / actual runtime</th>
                   <th>Synchronization</th>
@@ -213,6 +222,14 @@ export function ProxyOverview() {
                     </td>
                     <td><span className="dashboard-badge">{application.status}</span></td>
                     <td>{application.hostnameCount} / {application.originCount}</td>
+                    <td>
+                      <div className="proxy-health-overview">
+                        <strong>{application.healthSummary.totalOrigins} total</strong>
+                        <span>{application.healthSummary.healthy} healthy · {application.healthSummary.degraded} degraded</span>
+                        <span>{application.healthSummary.unhealthy} unhealthy · {application.healthSummary.unknown} unknown</span>
+                        <span>{application.healthSummary.disabled} monitoring off</span>
+                      </div>
+                    </td>
                     <td>{application.activeConfigurationVersion ? `v${application.activeConfigurationVersion.version}` : "None"}</td>
                     <td>
                       v{application.synchronization?.desiredVersion ?? "—"} / v{application.synchronization?.runtimeVersion ?? "—"}

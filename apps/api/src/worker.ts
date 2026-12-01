@@ -4,6 +4,7 @@ import { createAppServer } from "./app.js";
 import { startDomainMonitor } from "./domain-monitor.js";
 import { log } from "./logger.js";
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
+import { startProxyOriginHealthWorker } from "./proxy-origin-health-worker.js";
 
 async function main(): Promise<void> {
   const config = readConfig();
@@ -40,6 +41,12 @@ async function main(): Promise<void> {
       config.workerMaxRetries,
     )
     : null;
+  const proxyOriginHealth = startProxyOriginHealthWorker(
+    server,
+    config.workerPollInterval,
+    Math.min(4, config.workerConcurrency),
+    config.workerMaxRetries,
+  );
   if (!proxySynchronization) {
     log("info", "Proxy runtime synchronization worker disabled: PROXY_SYNC_DIR is unset", {});
   }
@@ -55,6 +62,7 @@ async function main(): Promise<void> {
     void Promise.all([
       monitor.stop(),
       proxySynchronization?.stop() ?? Promise.resolve(),
+      proxyOriginHealth.stop(),
     ])
       .then(() => server.close())
       .then(() => log("info", "Domain verification worker stopped", { signal }))

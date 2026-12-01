@@ -35,6 +35,61 @@ interface ProxyOrigin {
   readonly requestTimeoutMs: number;
   readonly originBasePath: string;
   readonly secretReferenceConfigured: boolean;
+  readonly monitoringEnabled: boolean;
+  readonly monitorIntervalMs: number;
+  readonly monitorTimeoutMs: number;
+  readonly healthCheckPath: string;
+  readonly expectedStatusCodes: readonly number[];
+  readonly failureThreshold: number;
+  readonly recoveryThreshold: number;
+  readonly healthStatus: "UNKNOWN" | "HEALTHY" | "DEGRADED" | "UNHEALTHY" | "DISABLED";
+  readonly lastCheckAt: string | null;
+  readonly lastSuccessAt: string | null;
+  readonly lastFailureAt: string | null;
+  readonly consecutiveFailures: number;
+  readonly consecutiveSuccesses: number;
+  readonly failureReason: string | null;
+  readonly responseTimeMs: number | null;
+  readonly nextCheckAt: string | null;
+  readonly healthJobStatus: "ENABLED" | "DISABLED";
+}
+
+interface OriginHealthSummary {
+  readonly totalOrigins: number;
+  readonly healthy: number;
+  readonly degraded: number;
+  readonly unhealthy: number;
+  readonly unknown: number;
+  readonly disabled: number;
+}
+
+interface RecentOriginFailure {
+  readonly id: string;
+  readonly outcome: "FAILED" | "TIMEOUT";
+  readonly httpStatusCode: number | null;
+  readonly responseTimeMs: number;
+  readonly failureCategory: string | null;
+  readonly safeErrorSummary: string | null;
+  readonly attemptType: "SCHEDULED" | "MANUAL";
+  readonly createdAt: string;
+  readonly origin: {
+    readonly id: string;
+    readonly originHostname: string;
+    readonly originPort: number;
+    readonly protocol: "HTTP" | "HTTPS";
+  };
+}
+
+interface OriginHealthAttempt {
+  readonly id: string;
+  readonly outcome: "SUCCEEDED" | "FAILED" | "TIMEOUT";
+  readonly attemptType: "SCHEDULED" | "MANUAL";
+  readonly configurationVersion: number;
+  readonly httpStatusCode: number | null;
+  readonly responseTimeMs: number;
+  readonly failureCategory: string | null;
+  readonly safeErrorSummary: string | null;
+  readonly createdAt: string;
 }
 
 interface Synchronization {
@@ -117,6 +172,12 @@ export function ProxyApplicationDetails({
   } | null>(null);
   const [hostnames, setHostnames] = useState<readonly ProxyHostname[]>([]);
   const [origins, setOrigins] = useState<readonly ProxyOrigin[]>([]);
+  const [healthSummary, setHealthSummary] = useState<OriginHealthSummary | null>(null);
+  const [recentHealthFailures, setRecentHealthFailures] = useState<readonly RecentOriginFailure[]>([]);
+  const [healthHistoryOriginId, setHealthHistoryOriginId] = useState("");
+  const [healthAttempts, setHealthAttempts] = useState<readonly OriginHealthAttempt[]>([]);
+  const [healthHistoryCursor, setHealthHistoryCursor] = useState<string | null>(null);
+  const [healthHistoryLoading, setHealthHistoryLoading] = useState(false);
   const [synchronization, setSynchronization] = useState<Synchronization | null>(null);
   const [preview, setPreview] = useState<ConfigurationPreview | null>(null);
   const [versions, setVersions] = useState<readonly ConfigurationVersion[]>([]);
@@ -155,7 +216,7 @@ export function ProxyApplicationDetails({
     setLoading(true);
     setError("");
     try {
-      const [applicationResult, hostnameResult, originResult, syncResult, versionResult, historyResult] =
+      const [applicationResult, hostnameResult, originResult, syncResult, versionResult, historyResult, healthSummaryResult, healthOriginsResult] =
         await Promise.all([
           apiRequest<{ application: typeof application }>(`/proxy-applications/${applicationId}`),
           apiRequest<{ hostnames: ProxyHostname[] }>(`/proxy-applications/${applicationId}/hostnames`),
@@ -163,6 +224,8 @@ export function ProxyApplicationDetails({
           apiRequest<{ synchronization: Synchronization }>(`/proxy-applications/${applicationId}/config/synchronization`),
           apiRequest<{ versions: ConfigurationVersion[] }>(`/proxy-applications/${applicationId}/config/versions`),
           apiRequest<{ activations: ActivationHistory[] }>(`/proxy-applications/${applicationId}/config/activations`),
+          apiRequest<{ summary: OriginHealthSummary; recentFailures: RecentOriginFailure[] }>(`/proxy-applications/${applicationId}/origin-health`),
+          apiRequest<{ origins: ProxyOrigin[] }>(`/proxy-applications/${applicationId}/origins/health?limit=50`),
         ]);
       setApplication(applicationResult.application);
       setApplicationName(applicationResult.application?.name ?? "");
@@ -170,6 +233,11 @@ export function ProxyApplicationDetails({
       setApplicationDescription(applicationResult.application?.description ?? "");
       setHostnames(hostnameResult.hostnames);
       setOrigins(originResult.origins);
+      setHealthSummary(healthSummaryResult.summary);
+      setRecentHealthFailures(healthSummaryResult.recentFailures);
+      setHealthHistoryOriginId((current) =>
+        healthOriginsResult.origins.some((origin) => origin.id === current) ? current : "",
+      );
       setSynchronization(syncResult.synchronization);
       setVersions(versionResult.versions);
       setHistory(historyResult.activations);
@@ -360,6 +428,89 @@ export function ProxyApplicationDetails({
     }
   }
 
+  async function saveHealthConfiguration(
+    event: FormEvent<HTMLFormElement>,
+    origin: ProxyOrigin,
+  ) {
+    event.preventDefault();
+    const formData = new FormData(event.currentTarget);
+    const statusCodeText = String(formData.get("expectedStatusCodes") ?? "");
+    const statusCodes = statusCodeText.split(",").map((value) => value.trim());
+    if (
+      statusCodes.length < 1 ||
+      statusCodes.length > 10 ||
+      statusCodes.some((value) => !/^[0-9]{3}$/.test(value)) ||
+      new Set(statusCodes).size !== statusCodes.length
+    ) {
+      setError("Enter 1–10 unique HTTP status codes separated by commas.");
+      return;
+    }
+    const monitoringEnabled = formData.get("monitoringEnabled") === "true";
+    if (origin.monitoringEnabled && !monitoringEnabled &&
+      !window.confirm("Disable monitoring for this origin? Its monitoring history will be retained.")) return;
+    setSubmitting(`health-${origin.id}`);
+    setError("");
+    setNotice("");
+    try {
+      await apiRequest(
+        `/proxy-applications/${applicationId}/origins/${origin.id}/health`,
+        apiJson("PATCH", {
+          monitoringEnabled,
+          monitorIntervalMs: Number(formData.get("monitorIntervalMs")),
+          monitorTimeoutMs: Number(formData.get("monitorTimeoutMs")),
+          healthCheckPath: String(formData.get("healthCheckPath") ?? ""),
+          expectedStatusCodes: statusCodes.map(Number),
+          failureThreshold: Number(formData.get("failureThreshold")),
+          recoveryThreshold: Number(formData.get("recoveryThreshold")),
+        }),
+      );
+      setNotice("Origin monitoring settings saved. A new check is scheduled only when monitoring is enabled.");
+      await loadData();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not update origin monitoring.");
+    } finally {
+      setSubmitting("");
+    }
+  }
+
+  async function triggerOriginHealthCheck(origin: ProxyOrigin) {
+    setSubmitting(`health-check-${origin.id}`);
+    setError("");
+    setNotice("");
+    try {
+      await apiRequest(
+        `/proxy-applications/${applicationId}/origins/${origin.id}/health/check`,
+        apiJson("POST"),
+      );
+      setNotice("Manual health check queued. The displayed status changes only after the worker records a completed check.");
+      window.setTimeout(() => void loadData(), 2_500);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not queue a manual health check.");
+    } finally {
+      setSubmitting("");
+    }
+  }
+
+  async function loadOriginHealthHistory(origin: ProxyOrigin, cursor?: string) {
+    setHealthHistoryLoading(true);
+    setError("");
+    try {
+      const query = new URLSearchParams({ limit: "20" });
+      if (cursor) query.set("cursor", cursor);
+      const result = await apiRequest<{
+        attempts: OriginHealthAttempt[];
+        pagination: { nextCursor: string | null };
+      }>(`/proxy-applications/${applicationId}/origins/${origin.id}/health/history?${query}`);
+      setHealthHistoryOriginId(origin.id);
+      setHealthAttempts((current) => cursor ? [...current, ...result.attempts] : result.attempts);
+      setHealthHistoryCursor(result.pagination.nextCursor);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not load origin health history.");
+    } finally {
+      setHealthHistoryLoading(false);
+    }
+  }
+
   function beginOriginEdit(origin: ProxyOrigin) {
     setEditingOriginId(origin.id);
     setEditingOriginHostname(origin.originHostname);
@@ -533,6 +684,55 @@ export function ProxyApplicationDetails({
       {error && <p className="form-alert" role="alert">{error}</p>}
       {notice && <p className="form-success" role="status">{notice}</p>}
 
+      <section className="dashboard-card">
+        <div className="dashboard-card__heading">
+          <div>
+            <h2>Origin health monitoring</h2>
+            <p className="dashboard-note">Health checks are independent of proxy traffic and do not change runtime routing or synchronization.</p>
+          </div>
+          <button
+            className="button button--outline button--small"
+            type="button"
+            onClick={() => void loadData()}
+            disabled={loading}
+          >
+            {loading ? "Refreshing…" : "Refresh"}
+          </button>
+        </div>
+        {healthSummary ? (
+          <div className="proxy-health-summary">
+            <div className="proxy-health-stat"><span>Total configured origins</span><strong>{healthSummary.totalOrigins}</strong></div>
+            <div className="proxy-health-stat proxy-health-stat--healthy"><span>Healthy</span><strong>{healthSummary.healthy}</strong></div>
+            <div className="proxy-health-stat proxy-health-stat--degraded"><span>Degraded</span><strong>{healthSummary.degraded}</strong></div>
+            <div className="proxy-health-stat proxy-health-stat--unhealthy"><span>Unhealthy</span><strong>{healthSummary.unhealthy}</strong></div>
+            <div className="proxy-health-stat"><span>Unknown</span><strong>{healthSummary.unknown}</strong></div>
+            <div className="proxy-health-stat"><span>Monitoring disabled</span><strong>{healthSummary.disabled}</strong></div>
+          </div>
+        ) : (
+          <p role="status">Origin health summary is unavailable.</p>
+        )}
+        <h3 className="proxy-health-subheading">Recent monitoring failures (24 hours)</h3>
+        {recentHealthFailures.length === 0 ? (
+          <div className="dashboard-empty"><p>No recorded origin monitoring failures in the last 24 hours.</p></div>
+        ) : (
+          <div className="dashboard-table-wrap">
+            <table className="dashboard-table proxy-table">
+              <thead><tr><th>Origin</th><th>Result</th><th>Reason</th><th>Response time</th><th>Attempt</th><th>Time</th></tr></thead>
+              <tbody>{recentHealthFailures.map((failure) => (
+                <tr key={failure.id}>
+                  <td><code>{failure.origin.protocol.toLowerCase()}://{failure.origin.originHostname}:{failure.origin.originPort}</code></td>
+                  <td>{failure.outcome}{failure.httpStatusCode ? ` (${failure.httpStatusCode})` : ""}</td>
+                  <td>{failure.safeErrorSummary ?? failure.failureCategory ?? "Check failed"}</td>
+                  <td>{failure.responseTimeMs} ms</td>
+                  <td>{failure.attemptType}</td>
+                  <td>{new Date(failure.createdAt).toLocaleString()}</td>
+                </tr>
+              ))}</tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
       {canManage && (
         <section className="dashboard-card">
           <div className="dashboard-card__heading">
@@ -551,7 +751,7 @@ export function ProxyApplicationDetails({
               </label>
               <label>
                 Slug
-                <input value={applicationSlug} onChange={(event) => setApplicationSlug(event.target.value.toLowerCase())} pattern="[a-z0-9][a-z0-9-]*[a-z0-9]|[a-z0-9]" required />
+                <input value={applicationSlug} onChange={(event) => setApplicationSlug(event.target.value.toLowerCase())} pattern="[a-z0-9](?:[a-z0-9]|-(?:[a-z0-9]|-)*[a-z0-9])*" required />
               </label>
               <label>
                 Description
@@ -812,6 +1012,143 @@ export function ProxyApplicationDetails({
           )}
         </section>
       </div>
+
+      <section className="dashboard-card">
+        <div className="dashboard-card__heading">
+          <h2>Origin health details and controls</h2>
+          <span className="dashboard-badge">Monitoring status, not runtime status</span>
+        </div>
+        {origins.length === 0 ? (
+          <div className="dashboard-empty"><h3>No configured origins</h3><p>Add an origin before configuring independent health checks.</p></div>
+        ) : (
+          <div className="proxy-origin-health-list">
+            {origins.map((origin) => {
+              const statusLabel = !origin.monitoringEnabled && origin.healthStatus === "UNKNOWN"
+                ? "UNKNOWN · MONITORING OFF"
+                : origin.healthStatus;
+              const historyExpanded = healthHistoryOriginId === origin.id;
+              return (
+                <article className="proxy-origin-health" key={origin.id}>
+                  <div className="proxy-origin-health__heading">
+                    <div>
+                      <h3><code>{origin.protocol.toLowerCase()}://{origin.originHostname}:{origin.originPort}</code></h3>
+                      <p>Monitoring {origin.monitoringEnabled ? "enabled" : "disabled"} · Runtime origin {origin.enabled ? "enabled" : "disabled"}</p>
+                    </div>
+                    <span className={`dashboard-badge proxy-health--${origin.healthStatus.toLowerCase()}`}>{statusLabel}</span>
+                  </div>
+                  <dl className="dashboard-details">
+                    <div><dt>Last check</dt><dd>{origin.lastCheckAt ? new Date(origin.lastCheckAt).toLocaleString() : "Never"}</dd></div>
+                    <div><dt>Last successful check</dt><dd>{origin.lastSuccessAt ? new Date(origin.lastSuccessAt).toLocaleString() : "Never"}</dd></div>
+                    <div><dt>Last failed check</dt><dd>{origin.lastFailureAt ? new Date(origin.lastFailureAt).toLocaleString() : "Never"}</dd></div>
+                    <div><dt>Response time</dt><dd>{origin.responseTimeMs === null ? "Not measured" : `${origin.responseTimeMs} ms`}</dd></div>
+                    <div><dt>Consecutive failures / successes</dt><dd>{origin.consecutiveFailures} / {origin.consecutiveSuccesses}</dd></div>
+                    <div><dt>Failure reason</dt><dd>{origin.failureReason ?? "None"}</dd></div>
+                    <div><dt>Next scheduled check</dt><dd>{origin.nextCheckAt ? new Date(origin.nextCheckAt).toLocaleString() : "Not scheduled"}</dd></div>
+                  </dl>
+                  <div className="proxy-origin-health__actions">
+                    {canManage && (
+                      <button
+                        className="button button--outline button--small"
+                        type="button"
+                        onClick={() => void triggerOriginHealthCheck(origin)}
+                        disabled={!origin.monitoringEnabled || submitting === `health-check-${origin.id}`}
+                      >
+                        {submitting === `health-check-${origin.id}` ? "Queueing…" : "Check now"}
+                      </button>
+                    )}
+                    <button
+                      className="button button--outline button--small"
+                      type="button"
+                      onClick={() => {
+                        if (historyExpanded) {
+                          setHealthHistoryOriginId("");
+                          setHealthAttempts([]);
+                          setHealthHistoryCursor(null);
+                        } else {
+                          void loadOriginHealthHistory(origin);
+                        }
+                      }}
+                      disabled={healthHistoryLoading}
+                    >
+                      {historyExpanded ? "Hide history" : "Recent history"}
+                    </button>
+                  </div>
+                  {canManage && (
+                    <details className="proxy-monitoring-config">
+                      <summary>Monitoring configuration</summary>
+                      <form className="dashboard-form proxy-monitoring-form" onSubmit={(event) => void saveHealthConfiguration(event, origin)}>
+                        <label>
+                          Monitoring
+                          <select name="monitoringEnabled" defaultValue={String(origin.monitoringEnabled)}>
+                            <option value="true">Enabled</option>
+                            <option value="false">Disabled</option>
+                          </select>
+                        </label>
+                        <label>
+                          Interval (milliseconds; 30 seconds to 24 hours)
+                          <input name="monitorIntervalMs" type="number" min="30000" max="86400000" defaultValue={origin.monitorIntervalMs} required />
+                        </label>
+                        <label>
+                          Timeout (milliseconds; 250 to 10000)
+                          <input name="monitorTimeoutMs" type="number" min="250" max="10000" defaultValue={origin.monitorTimeoutMs} required />
+                        </label>
+                        <label>
+                          Health-check path
+                          <input name="healthCheckPath" defaultValue={origin.healthCheckPath} maxLength={512} required />
+                        </label>
+                        <label>
+                          Expected HTTP status codes (comma-separated)
+                          <input name="expectedStatusCodes" defaultValue={origin.expectedStatusCodes.join(", ")} maxLength={40} required />
+                        </label>
+                        <label>
+                          Consecutive failures before unhealthy
+                          <input name="failureThreshold" type="number" min="1" max="10" defaultValue={origin.failureThreshold} required />
+                        </label>
+                        <label>
+                          Consecutive successes before recovery
+                          <input name="recoveryThreshold" type="number" min="1" max="10" defaultValue={origin.recoveryThreshold} required />
+                        </label>
+                        <button className="button button--primary" type="submit" disabled={submitting === `health-${origin.id}`}>
+                          {submitting === `health-${origin.id}` ? "Saving…" : "Save monitoring"}
+                        </button>
+                      </form>
+                    </details>
+                  )}
+                  {historyExpanded && (
+                    <div className="proxy-health-history">
+                      {healthAttempts.length === 0 ? (
+                        <p>{healthHistoryLoading ? "Loading monitoring history…" : "No completed health checks are recorded yet."}</p>
+                      ) : (
+                        <div className="dashboard-table-wrap">
+                          <table className="dashboard-table proxy-table">
+                            <thead><tr><th>Result</th><th>HTTP status</th><th>Response time</th><th>Reason</th><th>Attempt</th><th>Configuration</th><th>Time</th></tr></thead>
+                            <tbody>{healthAttempts.map((attempt) => (
+                              <tr key={attempt.id}>
+                                <td>{attempt.outcome}</td>
+                                <td>{attempt.httpStatusCode ?? "—"}</td>
+                                <td>{attempt.responseTimeMs} ms</td>
+                                <td>{attempt.safeErrorSummary ?? "None"}</td>
+                                <td>{attempt.attemptType}</td>
+                                <td>v{attempt.configurationVersion}</td>
+                                <td>{new Date(attempt.createdAt).toLocaleString()}</td>
+                              </tr>
+                            ))}</tbody>
+                          </table>
+                        </div>
+                      )}
+                      {healthHistoryCursor && (
+                        <button className="button button--outline button--small dns-load-more" type="button" onClick={() => void loadOriginHealthHistory(origin, healthHistoryCursor)} disabled={healthHistoryLoading}>
+                          {healthHistoryLoading ? "Loading…" : "Load more history"}
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </section>
 
       <section className="dashboard-card">
         <div className="dashboard-card__heading">

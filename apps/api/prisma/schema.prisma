@@ -152,6 +152,30 @@ enum ProxyOriginProtocol {
   HTTPS
 }
 
+enum ProxyOriginHealthStatus {
+  UNKNOWN
+  HEALTHY
+  DEGRADED
+  UNHEALTHY
+  DISABLED
+}
+
+enum ProxyOriginHealthJobStatus {
+  ENABLED
+  DISABLED
+}
+
+enum ProxyOriginHealthAttemptType {
+  SCHEDULED
+  MANUAL
+}
+
+enum ProxyOriginHealthAttemptOutcome {
+  SUCCEEDED
+  FAILED
+  TIMEOUT
+}
+
 enum ProxyConfigurationValidationStatus {
   VALID
   INVALID
@@ -304,31 +328,89 @@ model ProxyHostname {
 }
 
 model ProxyOrigin {
-  id                 String              @id @default(uuid()) @db.Uuid
-  organizationId     String              @db.Uuid
-  proxyApplicationId String              @db.Uuid
-  originHostname     String              @db.VarChar(253)
-  originPort         Int
-  protocol           ProxyOriginProtocol @default(HTTPS)
-  priority           Int                 @default(100)
-  weight             Int                 @default(100)
-  enabled            Boolean             @default(true)
-  tlsVerification    Boolean             @default(true)
-  connectTimeoutMs   Int                 @default(5000)
-  responseTimeoutMs  Int                 @default(30000)
-  requestTimeoutMs   Int                 @default(60000)
-  originBasePath     String              @default("") @db.VarChar(512)
-  secretReference    String?             @db.VarChar(500)
-  removedAt          DateTime?           @db.Timestamptz(6)
-  createdAt          DateTime            @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
-  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  id                   String                     @id @default(uuid()) @db.Uuid
+  organizationId       String                     @db.Uuid
+  proxyApplicationId   String                     @db.Uuid
+  originHostname       String                     @db.VarChar(253)
+  originPort           Int
+  protocol             ProxyOriginProtocol        @default(HTTPS)
+  priority             Int                        @default(100)
+  weight               Int                        @default(100)
+  enabled              Boolean                    @default(true)
+  tlsVerification      Boolean                    @default(true)
+  connectTimeoutMs     Int                        @default(5000)
+  responseTimeoutMs    Int                        @default(30000)
+  requestTimeoutMs     Int                        @default(60000)
+  originBasePath       String                     @default("") @db.VarChar(512)
+  secretReference      String?                    @db.VarChar(500)
+  monitoringEnabled    Boolean                    @default(false)
+  monitorIntervalMs    Int                        @default(300000)
+  monitorTimeoutMs     Int                        @default(5000)
+  healthCheckPath      String                     @default("/") @db.VarChar(512)
+  expectedStatusCodes  Int[]                      @default([200])
+  failureThreshold     Int                        @default(3)
+  recoveryThreshold    Int                        @default(2)
+  healthConfigVersion  Int                        @default(1)
+  healthStatus         ProxyOriginHealthStatus    @default(UNKNOWN)
+  lastCheckAt          DateTime?                  @db.Timestamptz(6)
+  lastSuccessAt        DateTime?                  @db.Timestamptz(6)
+  lastFailureAt        DateTime?                  @db.Timestamptz(6)
+  consecutiveFailures  Int                        @default(0)
+  consecutiveSuccesses Int                        @default(0)
+  failureReason        String?                    @db.VarChar(120)
+  responseTimeMs       Int?
+  removedAt            DateTime?                  @db.Timestamptz(6)
+  createdAt            DateTime                   @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime                   @updatedAt @db.Timestamptz(6)
+  organization         Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application          ProxyApplication           @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  healthJob            ProxyOriginHealthJob?
+  healthAttempts       ProxyOriginHealthAttempt[]
 
   @@unique([proxyApplicationId, originHostname, originPort, protocol])
   @@unique([organizationId, id])
   @@index([organizationId, enabled, priority])
   @@index([proxyApplicationId, enabled, priority])
+  @@index([organizationId, monitoringEnabled, removedAt])
+  @@index([proxyApplicationId, healthStatus, removedAt])
+}
+
+model ProxyOriginHealthJob {
+  id                   String                       @id @default(uuid()) @db.Uuid
+  organizationId       String                       @db.Uuid
+  proxyOriginId        String                       @unique @db.Uuid
+  status               ProxyOriginHealthJobStatus   @default(ENABLED)
+  nextCheckAt          DateTime?                    @db.Timestamptz(6)
+  attemptNumber        Int                          @default(0)
+  retryCount           Int                          @default(0)
+  attemptType          ProxyOriginHealthAttemptType @default(SCHEDULED)
+  configurationVersion Int                          @default(1)
+  runningAt            DateTime?                    @db.Timestamptz(6)
+  leaseUntil           DateTime?                    @db.Timestamptz(6)
+  createdAt            DateTime                     @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime                     @updatedAt @db.Timestamptz(6)
+  origin               ProxyOrigin                  @relation(fields: [organizationId, proxyOriginId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyOriginId])
+  @@index([status, nextCheckAt, leaseUntil])
+}
+
+model ProxyOriginHealthAttempt {
+  id                   String                          @id @default(uuid()) @db.Uuid
+  organizationId       String                          @db.Uuid
+  proxyOriginId        String                          @db.Uuid
+  outcome              ProxyOriginHealthAttemptOutcome
+  attemptType          ProxyOriginHealthAttemptType
+  configurationVersion Int
+  httpStatusCode       Int?
+  responseTimeMs       Int
+  failureCategory      String?                         @db.VarChar(40)
+  safeErrorSummary     String?                         @db.VarChar(120)
+  createdAt            DateTime                        @default(now()) @db.Timestamptz(6)
+  origin               ProxyOrigin                     @relation(fields: [organizationId, proxyOriginId], references: [organizationId, id], onDelete: Cascade)
+
+  @@index([proxyOriginId, createdAt, id])
+  @@index([organizationId, createdAt])
 }
 
 model ProxyConfigurationVersion {

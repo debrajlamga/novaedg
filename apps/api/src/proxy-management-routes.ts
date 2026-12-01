@@ -16,6 +16,7 @@ import {
   validateResolvedOriginAddresses,
   ProxyConfigurationError,
 } from "./proxy-config.js";
+import { isOriginHealthPortSupported } from "./proxy-origin-health.js";
 
 const appParamsSchema = z.object({ id: z.uuid() });
 const hostnameParamsSchema = z.object({ id: z.uuid(), hostnameId: z.uuid() });
@@ -180,6 +181,53 @@ export async function registerProxyManagementRoutes(
           : {}),
       });
       const page = applications.slice(0, request.query.limit);
+      const healthSummaryByApplication = new Map<string, {
+        totalOrigins: number;
+        healthy: number;
+        degraded: number;
+        unhealthy: number;
+        unknown: number;
+        disabled: number;
+      }>();
+      const applicationIds = page.map((application) => application.id);
+      if (applicationIds.length > 0) {
+        const healthGroups = await server.prisma.proxyOrigin.groupBy({
+          by: ["proxyApplicationId", "healthStatus", "monitoringEnabled"],
+          where: {
+            organizationId: request.query.organizationId,
+            proxyApplicationId: { in: applicationIds },
+            removedAt: null,
+          },
+          _count: { _all: true },
+        });
+        for (const application of page) {
+          healthSummaryByApplication.set(application.id, {
+            totalOrigins: 0,
+            healthy: 0,
+            degraded: 0,
+            unhealthy: 0,
+            unknown: 0,
+            disabled: 0,
+          });
+        }
+        for (const group of healthGroups) {
+          const summary = healthSummaryByApplication.get(group.proxyApplicationId);
+          if (!summary) continue;
+          const count = group._count._all;
+          summary.totalOrigins += count;
+          if (!group.monitoringEnabled || group.healthStatus === "DISABLED") {
+            summary.disabled += count;
+          } else if (group.healthStatus === "HEALTHY") {
+            summary.healthy += count;
+          } else if (group.healthStatus === "DEGRADED") {
+            summary.degraded += count;
+          } else if (group.healthStatus === "UNHEALTHY") {
+            summary.unhealthy += count;
+          } else {
+            summary.unknown += count;
+          }
+        }
+      }
       return reply.send({
         applications: page.map((application) => ({
           id: application.id,
@@ -191,6 +239,14 @@ export async function registerProxyManagementRoutes(
           status: application.status,
           hostnameCount: application._count.hostnames,
           originCount: application._count.origins,
+          healthSummary: healthSummaryByApplication.get(application.id) ?? {
+            totalOrigins: 0,
+            healthy: 0,
+            degraded: 0,
+            unhealthy: 0,
+            unknown: 0,
+            disabled: 0,
+          },
           activeConfigurationVersion: application.activeConfigurationVersion,
           synchronization: application.synchronization,
           createdAt: application.createdAt,
@@ -381,7 +437,24 @@ export async function registerProxyManagementRoutes(
         });
         await transaction.proxyOrigin.updateMany({
           where: { proxyApplicationId: application.id, removedAt: null },
-          data: { enabled: false, removedAt: new Date() },
+          data: {
+            enabled: false,
+            monitoringEnabled: false,
+            healthStatus: "DISABLED",
+            removedAt: new Date(),
+          },
+        });
+        await transaction.proxyOriginHealthJob.updateMany({
+          where: {
+            organizationId: application.organizationId,
+            origin: { is: { proxyApplicationId: application.id } },
+          },
+          data: {
+            status: "DISABLED",
+            nextCheckAt: null,
+            runningAt: null,
+            leaseUntil: null,
+          },
         });
         await transaction.proxySynchronization.upsert({
           where: { proxyApplicationId: application.id },
@@ -613,11 +686,14 @@ export async function registerProxyManagementRoutes(
           removedAt: null,
         },
         orderBy: [{ priority: "asc" }, { originHostname: "asc" }],
+        include: { healthJob: { select: { nextCheckAt: true, status: true } } },
       });
       return reply.send({
         origins: origins.map(({ secretReference: _secretReference, ...origin }) => ({
           ...origin,
           secretReferenceConfigured: secretReferenceIsValid(_secretReference) && _secretReference !== null,
+          nextCheckAt: origin.healthJob?.nextCheckAt ?? null,
+          healthJobStatus: origin.healthJob?.status ?? "DISABLED",
         })),
       });
     },
@@ -715,6 +791,17 @@ export async function registerProxyManagementRoutes(
         originBasePath: request.body.originBasePath ?? existing.originBasePath,
         secretReference: request.body.secretReference ?? existing.secretReference,
       };
+      const monitoringTargetChanged =
+        merged.originHostname !== existing.originHostname ||
+        merged.originPort !== existing.originPort ||
+        merged.protocol !== existing.protocol ||
+        merged.originBasePath !== existing.originBasePath;
+      if (
+        existing.monitoringEnabled &&
+        !isOriginHealthPortSupported(merged.protocol, merged.originPort)
+      ) {
+        return sendApiError(reply, request.id, 400, "unsupported_monitoring_port", "Disable monitoring before selecting a port outside the supported HTTP/HTTPS monitoring set");
+      }
       if (!secretReferenceIsValid(merged.secretReference)) {
         return sendApiError(reply, request.id, 400, "invalid_secret_reference", "Secret reference must use an approved vault, secret, or env reference");
       }
@@ -740,11 +827,43 @@ export async function registerProxyManagementRoutes(
               responseTimeoutMs: merged.responseTimeoutMs,
               requestTimeoutMs: merged.requestTimeoutMs,
               originBasePath: merged.originBasePath,
+              ...(monitoringTargetChanged
+                ? {
+                  healthConfigVersion: { increment: 1 },
+                  healthStatus: existing.monitoringEnabled
+                    ? "UNKNOWN" as const
+                    : existing.healthStatus,
+                  consecutiveFailures: 0,
+                  consecutiveSuccesses: 0,
+                  failureReason: null,
+                  responseTimeMs: null,
+                }
+                : {}),
               ...(request.body.secretReference !== undefined
                 ? { secretReference: request.body.secretReference }
                 : {}),
             },
           });
+          if (monitoringTargetChanged && existing.monitoringEnabled) {
+            const nextConfigurationVersion = existing.healthConfigVersion + 1;
+            await transaction.proxyOriginHealthJob.upsert({
+              where: { proxyOriginId: existing.id },
+              create: {
+                organizationId: application.organizationId,
+                proxyOriginId: existing.id,
+                status: "ENABLED",
+                nextCheckAt: new Date(),
+                configurationVersion: nextConfigurationVersion,
+              },
+              update: {
+                status: "ENABLED",
+                nextCheckAt: new Date(),
+                retryCount: 0,
+                attemptType: "SCHEDULED",
+                configurationVersion: nextConfigurationVersion,
+              },
+            });
+          }
           await recordAudit(transaction, {
             actorId: member.userId,
             organizationId: application.organizationId,
@@ -785,7 +904,21 @@ export async function registerProxyManagementRoutes(
       await server.prisma.$transaction(async (transaction) => {
         await transaction.proxyOrigin.update({
           where: { id: existing.id },
-          data: { enabled: false, removedAt: new Date() },
+          data: {
+            enabled: false,
+            monitoringEnabled: false,
+            healthStatus: "DISABLED",
+            removedAt: new Date(),
+          },
+        });
+        await transaction.proxyOriginHealthJob.updateMany({
+          where: { proxyOriginId: existing.id },
+          data: {
+            status: "DISABLED",
+            nextCheckAt: null,
+            runningAt: null,
+            leaseUntil: null,
+          },
         });
         await recordAudit(transaction, {
           actorId: member.userId,
