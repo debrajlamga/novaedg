@@ -104,13 +104,7 @@ export function startProxyRuntimeSynchronization(
         manifest.configuration,
         manifest.generation,
         manifest.hash,
-        manifest.applications.map((application) => ({
-          applicationId: application.applicationId,
-          organizationId: application.organizationId,
-          versionId: application.versionId,
-          version: application.version,
-          hash: application.hash,
-        })),
+        manifest.applications,
       );
       lastErrorCode = null;
       await acknowledge(manifest.generation, manifest.hash, null);

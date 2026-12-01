@@ -328,19 +328,27 @@ automatically.
   42/42. Disposable PostgreSQL, Prisma, Compose and audit checks passed.
 - Real-browser health detail was checked at 360, 390, 768, 1024, 1440 and
   1920 px without document overflow. No public production monitoring is
-  claimed. M8.4 has not started.
+  claimed. M8.4 is tracked below.
 - See [M8.3 implementation report](M8.3_ORIGIN_HEALTH_MONITORING.md) and
   [worker operations](M8.3_ORIGIN_HEALTH_WORKER.md).
 
-### M8.4 — Load Balancing & Failover — NOT STARTED
+### M8.4 — Load Balancing & Failover — INCOMPLETE (LOCAL IMPLEMENTATION)
 
-- Deterministic single-origin, priority, weighted and round-robin selection;
-  exclude known-unhealthy origins when healthy alternatives exist.
-- Retries are bounded by attempt and request time budget; never retry
-  non-idempotent methods by default. No infinite retries or retry storms.
-- Log safe selection/failover evidence and count actual failover events.
-- Tests assert distribution/priority/health behavior, idempotency policy,
-  bounded retry budget and no selection of unsafe targets.
+- Added immutable multi-origin route snapshots, round robin, smooth weighted
+  round robin and priority-first routing with deterministic per-route state.
+- Added runtime health/hostname eligibility synchronization, conservative
+  health defaults, bounded one-second request-failure exclusions and
+  configuration-controlled failover attempts/time budget.
+- Failover is limited to pre-body DNS/address resolution failures or
+  bodyless idempotent requests that fail before transport connection. No
+  retry follows request transmission, response headers, or streaming.
+- The focused proxy gate passes 59/59 and the Web suite passes 10/10; API/Web
+  typechecks, lint, production builds and Prisma schema validation pass.
+- Disposable database migration/API integration, complete two-run workspace
+  gates, live API-backed dashboard verification and dashboard settings at
+  responsive widths remain unverified. See
+  [M8.4 implementation report](M8.4_LOAD_BALANCING_FAILOVER.md).
+- M8.5 cache work has not started.
 
 ### M8.5 — Cache Engine & Purge — NOT STARTED
 

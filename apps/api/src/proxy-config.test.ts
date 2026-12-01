@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
+  getProxyRouteOrigins,
   isOriginAddressAllowed,
   loadProxyConfiguration,
   normalizeProxyHostname,
@@ -138,7 +139,10 @@ test("local origins and non-loopback binds require explicit local-development se
     allowedLocalOriginAddresses: ["127.0.0.1"],
     routes: [{ ...route, originHostname: "127.0.0.1" }],
   });
-  assert.equal(localConfiguration.routes[0]?.originHostname, "127.0.0.1");
+  assert.equal(
+    getProxyRouteOrigins(localConfiguration.routes[0]!)[0]?.originHostname,
+    "127.0.0.1",
+  );
   assert.throws(
     () => parseProxyConfiguration({
       mode: "local-development",

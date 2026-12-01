@@ -113,7 +113,40 @@ function parseIpAddress(address: string): {
   }
 }
 
-const routeSchema = z.object({
+const originRouteSchema = z.object({
+  originId: z.uuid().optional(),
+  originProtocol: z.enum(["http", "https"]),
+  originHostname: z.string().trim().min(1).max(maximumHostnameLength)
+    .transform((value) => normalizeOriginHostname(value)),
+  originPort: z.number().int().min(1).max(65_535),
+  enabled: z.boolean(),
+  priority: z.number().int().min(0).max(1_000),
+  weight: z.number().int().min(1).max(1_000),
+  tlsVerification: z.boolean(),
+  connectTimeoutMs: z.number().int().min(100).max(120_000),
+  responseTimeoutMs: z.number().int().min(100).max(300_000),
+  requestTimeoutMs: z.number().int().min(100).max(120_000),
+  originBasePath: z.string().max(512)
+    .transform((value) => normalizeOriginPath(value)),
+}).strict();
+
+const routingSettingsSchema = z.object({
+  loadBalancingPolicy: z.enum([
+    "ROUND_ROBIN",
+    "WEIGHTED_ROUND_ROBIN",
+    "PRIORITY",
+  ]),
+  healthAwareRouting: z.boolean(),
+  allowDegradedOrigins: z.boolean(),
+  allowUnknownOrigins: z.boolean(),
+  staleHealthPolicy: z.enum(["EXCLUDE", "ALLOW"]),
+  healthMaxStalenessMs: z.number().int().min(30_000).max(86_400_000),
+  failoverEnabled: z.boolean(),
+  maxFailoverAttempts: z.number().int().min(1).max(5),
+  failoverTimeoutMs: z.number().int().min(250).max(120_000),
+}).strict();
+
+const legacyRouteSchema = z.object({
   hostname: z.string().trim().min(1).max(maximumHostnameLength)
     .transform((value) => normalizeProxyHostname(value)),
   originProtocol: z.enum(["http", "https"]),
@@ -127,6 +160,45 @@ const routeSchema = z.object({
     .optional()
     .default(""),
 }).strict();
+
+const multiOriginRouteSchema = z.object({
+  hostname: z.string().trim().min(1).max(maximumHostnameLength)
+    .transform((value) => normalizeProxyHostname(value)),
+  enabled: z.boolean(),
+  routing: routingSettingsSchema,
+  origins: z.array(originRouteSchema).min(1).max(50),
+}).strict().superRefine((route, context) => {
+  const originIds = new Set<string>();
+  const originKeys = new Set<string>();
+  route.origins.forEach((origin, index) => {
+    if (origin.originProtocol === "https" && !origin.tlsVerification) {
+      context.addIssue({
+        code: "custom",
+        path: ["origins", index, "tlsVerification"],
+        message: "HTTPS origins require TLS verification",
+      });
+    }
+    if (origin.originId && originIds.has(origin.originId)) {
+      context.addIssue({
+        code: "custom",
+        path: ["origins", index, "originId"],
+        message: "Origin IDs must be unique within a route",
+      });
+    }
+    if (origin.originId) originIds.add(origin.originId);
+    const originKey = `${origin.originProtocol}|${origin.originHostname}|${origin.originPort}`;
+    if (originKeys.has(originKey)) {
+      context.addIssue({
+        code: "custom",
+        path: ["origins", index],
+        message: "Duplicate origins are not allowed within a route",
+      });
+    }
+    originKeys.add(originKey);
+  });
+});
+
+const routeSchema = z.union([legacyRouteSchema, multiOriginRouteSchema]);
 
 const proxyConfigurationSchema = z.object({
   mode: z.enum(["local-development", "production"]),
@@ -221,33 +293,84 @@ const proxyConfigurationSchema = z.object({
     }
     seenHostnames.add(route.hostname);
 
-    const originAddress = parseIpAddress(route.originHostname);
-    if (
-      originAddress &&
-      !isOriginAddressAllowed(
-        originAddress.normalized,
-        configuration.mode,
-        localAddresses,
-      )
-    ) {
-      context.addIssue({
-        code: "custom",
-        path: ["routes", index, "originHostname"],
-        message: "Origin address is not allowed by the proxy network policy",
-      });
-    }
-    if (isMetadataHostname(route.originHostname)) {
-      context.addIssue({
-        code: "custom",
-        path: ["routes", index, "originHostname"],
-        message: "Metadata hostnames are not allowed as origins",
-      });
+    for (const [originIndex, origin] of getProxyRouteOrigins(route).entries()) {
+      const originAddress = parseIpAddress(origin.originHostname);
+      if (
+        originAddress &&
+        !isOriginAddressAllowed(
+          originAddress.normalized,
+          configuration.mode,
+          localAddresses,
+        )
+      ) {
+        context.addIssue({
+          code: "custom",
+          path: ["routes", index, "origins", originIndex, "originHostname"],
+          message: "Origin address is not allowed by the proxy network policy",
+        });
+      }
+      if (isMetadataHostname(origin.originHostname)) {
+        context.addIssue({
+          code: "custom",
+          path: ["routes", index, "origins", originIndex, "originHostname"],
+          message: "Metadata hostnames are not allowed as origins",
+        });
+      }
     }
   }
 });
 
+export type ProxyOriginRouteConfiguration = z.infer<typeof originRouteSchema>;
 export type ProxyRouteConfiguration = z.infer<typeof routeSchema>;
 export type ProxyConfiguration = z.infer<typeof proxyConfigurationSchema>;
+
+export interface ProxyRouteRoutingSettings {
+  readonly loadBalancingPolicy: "ROUND_ROBIN" | "WEIGHTED_ROUND_ROBIN" | "PRIORITY";
+  readonly healthAwareRouting: boolean;
+  readonly allowDegradedOrigins: boolean;
+  readonly allowUnknownOrigins: boolean;
+  readonly staleHealthPolicy: "EXCLUDE" | "ALLOW";
+  readonly healthMaxStalenessMs: number;
+  readonly failoverEnabled: boolean;
+  readonly maxFailoverAttempts: number;
+  readonly failoverTimeoutMs: number;
+}
+
+export function getProxyRouteOrigins(
+  route: ProxyRouteConfiguration,
+): readonly ProxyOriginRouteConfiguration[] {
+  if ("origins" in route) return route.origins;
+  return [{
+    originProtocol: route.originProtocol,
+    originHostname: route.originHostname,
+    originPort: route.originPort,
+    enabled: route.enabled,
+    priority: 0,
+    weight: 1,
+    tlsVerification: true,
+    connectTimeoutMs: Math.min(route.requestTimeoutMs, 5_000),
+    responseTimeoutMs: route.requestTimeoutMs,
+    requestTimeoutMs: route.requestTimeoutMs,
+    originBasePath: route.originBasePath,
+  }];
+}
+
+export function getProxyRouteRoutingSettings(
+  route: ProxyRouteConfiguration,
+): ProxyRouteRoutingSettings {
+  if ("routing" in route) return route.routing;
+  return {
+    loadBalancingPolicy: "ROUND_ROBIN",
+    healthAwareRouting: false,
+    allowDegradedOrigins: false,
+    allowUnknownOrigins: false,
+    staleHealthPolicy: "EXCLUDE",
+    healthMaxStalenessMs: 900_000,
+    failoverEnabled: false,
+    maxFailoverAttempts: 1,
+    failoverTimeoutMs: route.requestTimeoutMs,
+  };
+}
 
 function isMetadataHostname(hostname: string): boolean {
   return new Set([
@@ -349,16 +472,17 @@ export async function validateResolvedOriginAddresses(
   configuration: ProxyConfiguration,
   route: ProxyRouteConfiguration,
   resolver: OriginAddressResolver,
+  selectedOrigin: ProxyOriginRouteConfiguration = getProxyRouteOrigins(route)[0]!,
 ): Promise<readonly ResolvedOriginAddress[]> {
   const allowedLocalAddresses = new Set(
     configuration.allowedLocalOriginAddresses,
   );
   let addresses: readonly ResolvedOriginAddress[];
-  const family = isIP(route.originHostname);
+  const family = isIP(selectedOrigin.originHostname);
   try {
     addresses = family === 4 || family === 6
-      ? [{ address: route.originHostname, family }]
-      : await resolver(route.originHostname);
+      ? [{ address: selectedOrigin.originHostname, family }]
+      : await resolver(selectedOrigin.originHostname);
   } catch {
     throw new ProxyConfigurationError("Origin hostname resolution failed");
   }

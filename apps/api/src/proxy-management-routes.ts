@@ -9,6 +9,8 @@ import {
 } from "./authorization.js";
 import { createRateLimit, recordAudit, sendApiError } from "./common.js";
 import {
+  getProxyRouteOrigins,
+  getProxyRouteRoutingSettings,
   normalizeOriginHostname,
   normalizeProxyHostname,
   parseProxyConfiguration,
@@ -17,6 +19,7 @@ import {
   ProxyConfigurationError,
 } from "./proxy-config.js";
 import { isOriginHealthPortSupported } from "./proxy-origin-health.js";
+import { configurationHash } from "./canonical-json.js";
 
 const appParamsSchema = z.object({ id: z.uuid() });
 const hostnameParamsSchema = z.object({ id: z.uuid(), hostnameId: z.uuid() });
@@ -38,6 +41,19 @@ const applicationUpdateSchema = z.object({
     .optional(),
   description: z.string().trim().max(500).nullable().optional(),
   projectId: z.uuid().nullable().optional(),
+  loadBalancingPolicy: z.enum([
+    "ROUND_ROBIN",
+    "WEIGHTED_ROUND_ROBIN",
+    "PRIORITY",
+  ]).optional(),
+  healthAwareRouting: z.boolean().optional(),
+  allowDegradedOrigins: z.boolean().optional(),
+  allowUnknownOrigins: z.boolean().optional(),
+  staleHealthPolicy: z.enum(["EXCLUDE", "ALLOW"]).optional(),
+  healthMaxStalenessMs: z.number().int().min(30_000).max(86_400_000).optional(),
+  failoverEnabled: z.boolean().optional(),
+  maxFailoverAttempts: z.number().int().min(1).max(5).optional(),
+  failoverTimeoutMs: z.number().int().min(250).max(120_000).optional(),
 }).refine((value) => Object.keys(value).length > 0, "At least one field is required");
 
 const hostnameCreateSchema = z.object({
@@ -332,14 +348,83 @@ export async function registerProxyManagementRoutes(
               origins: { where: { removedAt: null } },
             },
           },
-          activeConfigurationVersion: { select: { id: true, version: true, snapshotHash: true } },
+          activeConfigurationVersion: {
+            select: {
+              id: true,
+              version: true,
+              snapshotHash: true,
+              snapshotJson: true,
+            },
+          },
           synchronization: true,
         },
       });
       if (!application) return sendApiError(reply, request.id, 404, "not_found", "Proxy application not found");
       const member = await requireOrganizationMember(request, reply, application.organizationId);
       if (!member) return;
-      return reply.send({ application });
+      let activeRoutingSettings: {
+        readonly loadBalancingPolicy: string;
+        readonly healthAwareRouting: boolean;
+        readonly allowDegradedOrigins: boolean;
+        readonly allowUnknownOrigins: boolean;
+        readonly staleHealthPolicy: string;
+        readonly healthMaxStalenessMs: number;
+        readonly failoverEnabled: boolean;
+        readonly maxFailoverAttempts: number;
+        readonly failoverTimeoutMs: number;
+        readonly originIds: readonly string[];
+        readonly originKeys: readonly string[];
+        readonly hostnames: readonly string[];
+      } | null = null;
+      const activeVersion = application.activeConfigurationVersion;
+      if (activeVersion) {
+        if (configurationHash(activeVersion.snapshotJson) !== activeVersion.snapshotHash) {
+          throw new Error("Active proxy configuration snapshot hash does not match");
+        }
+        const activeConfiguration = parseProxyConfiguration(activeVersion.snapshotJson);
+        const activeRouting = getProxyRouteRoutingSettings(
+          activeConfiguration.routes[0]!,
+        );
+        if (
+          activeConfiguration.routes.some((route) =>
+            JSON.stringify(getProxyRouteRoutingSettings(route)) !==
+              JSON.stringify(activeRouting),
+          )
+        ) {
+          throw new Error("Active proxy routing settings are inconsistent");
+        }
+        activeRoutingSettings = {
+          ...activeRouting,
+          originIds: [...new Set(
+            activeConfiguration.routes.flatMap((route) =>
+              getProxyRouteOrigins(route)
+                .flatMap((origin) => origin.originId ? [origin.originId] : []),
+            ),
+          )],
+          originKeys: [...new Set(
+            activeConfiguration.routes.flatMap((route) =>
+              getProxyRouteOrigins(route).map((origin) =>
+                origin.originId ??
+                `${origin.originProtocol}|${origin.originHostname}|${origin.originPort}|${origin.originBasePath}`,
+              ),
+            ),
+          )],
+          hostnames: activeConfiguration.routes.map((route) => route.hostname),
+        };
+      }
+      return reply.send({
+        application: {
+          ...application,
+          activeConfigurationVersion: activeVersion
+            ? {
+              id: activeVersion.id,
+              version: activeVersion.version,
+              snapshotHash: activeVersion.snapshotHash,
+            }
+            : null,
+        },
+        activeRoutingSettings,
+      });
     },
   );
 
@@ -383,6 +468,15 @@ export async function registerProxyManagementRoutes(
               ...(request.body.slug !== undefined ? { slug: request.body.slug } : {}),
               ...(request.body.description !== undefined ? { description: request.body.description } : {}),
               ...(request.body.projectId !== undefined ? { projectId: request.body.projectId } : {}),
+              ...(request.body.loadBalancingPolicy !== undefined ? { loadBalancingPolicy: request.body.loadBalancingPolicy } : {}),
+              ...(request.body.healthAwareRouting !== undefined ? { healthAwareRouting: request.body.healthAwareRouting } : {}),
+              ...(request.body.allowDegradedOrigins !== undefined ? { allowDegradedOrigins: request.body.allowDegradedOrigins } : {}),
+              ...(request.body.allowUnknownOrigins !== undefined ? { allowUnknownOrigins: request.body.allowUnknownOrigins } : {}),
+              ...(request.body.staleHealthPolicy !== undefined ? { staleHealthPolicy: request.body.staleHealthPolicy } : {}),
+              ...(request.body.healthMaxStalenessMs !== undefined ? { healthMaxStalenessMs: request.body.healthMaxStalenessMs } : {}),
+              ...(request.body.failoverEnabled !== undefined ? { failoverEnabled: request.body.failoverEnabled } : {}),
+              ...(request.body.maxFailoverAttempts !== undefined ? { maxFailoverAttempts: request.body.maxFailoverAttempts } : {}),
+              ...(request.body.failoverTimeoutMs !== undefined ? { failoverTimeoutMs: request.body.failoverTimeoutMs } : {}),
             },
           });
           await recordAudit(transaction, {

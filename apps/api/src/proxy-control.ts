@@ -4,6 +4,7 @@ import {
   parseProxyConfiguration,
   systemOriginAddressResolver,
   validateResolvedOriginAddresses,
+  getProxyRouteOrigins,
   type OriginAddressResolver,
   type ProxyConfiguration,
 } from "./proxy-config.js";
@@ -76,21 +77,19 @@ export async function generateProxyApplicationConfiguration(
   if (origins.length === 0) {
     throw new ProxyControlError("no_usable_origin", "The application has no enabled origin");
   }
-  if (origins.length > 1) {
+  if (origins.length > 50) {
     throw new ProxyControlError(
-      "unsupported_multiple_origins",
-      "Only one origin per proxy application is supported by the current runtime",
+      "too_many_origins",
+      "A proxy application cannot configure more than 50 enabled origins",
     );
   }
-  const origin = origins[0];
-  if (!origin) {
-    throw new ProxyControlError("no_usable_origin", "The application has no enabled origin");
-  }
-  if (!secretReferenceIsValid(origin.secretReference)) {
-    throw new ProxyControlError("invalid_secret_reference", "Origin secret reference is invalid");
-  }
-  if (origin.protocol === "HTTPS" && !origin.tlsVerification) {
-    throw new ProxyControlError("tls_verification_disabled", "HTTPS origins require TLS verification");
+  for (const origin of origins) {
+    if (!secretReferenceIsValid(origin.secretReference)) {
+      throw new ProxyControlError("invalid_secret_reference", "Origin secret reference is invalid");
+    }
+    if (origin.protocol === "HTTPS" && !origin.tlsVerification) {
+      throw new ProxyControlError("tls_verification_disabled", "HTTPS origins require TLS verification");
+    }
   }
 
   let configuration: ProxyConfiguration;
@@ -106,12 +105,32 @@ export async function generateProxyApplicationConfiguration(
       gracefulShutdownTimeoutMs: 5_000,
       routes: hostnames.map((hostname) => ({
         hostname: hostname.hostname,
-        originProtocol: origin.protocol.toLowerCase(),
-        originHostname: origin.originHostname,
-        originPort: origin.originPort,
         enabled: true,
-        requestTimeoutMs: origin.requestTimeoutMs,
-        originBasePath: origin.originBasePath,
+        routing: {
+          loadBalancingPolicy: application.loadBalancingPolicy,
+          healthAwareRouting: application.healthAwareRouting,
+          allowDegradedOrigins: application.allowDegradedOrigins,
+          allowUnknownOrigins: application.allowUnknownOrigins,
+          staleHealthPolicy: application.staleHealthPolicy,
+          healthMaxStalenessMs: application.healthMaxStalenessMs,
+          failoverEnabled: application.failoverEnabled,
+          maxFailoverAttempts: application.maxFailoverAttempts,
+          failoverTimeoutMs: application.failoverTimeoutMs,
+        },
+        origins: origins.map((origin) => ({
+          originId: origin.id,
+          originProtocol: origin.protocol.toLowerCase(),
+          originHostname: origin.originHostname,
+          originPort: origin.originPort,
+          enabled: true,
+          priority: origin.priority,
+          weight: origin.weight,
+          tlsVerification: origin.tlsVerification,
+          connectTimeoutMs: origin.connectTimeoutMs,
+          responseTimeoutMs: origin.responseTimeoutMs,
+          requestTimeoutMs: origin.requestTimeoutMs,
+          originBasePath: origin.originBasePath,
+        })),
       })),
     });
   } catch (error) {
@@ -120,13 +139,15 @@ export async function generateProxyApplicationConfiguration(
   }
 
   for (const route of configuration.routes) {
-    try {
-      await validateResolvedOriginAddresses(configuration, route, resolver);
-    } catch (error) {
-      const message = error instanceof ProxyConfigurationError
-        ? error.message
-        : "Origin address validation failed";
-      throw new ProxyControlError("invalid_origin", message);
+    for (const origin of getProxyRouteOrigins(route)) {
+      try {
+        await validateResolvedOriginAddresses(configuration, route, resolver, origin);
+      } catch (error) {
+        const message = error instanceof ProxyConfigurationError
+          ? error.message
+          : "Origin address validation failed";
+        throw new ProxyControlError("invalid_origin", message);
+      }
     }
   }
 

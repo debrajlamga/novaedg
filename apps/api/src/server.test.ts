@@ -3153,7 +3153,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         enabled: true,
       },
     });
-    await prisma.proxyOrigin.create({
+    const versionOrigin = await prisma.proxyOrigin.create({
       data: {
         organizationId: organization.id,
         proxyApplicationId: application.id,
@@ -3246,6 +3246,36 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         .synchronization.status,
       "PENDING",
     );
+    const applicationDetail = await app.inject({
+      method: "GET",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(applicationDetail.statusCode, 200, applicationDetail.body);
+    const detail = applicationDetail.json<{
+      application: {
+        activeConfigurationVersion: {
+          version: number;
+          snapshotHash: string;
+        };
+        activeRoutingSettings?: unknown;
+      };
+      activeRoutingSettings: {
+        loadBalancingPolicy: string;
+        healthAwareRouting: boolean;
+        failoverEnabled: boolean;
+        originIds: string[];
+        hostnames: string[];
+      } | null;
+    }>();
+    assert.equal(detail.application.activeConfigurationVersion.version, firstVersion.version);
+    assert.equal(detail.application.activeConfigurationVersion.snapshotHash, firstVersion.snapshotHash);
+    assert.equal("snapshotJson" in detail.application.activeConfigurationVersion, false);
+    assert.equal(detail.activeRoutingSettings?.loadBalancingPolicy, "ROUND_ROBIN");
+    assert.equal(detail.activeRoutingSettings?.healthAwareRouting, true);
+    assert.equal(detail.activeRoutingSettings?.failoverEnabled, true);
+    assert.deepEqual(detail.activeRoutingSettings?.originIds, [versionOrigin.id]);
+    assert.deepEqual(detail.activeRoutingSettings?.hostnames, ["versioned.example.test"]);
     const retryResponse = await app.inject({
       method: "POST",
       url: `/api/v1/proxy-applications/${application.id}/config/synchronization/retry`,
@@ -3513,17 +3543,40 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         name: "Dashboard Proxy Edited",
         slug: "dashboard-proxy-edited",
         description: "Updated through the M8.2.6 dashboard edit API",
+        loadBalancingPolicy: "WEIGHTED_ROUND_ROBIN",
+        healthAwareRouting: false,
+        failoverEnabled: true,
+        maxFailoverAttempts: 2,
       },
     });
     assert.equal(applicationEdit.statusCode, 200, applicationEdit.body);
-    assert.equal(applicationEdit.json<{ application: { name: string; slug: string } }>()
-      .application.name, "Dashboard Proxy Edited");
+    const updatedApplication = applicationEdit.json<{
+      application: {
+        name: string;
+        slug: string;
+        loadBalancingPolicy: string;
+        healthAwareRouting: boolean;
+        maxFailoverAttempts: number;
+      };
+    }>().application;
+    assert.equal(updatedApplication.name, "Dashboard Proxy Edited");
+    assert.equal(updatedApplication.slug, "dashboard-proxy-edited");
+    assert.equal(updatedApplication.loadBalancingPolicy, "WEIGHTED_ROUND_ROBIN");
+    assert.equal(updatedApplication.healthAwareRouting, false);
+    assert.equal(updatedApplication.maxFailoverAttempts, 2);
+    const invalidRoutingSettings = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/proxy-applications/${application.id}`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { maxFailoverAttempts: 6 },
+    });
+    assert.equal(invalidRoutingSettings.statusCode, 400);
 
     const viewerApplicationEdit = await app.inject({
       method: "PATCH",
       url: `/api/v1/proxy-applications/${application.id}`,
       headers: { origin, cookie: viewerCookie },
-      payload: { name: "Forbidden Application Edit" },
+      payload: { name: "Forbidden Application Edit", failoverEnabled: false },
     });
     assert.equal(viewerApplicationEdit.statusCode, 403);
     const outsiderApplicationEdit = await app.inject({
@@ -3695,9 +3748,18 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         responseTimeoutMs: 45000,
         requestTimeoutMs: 70000,
         originBasePath: "/updated",
+        priority: 12,
+        weight: 250,
+        enabled: false,
       },
     });
     assert.equal(originEdit.statusCode, 200, originEdit.body);
+    assert.deepEqual(
+      ((originEdit.json<{
+        origin: { priority: number; weight: number; enabled: boolean };
+      }>()).origin),
+      { priority: 12, weight: 250, enabled: false },
+    );
     const invalidPrivateOriginEdit = await app.inject({
       method: "PATCH",
       url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,

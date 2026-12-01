@@ -108,18 +108,51 @@ interface Synchronization {
   readonly errorCode: string | null;
 }
 
+interface ActiveRoutingSettings {
+  readonly loadBalancingPolicy: "ROUND_ROBIN" | "WEIGHTED_ROUND_ROBIN" | "PRIORITY";
+  readonly healthAwareRouting: boolean;
+  readonly allowDegradedOrigins: boolean;
+  readonly allowUnknownOrigins: boolean;
+  readonly staleHealthPolicy: "EXCLUDE" | "ALLOW";
+  readonly healthMaxStalenessMs: number;
+  readonly failoverEnabled: boolean;
+  readonly maxFailoverAttempts: number;
+  readonly failoverTimeoutMs: number;
+  readonly originIds: readonly string[];
+  readonly originKeys: readonly string[];
+  readonly hostnames: readonly string[];
+}
+
 interface ConfigurationPreview {
   readonly configuration: {
     readonly mode: string;
     readonly listen: { readonly host: string; readonly port: number };
-    readonly routes: readonly {
-      readonly hostname: string;
-      readonly originProtocol: "http" | "https";
-      readonly originHostname: string;
-      readonly originPort: number;
-      readonly requestTimeoutMs: number;
-      readonly originBasePath: string;
-    }[];
+    readonly routes: readonly (
+      | {
+        readonly hostname: string;
+        readonly enabled: boolean;
+        readonly routing: Pick<ActiveRoutingSettings, "loadBalancingPolicy">;
+        readonly origins: readonly {
+          readonly originId?: string;
+          readonly originProtocol: "http" | "https";
+          readonly originHostname: string;
+          readonly originPort: number;
+          readonly priority: number;
+          readonly weight: number;
+          readonly requestTimeoutMs: number;
+          readonly originBasePath: string;
+        }[];
+      }
+      | {
+        readonly hostname: string;
+        readonly enabled: boolean;
+        readonly originProtocol: "http" | "https";
+        readonly originHostname: string;
+        readonly originPort: number;
+        readonly requestTimeoutMs: number;
+        readonly originBasePath: string;
+      }
+    )[];
   };
   readonly snapshotHash: string;
   readonly valid: boolean;
@@ -165,6 +198,20 @@ export function ProxyApplicationDetails({
     readonly slug: string;
     readonly description: string | null;
     readonly status: "DRAFT" | "ACTIVE" | "DISABLED" | "ARCHIVED";
+    readonly loadBalancingPolicy: "ROUND_ROBIN" | "WEIGHTED_ROUND_ROBIN" | "PRIORITY";
+    readonly healthAwareRouting: boolean;
+    readonly allowDegradedOrigins: boolean;
+    readonly allowUnknownOrigins: boolean;
+    readonly staleHealthPolicy: "EXCLUDE" | "ALLOW";
+    readonly healthMaxStalenessMs: number;
+    readonly failoverEnabled: boolean;
+    readonly maxFailoverAttempts: number;
+    readonly failoverTimeoutMs: number;
+    readonly activeConfigurationVersion: {
+      readonly id: string;
+      readonly version: number;
+      readonly snapshotHash: string;
+    } | null;
     readonly organizationId: string;
     readonly projectId: string | null;
     readonly createdAt: string;
@@ -179,6 +226,7 @@ export function ProxyApplicationDetails({
   const [healthHistoryCursor, setHealthHistoryCursor] = useState<string | null>(null);
   const [healthHistoryLoading, setHealthHistoryLoading] = useState(false);
   const [synchronization, setSynchronization] = useState<Synchronization | null>(null);
+  const [activeRoutingSettings, setActiveRoutingSettings] = useState<ActiveRoutingSettings | null>(null);
   const [preview, setPreview] = useState<ConfigurationPreview | null>(null);
   const [versions, setVersions] = useState<readonly ConfigurationVersion[]>([]);
   const [history, setHistory] = useState<readonly ActivationHistory[]>([]);
@@ -190,6 +238,8 @@ export function ProxyApplicationDetails({
   const [originHostname, setOriginHostname] = useState("");
   const [originPort, setOriginPort] = useState("443");
   const [originProtocol, setOriginProtocol] = useState<"HTTP" | "HTTPS">("HTTPS");
+  const [originPriority, setOriginPriority] = useState("100");
+  const [originWeight, setOriginWeight] = useState("100");
   const [tlsVerification, setTlsVerification] = useState(true);
   const [requestTimeoutMs, setRequestTimeoutMs] = useState("60000");
   const [originBasePath, setOriginBasePath] = useState("");
@@ -198,6 +248,15 @@ export function ProxyApplicationDetails({
   const [applicationName, setApplicationName] = useState("");
   const [applicationSlug, setApplicationSlug] = useState("");
   const [applicationDescription, setApplicationDescription] = useState("");
+  const [loadBalancingPolicy, setLoadBalancingPolicy] = useState<ActiveRoutingSettings["loadBalancingPolicy"]>("ROUND_ROBIN");
+  const [healthAwareRouting, setHealthAwareRouting] = useState(true);
+  const [allowDegradedOrigins, setAllowDegradedOrigins] = useState(false);
+  const [allowUnknownOrigins, setAllowUnknownOrigins] = useState(false);
+  const [staleHealthPolicy, setStaleHealthPolicy] = useState<"EXCLUDE" | "ALLOW">("EXCLUDE");
+  const [healthMaxStalenessMs, setHealthMaxStalenessMs] = useState("900000");
+  const [failoverEnabled, setFailoverEnabled] = useState(true);
+  const [maxFailoverAttempts, setMaxFailoverAttempts] = useState("3");
+  const [failoverTimeoutMs, setFailoverTimeoutMs] = useState("10000");
   const [editingHostnameId, setEditingHostnameId] = useState("");
   const [editingHostname, setEditingHostname] = useState("");
   const [editingHostnameEnabled, setEditingHostnameEnabled] = useState(false);
@@ -211,6 +270,67 @@ export function ProxyApplicationDetails({
   const [editingRequestTimeout, setEditingRequestTimeout] = useState("60000");
   const [editingOriginBasePath, setEditingOriginBasePath] = useState("");
   const [editingSecretReference, setEditingSecretReference] = useState("");
+  const [editingOriginPriority, setEditingOriginPriority] = useState("100");
+  const [editingOriginWeight, setEditingOriginWeight] = useState("100");
+  const [editingOriginEnabled, setEditingOriginEnabled] = useState(true);
+  const activeVersionAcknowledged = Boolean(
+    application?.activeConfigurationVersion &&
+    synchronization?.status === "SYNCHRONIZED" &&
+    synchronization.runtimeHealth === "SYNCHRONIZED" &&
+    synchronization.runtime.version === application.activeConfigurationVersion.version &&
+    synchronization.runtime.hash === application.activeConfigurationVersion.snapshotHash &&
+    synchronization.desiredManifestHash !== null &&
+    synchronization.desiredManifestHash === synchronization.runtimeManifestHash,
+  );
+
+  function originTrafficEligibility(origin: ProxyOrigin): string {
+    if (!application || application.status !== "ACTIVE") return "Application inactive";
+    if (!activeRoutingSettings || !application.activeConfigurationVersion) {
+      return "No active configuration";
+    }
+    if (
+      !activeVersionAcknowledged
+    ) {
+      return "Runtime not acknowledged";
+    }
+    const originKey = `${origin.protocol.toLowerCase()}|${origin.originHostname}|${origin.originPort}|${origin.originBasePath}`;
+    if (
+      !activeRoutingSettings.originIds.includes(origin.id) &&
+      !activeRoutingSettings.originKeys.includes(originKey)
+    ) {
+      return "Not in active version";
+    }
+    const hasEligibleHostname = hostnames.some((hostname) =>
+      activeRoutingSettings.hostnames.includes(hostname.hostname) &&
+      hostname.status === "ENABLED" &&
+      hostname.verificationStatus === "VERIFIED" &&
+      hostname.enabled,
+    );
+    if (!hasEligibleHostname) return "No verified active hostname";
+    if (!origin.enabled) return "Disabled";
+    if (!activeRoutingSettings.healthAwareRouting) return "Eligible";
+    if (!origin.monitoringEnabled) return "Monitoring off";
+    if (origin.healthStatus === "DISABLED" || origin.healthStatus === "UNHEALTHY") {
+      return origin.healthStatus;
+    }
+    if (origin.healthStatus === "UNKNOWN") {
+      return activeRoutingSettings.allowUnknownOrigins
+        ? "Eligible (unknown allowed)"
+        : "Unknown health";
+    }
+    const checkedAt = origin.lastCheckAt ? Date.parse(origin.lastCheckAt) : Number.NaN;
+    const ageMs = Date.now() - checkedAt;
+    const healthIsStale = !Number.isFinite(ageMs) ||
+      ageMs < 0 ||
+      ageMs > activeRoutingSettings.healthMaxStalenessMs;
+    if (healthIsStale && activeRoutingSettings.staleHealthPolicy === "EXCLUDE") {
+      return "Health stale";
+    }
+    if (origin.healthStatus === "DEGRADED" && !activeRoutingSettings.allowDegradedOrigins) {
+      return "Degraded";
+    }
+    return "Eligible";
+  }
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -218,7 +338,10 @@ export function ProxyApplicationDetails({
     try {
       const [applicationResult, hostnameResult, originResult, syncResult, versionResult, historyResult, healthSummaryResult, healthOriginsResult] =
         await Promise.all([
-          apiRequest<{ application: typeof application }>(`/proxy-applications/${applicationId}`),
+          apiRequest<{
+            application: typeof application;
+            activeRoutingSettings: ActiveRoutingSettings | null;
+          }>(`/proxy-applications/${applicationId}`),
           apiRequest<{ hostnames: ProxyHostname[] }>(`/proxy-applications/${applicationId}/hostnames`),
           apiRequest<{ origins: ProxyOrigin[] }>(`/proxy-applications/${applicationId}/origins`),
           apiRequest<{ synchronization: Synchronization }>(`/proxy-applications/${applicationId}/config/synchronization`),
@@ -228,9 +351,19 @@ export function ProxyApplicationDetails({
           apiRequest<{ origins: ProxyOrigin[] }>(`/proxy-applications/${applicationId}/origins/health?limit=50`),
         ]);
       setApplication(applicationResult.application);
+      setActiveRoutingSettings(applicationResult.activeRoutingSettings);
       setApplicationName(applicationResult.application?.name ?? "");
       setApplicationSlug(applicationResult.application?.slug ?? "");
       setApplicationDescription(applicationResult.application?.description ?? "");
+      setLoadBalancingPolicy(applicationResult.application?.loadBalancingPolicy ?? "ROUND_ROBIN");
+      setHealthAwareRouting(applicationResult.application?.healthAwareRouting ?? true);
+      setAllowDegradedOrigins(applicationResult.application?.allowDegradedOrigins ?? false);
+      setAllowUnknownOrigins(applicationResult.application?.allowUnknownOrigins ?? false);
+      setStaleHealthPolicy(applicationResult.application?.staleHealthPolicy ?? "EXCLUDE");
+      setHealthMaxStalenessMs(String(applicationResult.application?.healthMaxStalenessMs ?? 900000));
+      setFailoverEnabled(applicationResult.application?.failoverEnabled ?? true);
+      setMaxFailoverAttempts(String(applicationResult.application?.maxFailoverAttempts ?? 3));
+      setFailoverTimeoutMs(String(applicationResult.application?.failoverTimeoutMs ?? 10000));
       setHostnames(hostnameResult.hostnames);
       setOrigins(originResult.origins);
       setHealthSummary(healthSummaryResult.summary);
@@ -269,22 +402,57 @@ export function ProxyApplicationDetails({
   }, [applicationId, synchronization?.status]);
 
   function cancelApplicationEdit() {
-    if (application && proxyApplicationHasUnsavedChanges(
-      application,
-      {
-        name: applicationName,
-        slug: applicationSlug,
-        description: applicationDescription,
-      },
-    ) && !window.confirm("Discard unsaved application changes?")) return;
+    const routingSettingsChanged = application !== null && (
+      application.loadBalancingPolicy !== loadBalancingPolicy ||
+      application.healthAwareRouting !== healthAwareRouting ||
+      application.allowDegradedOrigins !== allowDegradedOrigins ||
+      application.allowUnknownOrigins !== allowUnknownOrigins ||
+      application.staleHealthPolicy !== staleHealthPolicy ||
+      application.healthMaxStalenessMs !== Number(healthMaxStalenessMs) ||
+      application.failoverEnabled !== failoverEnabled ||
+      application.maxFailoverAttempts !== Number(maxFailoverAttempts) ||
+      application.failoverTimeoutMs !== Number(failoverTimeoutMs)
+    );
+    if (
+      application &&
+      (routingSettingsChanged || proxyApplicationHasUnsavedChanges(
+        application,
+        {
+          name: applicationName,
+          slug: applicationSlug,
+          description: applicationDescription,
+        },
+      )) &&
+      !window.confirm("Discard unsaved application changes?")
+    ) return;
     setApplicationName(application?.name ?? "");
     setApplicationSlug(application?.slug ?? "");
     setApplicationDescription(application?.description ?? "");
+    setLoadBalancingPolicy(application?.loadBalancingPolicy ?? "ROUND_ROBIN");
+    setHealthAwareRouting(application?.healthAwareRouting ?? true);
+    setAllowDegradedOrigins(application?.allowDegradedOrigins ?? false);
+    setAllowUnknownOrigins(application?.allowUnknownOrigins ?? false);
+    setStaleHealthPolicy(application?.staleHealthPolicy ?? "EXCLUDE");
+    setHealthMaxStalenessMs(String(application?.healthMaxStalenessMs ?? 900000));
+    setFailoverEnabled(application?.failoverEnabled ?? true);
+    setMaxFailoverAttempts(String(application?.maxFailoverAttempts ?? 3));
+    setFailoverTimeoutMs(String(application?.failoverTimeoutMs ?? 10000));
     setEditingApplication(false);
   }
 
   async function saveApplication(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const stalenessMs = Number(healthMaxStalenessMs);
+    const attemptLimit = Number(maxFailoverAttempts);
+    const timeoutBudgetMs = Number(failoverTimeoutMs);
+    if (
+      !Number.isInteger(stalenessMs) || stalenessMs < 30_000 || stalenessMs > 86_400_000 ||
+      !Number.isInteger(attemptLimit) || attemptLimit < 1 || attemptLimit > 5 ||
+      !Number.isInteger(timeoutBudgetMs) || timeoutBudgetMs < 250 || timeoutBudgetMs > 120_000
+    ) {
+      setError("Check health staleness, maximum attempts, and failover timeout limits.");
+      return;
+    }
     setSubmitting("application");
     setError("");
     setNotice("");
@@ -295,10 +463,19 @@ export function ProxyApplicationDetails({
           name: applicationName,
           slug: applicationSlug,
           description: applicationDescription || null,
+          loadBalancingPolicy,
+          healthAwareRouting,
+          allowDegradedOrigins,
+          allowUnknownOrigins,
+          staleHealthPolicy,
+          healthMaxStalenessMs: stalenessMs,
+          failoverEnabled,
+          maxFailoverAttempts: attemptLimit,
+          failoverTimeoutMs: timeoutBudgetMs,
         }),
       );
       setEditingApplication(false);
-      setNotice("Application settings saved. Runtime state has not changed.");
+      setNotice("Desired routing settings saved. Preview, create, and activate a configuration version to apply them.");
       await loadData();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not update the proxy application.");
@@ -380,6 +557,15 @@ export function ProxyApplicationDetails({
 
   async function submitOrigin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    const priority = Number(originPriority);
+    const weight = Number(originWeight);
+    if (
+      !Number.isInteger(priority) || priority < 0 || priority > 1000 ||
+      !Number.isInteger(weight) || weight < 1 || weight > 1000
+    ) {
+      setError("Priority must be 0–1000 and weight must be 1–1000.");
+      return;
+    }
     setSubmitting("origin");
     setError("");
     setNotice("");
@@ -390,8 +576,8 @@ export function ProxyApplicationDetails({
           originHostname,
           originPort: Number(originPort),
           protocol: originProtocol,
-          priority: 100,
-          weight: 100,
+          priority,
+          weight,
           enabled: true,
           tlsVerification,
           requestTimeoutMs: Number(requestTimeoutMs),
@@ -401,6 +587,8 @@ export function ProxyApplicationDetails({
       );
       setOriginHostname("");
       setOriginPort("443");
+      setOriginPriority("100");
+      setOriginWeight("100");
       setRequestTimeoutMs("60000");
       setOriginBasePath("");
       setSecretReference("");
@@ -516,6 +704,9 @@ export function ProxyApplicationDetails({
     setEditingOriginHostname(origin.originHostname);
     setEditingOriginPort(String(origin.originPort));
     setEditingOriginProtocol(origin.protocol);
+    setEditingOriginPriority(String(origin.priority));
+    setEditingOriginWeight(String(origin.weight));
+    setEditingOriginEnabled(origin.enabled);
     setEditingTlsVerification(origin.tlsVerification);
     setEditingConnectTimeout(String(origin.connectTimeoutMs));
     setEditingResponseTimeout(String(origin.responseTimeoutMs));
@@ -530,6 +721,9 @@ export function ProxyApplicationDetails({
     setEditingOriginHostname("");
     setEditingOriginPort("443");
     setEditingOriginProtocol("HTTPS");
+    setEditingOriginPriority("100");
+    setEditingOriginWeight("100");
+    setEditingOriginEnabled(true);
     setEditingTlsVerification(true);
     setEditingConnectTimeout("5000");
     setEditingResponseTimeout("30000");
@@ -544,6 +738,15 @@ export function ProxyApplicationDetails({
       setError("HTTPS origins require TLS verification.");
       return;
     }
+    const priority = Number(editingOriginPriority);
+    const weight = Number(editingOriginWeight);
+    if (
+      !Number.isInteger(priority) || priority < 0 || priority > 1000 ||
+      !Number.isInteger(weight) || weight < 1 || weight > 1000
+    ) {
+      setError("Priority must be 0–1000 and weight must be 1–1000.");
+      return;
+    }
     setSubmitting(origin.id);
     setError("");
     setNotice("");
@@ -554,9 +757,9 @@ export function ProxyApplicationDetails({
           originHostname: editingOriginHostname,
           originPort: Number(editingOriginPort),
           protocol: editingOriginProtocol,
-          priority: origin.priority,
-          weight: origin.weight,
-          enabled: origin.enabled,
+          priority,
+          weight,
+          enabled: editingOriginEnabled,
           tlsVerification: editingTlsVerification,
           connectTimeoutMs: Number(editingConnectTimeout),
           responseTimeoutMs: Number(editingResponseTimeout),
@@ -668,6 +871,13 @@ export function ProxyApplicationDetails({
     synchronization?.runtime.version,
     synchronization?.desired?.hash,
     synchronization?.runtime.hash,
+  ) || Boolean(
+    synchronization &&
+    (
+      synchronization.runtimeHealth !== "SYNCHRONIZED" ||
+      synchronization.desiredManifestHash === null ||
+      synchronization.desiredManifestHash !== synchronization.runtimeManifestHash
+    ),
   );
 
   return (
@@ -733,17 +943,16 @@ export function ProxyApplicationDetails({
         )}
       </section>
 
-      {canManage && (
-        <section className="dashboard-card">
-          <div className="dashboard-card__heading">
-            <h2>Application settings</h2>
-            {!editingApplication && application.status !== "ARCHIVED" && (
-              <button className="button button--outline button--small" type="button" onClick={() => setEditingApplication(true)}>
-                Edit
-              </button>
-            )}
-          </div>
-          {editingApplication ? (
+      <section className="dashboard-card">
+        <div className="dashboard-card__heading">
+          <h2>Application settings</h2>
+          {canManage && !editingApplication && application.status !== "ARCHIVED" && (
+            <button className="button button--outline button--small" type="button" onClick={() => setEditingApplication(true)}>
+              Edit
+            </button>
+          )}
+        </div>
+        {canManage && editingApplication ? (
             <form className="dashboard-form" onSubmit={saveApplication}>
               <label>
                 Name
@@ -757,6 +966,63 @@ export function ProxyApplicationDetails({
                 Description
                 <textarea value={applicationDescription} onChange={(event) => setApplicationDescription(event.target.value)} />
               </label>
+              <label>
+                Load-balancing policy
+                <select value={loadBalancingPolicy} onChange={(event) => setLoadBalancingPolicy(event.target.value as ActiveRoutingSettings["loadBalancingPolicy"])}>
+                  <option value="ROUND_ROBIN">Round robin</option>
+                  <option value="WEIGHTED_ROUND_ROBIN">Weighted round robin</option>
+                  <option value="PRIORITY">Priority</option>
+                </select>
+              </label>
+              <label>
+                Health-aware routing
+                <select value={healthAwareRouting ? "true" : "false"} onChange={(event) => setHealthAwareRouting(event.target.value === "true")}>
+                  <option value="true">Enabled (conservative)</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </label>
+              <label>
+                Allow degraded origins
+                <select value={allowDegradedOrigins ? "true" : "false"} onChange={(event) => setAllowDegradedOrigins(event.target.value === "true")}>
+                  <option value="false">No</option>
+                  <option value="true">Yes</option>
+                </select>
+              </label>
+              <label>
+                Allow unknown health
+                <select value={allowUnknownOrigins ? "true" : "false"} onChange={(event) => setAllowUnknownOrigins(event.target.value === "true")}>
+                  <option value="false">No</option>
+                  <option value="true">Yes</option>
+                </select>
+              </label>
+              <label>
+                Stale health evidence
+                <select value={staleHealthPolicy} onChange={(event) => setStaleHealthPolicy(event.target.value as "EXCLUDE" | "ALLOW")}>
+                  <option value="EXCLUDE">Exclude</option>
+                  <option value="ALLOW">Allow (only otherwise eligible states)</option>
+                </select>
+              </label>
+              <label>
+                Maximum health age (milliseconds)
+                <input type="number" min="30000" max="86400000" step="1" value={healthMaxStalenessMs} onChange={(event) => setHealthMaxStalenessMs(event.target.value)} required />
+              </label>
+              <p className="dashboard-note">Health-aware routing excludes origins without enabled monitoring evidence. Configure and run origin checks, or explicitly disable health-aware routing; this setting does not start monitoring jobs.</p>
+              <label>
+                Failover
+                <select value={failoverEnabled ? "true" : "false"} onChange={(event) => setFailoverEnabled(event.target.value === "true")}>
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </label>
+              <label>
+                Maximum origin attempts
+                <input type="number" min="1" max="5" step="1" value={maxFailoverAttempts} onChange={(event) => setMaxFailoverAttempts(event.target.value)} required />
+              </label>
+              <label>
+                Failover timeout budget (milliseconds)
+                <input type="number" min="250" max="120000" step="1" value={failoverTimeoutMs} onChange={(event) => setFailoverTimeoutMs(event.target.value)} required />
+              </label>
+              <p className="dashboard-note">Least-connections is not supported. Desired settings become active only after preview, version creation, and activation.</p>
               <div className="proxy-edit-actions">
                 <button className="button button--primary" type="submit" disabled={submitting === "application"}>
                   {submitting === "application" ? "Saving…" : "Save"}
@@ -766,16 +1032,22 @@ export function ProxyApplicationDetails({
                 </button>
               </div>
             </form>
-          ) : (
+        ) : (
             <dl className="dashboard-details">
               <div><dt>Name</dt><dd>{application.name}</dd></div>
               <div><dt>Slug</dt><dd><code>{application.slug}</code></dd></div>
               <div><dt>Description</dt><dd>{application.description || "None"}</dd></div>
+              <div><dt>Desired load-balancing policy</dt><dd>{loadBalancingPolicy.replaceAll("_", " ")}</dd></div>
+              <div><dt>Acknowledged runtime policy</dt><dd>{activeVersionAcknowledged ? activeRoutingSettings?.loadBalancingPolicy.replaceAll("_", " ") ?? "Unknown" : application.activeConfigurationVersion ? "Unknown (runtime not acknowledged)" : "No active configuration"}</dd></div>
+              <div><dt>Desired health-aware routing</dt><dd>{healthAwareRouting ? "Enabled" : "Disabled"}</dd></div>
+              <div><dt>Acknowledged health-aware routing</dt><dd>{activeVersionAcknowledged && activeRoutingSettings ? activeRoutingSettings.healthAwareRouting ? "Enabled" : "Disabled" : "Unknown"}</dd></div>
+              <div><dt>Desired failover</dt><dd>{failoverEnabled ? `Enabled · up to ${maxFailoverAttempts} attempts` : "Disabled"}</dd></div>
+              <div><dt>Acknowledged failover</dt><dd>{activeVersionAcknowledged && activeRoutingSettings ? activeRoutingSettings.failoverEnabled ? `Enabled · up to ${activeRoutingSettings.maxFailoverAttempts} attempts` : "Disabled" : "Unknown"}</dd></div>
+              <div><dt>Active config version</dt><dd>{application.activeConfigurationVersion ? `v${application.activeConfigurationVersion.version}` : "None"}</dd></div>
               <div><dt>Updated</dt><dd>{new Date(application.updatedAt).toLocaleString()}</dd></div>
             </dl>
-          )}
-        </section>
-      )}
+        )}
+      </section>
 
       <section className="dashboard-card proxy-runtime-card">
         <div className="dashboard-card__heading">
@@ -885,6 +1157,7 @@ export function ProxyApplicationDetails({
 
         <section className="dashboard-card">
           <div className="dashboard-card__heading"><h2>Origins</h2></div>
+          <p className="dashboard-note">Traffic eligibility reflects the acknowledged runtime configuration and current monitoring state. Request-level exclusions are temporary and process-local; this milestone does not persist traffic statistics.</p>
           {canManage && (
             <form className="dashboard-form" onSubmit={submitOrigin}>
               <label>
@@ -901,6 +1174,14 @@ export function ProxyApplicationDetails({
                   <option value="HTTPS">HTTPS</option>
                   <option value="HTTP">HTTP</option>
                 </select>
+              </label>
+              <label>
+                Priority (lower numbers are preferred)
+                <input type="number" min="0" max="1000" step="1" value={originPriority} onChange={(event) => setOriginPriority(event.target.value)} required />
+              </label>
+              <label>
+                Weight (relative share)
+                <input type="number" min="1" max="1000" step="1" value={originWeight} onChange={(event) => setOriginWeight(event.target.value)} required />
               </label>
               <label>
                 Request timeout (milliseconds)
@@ -927,15 +1208,20 @@ export function ProxyApplicationDetails({
             </form>
           )}
           {origins.length === 0 ? (
-            <div className="dashboard-empty"><h3>No origins</h3><p>Add one origin. Multiple-origin balancing is not supported by the current runtime.</p></div>
+            <div className="dashboard-empty"><h3>No origins</h3><p>Add an origin to configure load balancing and failover.</p></div>
           ) : (
             <div className="dashboard-table-wrap">
               <table className="dashboard-table proxy-table">
-                <thead><tr><th>Origin</th><th>Protocol</th><th>Timeout</th><th>TLS</th><th>Secret</th><th></th></tr></thead>
+                <thead><tr><th>Origin</th><th>Protocol</th><th>Priority</th><th>Weight</th><th>Health</th><th>Traffic eligibility</th><th>Enabled</th><th>Timeout</th><th>TLS</th><th>Secret</th><th></th></tr></thead>
                 <tbody>{origins.map((origin) => (
                   <tr key={origin.id}>
                     <td><code>{origin.originHostname}:{origin.originPort}</code><br /><code>{origin.originBasePath || "/"}</code></td>
                     <td>{origin.protocol}</td>
+                    <td>{origin.priority}</td>
+                    <td>{origin.weight}</td>
+                    <td>{origin.healthStatus}<br /><small>{origin.lastCheckAt ? new Date(origin.lastCheckAt).toLocaleString() : "Never checked"}</small></td>
+                    <td>{originTrafficEligibility(origin)}</td>
+                    <td>{origin.enabled ? "Enabled" : "Disabled"}</td>
                     <td>{origin.requestTimeoutMs} ms</td>
                     <td>{origin.tlsVerification ? "Verified" : "Disabled"}</td>
                     <td>{origin.secretReferenceConfigured ? "Configured" : "None"}</td>
@@ -978,6 +1264,21 @@ export function ProxyApplicationDetails({
                 </select>
               </label>
               <label>
+                Priority (lower numbers are preferred)
+                <input type="number" min="0" max="1000" step="1" value={editingOriginPriority} onChange={(event) => setEditingOriginPriority(event.target.value)} required />
+              </label>
+              <label>
+                Weight (relative share)
+                <input type="number" min="1" max="1000" step="1" value={editingOriginWeight} onChange={(event) => setEditingOriginWeight(event.target.value)} required />
+              </label>
+              <label>
+                Enabled
+                <select value={editingOriginEnabled ? "true" : "false"} onChange={(event) => setEditingOriginEnabled(event.target.value === "true")}>
+                  <option value="true">Enabled</option>
+                  <option value="false">Disabled</option>
+                </select>
+              </label>
+              <label>
                 Connect timeout (milliseconds)
                 <input type="number" min="100" max="120000" value={editingConnectTimeout} onChange={(event) => setEditingConnectTimeout(event.target.value)} required />
               </label>
@@ -1008,6 +1309,7 @@ export function ProxyApplicationDetails({
                 <button className="button button--primary" type="submit" disabled={submitting === editingOriginId}>Save</button>
                 <button className="button button--outline" type="button" onClick={cancelOriginEdit} disabled={submitting === editingOriginId}>Cancel</button>
               </div>
+              <p className="dashboard-note">Priority, weight, timeout, protocol, and hostname changes require a new activated version. Disabling an origin is synchronized dynamically; re-enabling requires a version that includes it.</p>
             </form>
           )}
         </section>
@@ -1163,15 +1465,31 @@ export function ProxyApplicationDetails({
             <p className="dashboard-note">Preview only. Hash: <code>{preview.snapshotHash}</code></p>
             <div className="dashboard-table-wrap">
               <table className="dashboard-table proxy-table">
-                <thead><tr><th>Hostname</th><th>Origin</th><th>Timeout</th><th>Base path</th></tr></thead>
-                <tbody>{preview.configuration.routes.map((route) => (
-                  <tr key={route.hostname}>
-                    <td><code>{route.hostname}</code></td>
-                    <td><code>{route.originProtocol}://{route.originHostname}:{route.originPort}</code></td>
-                    <td>{route.requestTimeoutMs} ms</td>
-                    <td><code>{route.originBasePath || "/"}</code></td>
-                  </tr>
-                ))}</tbody>
+                <thead><tr><th>Hostname</th><th>Policy</th><th>Origin</th><th>Priority / weight</th><th>Timeout</th><th>Base path</th></tr></thead>
+                <tbody>{preview.configuration.routes.flatMap((route) => {
+                  if ("origins" in route) {
+                    return route.origins.map((origin) => (
+                      <tr key={`${route.hostname}:${origin.originId ?? `${origin.originHostname}:${origin.originPort}`}`}>
+                        <td><code>{route.hostname}</code></td>
+                        <td>{route.routing.loadBalancingPolicy}</td>
+                        <td><code>{origin.originProtocol}://{origin.originHostname}:{origin.originPort}</code></td>
+                        <td>{origin.priority} / {origin.weight}</td>
+                        <td>{origin.requestTimeoutMs} ms</td>
+                        <td><code>{origin.originBasePath || "/"}</code></td>
+                      </tr>
+                    ));
+                  }
+                  return [(
+                    <tr key={route.hostname}>
+                      <td><code>{route.hostname}</code></td>
+                      <td>—</td>
+                      <td><code>{route.originProtocol}://{route.originHostname}:{route.originPort}</code></td>
+                      <td>—</td>
+                      <td>{route.requestTimeoutMs} ms</td>
+                      <td><code>{route.originBasePath || "/"}</code></td>
+                    </tr>
+                  )];
+                })}</tbody>
               </table>
             </div>
           </div>

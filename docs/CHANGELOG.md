@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-01 — M8.4 Load Balancing & Failover (incomplete local implementation)
+
+- Added multi-origin round robin, smooth weighted round robin and priority
+  selection, synchronized health/hostname eligibility, bounded failover and
+  conservative request replay safety.
+- Focused proxy suite passed 59/59; Web suite passed 10/10. API/Web typechecks,
+  lint, production builds and Prisma schema validation passed.
+- API/database integration, disposable migration execution and API-backed
+  dashboard browser verification remain blocked/unverified. The browser shell
+  returned `Failed to fetch`; six viewport checks found no document overflow.
+- M8.4 remains incomplete; M8.5 has not started.
+
 ## 2026-11-30 — M8.1.1 acceptance gap closure (incomplete)
 
 - Added temporary test-only CA/signed HTTPS origin tests for trusted success,

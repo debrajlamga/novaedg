@@ -152,6 +152,17 @@ enum ProxyOriginProtocol {
   HTTPS
 }
 
+enum ProxyLoadBalancingPolicy {
+  ROUND_ROBIN
+  WEIGHTED_ROUND_ROBIN
+  PRIORITY
+}
+
+enum ProxyStaleHealthPolicy {
+  EXCLUDE
+  ALLOW
+}
+
 enum ProxyOriginHealthStatus {
   UNKNOWN
   HEALTHY
@@ -284,6 +295,15 @@ model ProxyApplication {
   slug                         String                      @db.VarChar(63)
   description                  String?                     @db.VarChar(500)
   status                       ProxyApplicationStatus      @default(DRAFT)
+  loadBalancingPolicy          ProxyLoadBalancingPolicy    @default(ROUND_ROBIN)
+  healthAwareRouting           Boolean                     @default(true)
+  allowDegradedOrigins         Boolean                     @default(false)
+  allowUnknownOrigins          Boolean                     @default(false)
+  staleHealthPolicy            ProxyStaleHealthPolicy      @default(EXCLUDE)
+  healthMaxStalenessMs         Int                         @default(900000)
+  failoverEnabled              Boolean                     @default(true)
+  maxFailoverAttempts          Int                         @default(3)
+  failoverTimeoutMs            Int                         @default(10000)
   archivedAt                   DateTime?                   @db.Timestamptz(6)
   createdAt                    DateTime                    @default(now()) @db.Timestamptz(6)
   updatedAt                    DateTime                    @updatedAt @db.Timestamptz(6)

@@ -154,5 +154,15 @@
   Web 10/10); focused Proxy/security tests passed 42/42; Prisma, migrations,
   Compose and audit passed. Disposable PostgreSQL only; responsive browser
   checks at 360, 390, 768, 1024, 1440 and 1920 px found no document overflow.
-  No public production monitoring is claimed. M8.4 and all later work remain
-  not started. See [M8.3 report](docs/M8.3_ORIGIN_HEALTH_MONITORING.md).
+  No public production monitoring is claimed. See
+  [M8.3 report](docs/M8.3_ORIGIN_HEALTH_MONITORING.md).
+- **M8.4 — INCOMPLETE (local implementation; review required).** Multi-origin
+  round robin, smooth weighted round robin, priority routing, synchronized
+  health/hostname eligibility and conservative bounded failover are
+  implemented. Focused proxy tests pass 59/59; Web tests pass 10/10; typechecks,
+  lint, production builds and Prisma validation pass. No disposable database
+  was available, so migration/API integration, full workspace gates and
+  API-backed dashboard settings could not be verified. The browser shell
+  showed no overflow at 360/390/768/1024/1440/1920 px but reported `Failed to
+  fetch`; this is not dashboard feature verification. M8.5 remains not started.
+  See [M8.4 report](docs/M8.4_LOAD_BALANCING_FAILOVER.md).

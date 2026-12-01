@@ -27,6 +27,7 @@ import {
   parseProxyConfiguration,
   type OriginAddressResolver,
 } from "./proxy-config.js";
+import { configurationHash } from "./canonical-json.js";
 
 type OriginHandler = (request: IncomingMessage, response: ServerResponse) => void;
 
@@ -266,6 +267,103 @@ async function fetchRoute(
   });
 }
 
+async function reservePort(): Promise<number> {
+  const probe = http.createServer();
+  const address = await listen(probe);
+  await closeServer(probe);
+  return address.port;
+}
+
+function originConfiguration(
+  originId: string,
+  port: number,
+  overrides: Partial<{
+    enabled: boolean;
+    priority: number;
+    weight: number;
+  }> = {},
+) {
+  return {
+    originId,
+    originProtocol: "http" as const,
+    originHostname: "127.0.0.1",
+    originPort: port,
+    enabled: overrides.enabled ?? true,
+    priority: overrides.priority ?? 100,
+    weight: overrides.weight ?? 1,
+    tlsVerification: true,
+    connectTimeoutMs: 500,
+    responseTimeoutMs: 2_000,
+    requestTimeoutMs: 3_000,
+    originBasePath: "",
+  };
+}
+
+function routingConfiguration(
+  ports: readonly number[],
+  options: {
+    readonly policy?: "ROUND_ROBIN" | "WEIGHTED_ROUND_ROBIN" | "PRIORITY";
+    readonly healthAwareRouting?: boolean;
+    readonly failoverEnabled?: boolean;
+    readonly maxFailoverAttempts?: number;
+    readonly failoverTimeoutMs?: number;
+    readonly origins?: readonly ReturnType<typeof originConfiguration>[];
+  } = {},
+  listenPort = 3080,
+) {
+  const originIds = [
+    "11111111-1111-4111-8111-111111111111",
+    "22222222-2222-4222-8222-222222222222",
+    "33333333-3333-4333-8333-333333333333",
+  ];
+  return parseProxyConfiguration({
+    mode: "local-development",
+    listen: { host: "127.0.0.1", port: listenPort },
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    routes: [{
+      hostname: "pool.example.test",
+      enabled: true,
+      routing: {
+        loadBalancingPolicy: options.policy ?? "ROUND_ROBIN",
+        healthAwareRouting: options.healthAwareRouting ?? false,
+        allowDegradedOrigins: false,
+        allowUnknownOrigins: false,
+        staleHealthPolicy: "EXCLUDE",
+        healthMaxStalenessMs: 900_000,
+        failoverEnabled: options.failoverEnabled ?? true,
+        maxFailoverAttempts: options.maxFailoverAttempts ?? 3,
+        failoverTimeoutMs: options.failoverTimeoutMs ?? 5_000,
+      },
+      origins: options.origins ?? ports.map((port, index) =>
+        originConfiguration(originIds[index]!, port, {
+          priority: index * 10,
+        }),
+      ),
+    }],
+  });
+}
+
+function fetchRoutingRuntime(
+  runtime: Awaited<ReturnType<typeof startProxyRuntime>>,
+  origin: Server,
+  originPort: number,
+  init: ProxyTestRequestOptions = {},
+): Promise<ProxyTestResponse> {
+  return fetchRoute({
+    proxy: runtime.server,
+    origin,
+    proxyAddress: runtime.address,
+    originPort,
+    close: runtime.close,
+  }, "/", {
+    ...init,
+    headers: {
+      host: "pool.example.test",
+      ...init.headers,
+    },
+  });
+}
+
 test("proxy forwards each supported method and streams request bodies", async () => {
   const received: Array<{ method: string; url: string; body: string }> = [];
   const logs: Array<{ message: string; fields: ProxyLogFields }> = [];
@@ -468,7 +566,7 @@ test("proxy pins a validated DNS answer and applies configured origin base paths
     });
     assert.equal(await incomingBody(response), "pinned");
     assert.equal(originRequestPath, "/service/v1/resource?x=1");
-    assert.equal(resolutionCount, 2);
+    assert.equal(resolutionCount, 1);
   } finally {
     await closeServer(pinnedProxy);
     await closeServer(origin);
@@ -1132,6 +1230,14 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
     }],
   });
   const runtime = await startProxyRuntime(original, { logger: quietLogger });
+  const applicationSnapshot = {
+    applicationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    versionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    version: 1,
+    hash: configurationHash(replacement),
+    configuration: replacement,
+  } as const;
   const testProxy: TestProxy = {
     proxy: runtime.server,
     origin: oldOrigin,
@@ -1146,13 +1252,7 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
   try {
     const inFlight = fetchRoute(testProxy);
     await oldRequestStarted;
-    await runtime.reload(replacement, 1, "a".repeat(64), [{
-      applicationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-      organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
-      versionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
-      version: 1,
-      hash: "d".repeat(64),
-    }]);
+    await runtime.reload(replacement, 1, "a".repeat(64), [applicationSnapshot]);
 
     const newResponse = await fetchRoute(testProxy);
     assert.equal(await newResponse.text(), "new");
@@ -1167,7 +1267,7 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
         organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
         versionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
         version: 1,
-        hash: "d".repeat(64),
+        hash: configurationHash(replacement),
       }],
     });
 
@@ -1183,7 +1283,11 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
       ),
       /listener settings/,
     );
-    await runtime.reload(replacement, 2, "f".repeat(64), []);
+    await runtime.reload(replacement, 2, "f".repeat(64), [{
+      ...applicationSnapshot,
+      versionId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      version: 2,
+    }]);
     await assert.rejects(
       runtime.reload(original, 1, "e".repeat(64), []),
       /generation is stale/,
@@ -1192,6 +1296,494 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
     assert.equal(runtime.status().hash, "f".repeat(64));
   } finally {
     await testProxy.close();
+  }
+});
+
+test("runtime weighted round robin distributes requests using configured weights", async () => {
+  const counts = [0, 0];
+  const firstOrigin = http.createServer((_request, response) => {
+    counts[0] = (counts[0] ?? 0) + 1;
+    response.end("first");
+  });
+  const secondOrigin = http.createServer((_request, response) => {
+    counts[1] = (counts[1] ?? 0) + 1;
+    response.end("second");
+  });
+  const firstAddress = await listen(firstOrigin);
+  const secondAddress = await listen(secondOrigin);
+  const proxyPort = await reservePort();
+  const origins = [
+    originConfiguration(
+      "11111111-1111-4111-8111-111111111111",
+      firstAddress.port,
+      { weight: 3 },
+    ),
+    originConfiguration(
+      "22222222-2222-4222-8222-222222222222",
+      secondAddress.port,
+      { weight: 1, priority: 10 },
+    ),
+  ];
+  const runtime = await startProxyRuntime(
+    routingConfiguration(
+      [firstAddress.port, secondAddress.port],
+      { policy: "WEIGHTED_ROUND_ROBIN", origins },
+      proxyPort,
+    ),
+    { logger: quietLogger },
+  );
+  try {
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () =>
+        fetchRoutingRuntime(runtime, firstOrigin, firstAddress.port),
+      ),
+    );
+    assert.deepEqual(
+      responses.map((response) => response.status),
+      Array(8).fill(200),
+    );
+    assert.deepEqual(counts, [6, 2]);
+  } finally {
+    await runtime.close();
+    await closeServer(firstOrigin);
+    await closeServer(secondOrigin);
+  }
+});
+
+test("failover retries a refused GET but never replays a transmitted POST", async () => {
+  let backupRequests = 0;
+  const backup = http.createServer((_request, response) => {
+    backupRequests += 1;
+    response.end("backup");
+  });
+  const backupAddress = await listen(backup);
+  const refusedPort = await reservePort();
+  const firstProxyPort = await reservePort();
+  const getOrigins = [
+    originConfiguration(
+      "11111111-1111-4111-8111-111111111111",
+      refusedPort,
+      { priority: 0 },
+    ),
+    originConfiguration(
+      "22222222-2222-4222-8222-222222222222",
+      backupAddress.port,
+      { priority: 10 },
+    ),
+  ];
+  const getRuntime = await startProxyRuntime(
+    routingConfiguration(
+      [refusedPort, backupAddress.port],
+      { policy: "PRIORITY", origins: getOrigins, maxFailoverAttempts: 2 },
+      firstProxyPort,
+    ),
+    { logger: quietLogger },
+  );
+  try {
+    const getResponse = await fetchRoutingRuntime(
+      getRuntime,
+      backup,
+      backupAddress.port,
+    );
+    assert.equal(getResponse.status, 200);
+    assert.equal(await getResponse.text(), "backup");
+    assert.equal(backupRequests, 1);
+  } finally {
+    await getRuntime.close();
+  }
+
+  let primaryExecutions = 0;
+  const primary = http.createServer((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(chunk));
+    request.on("end", () => {
+      primaryExecutions += 1;
+      assert.equal(Buffer.concat(chunks).toString(), "commit-once");
+      response.destroy();
+    });
+  });
+  const primaryAddress = await listen(primary);
+  const postProxyPort = await reservePort();
+  const postOrigins = [
+    originConfiguration(
+      "11111111-1111-4111-8111-111111111111",
+      primaryAddress.port,
+      { priority: 0 },
+    ),
+    originConfiguration(
+      "22222222-2222-4222-8222-222222222222",
+      backupAddress.port,
+      { priority: 10 },
+    ),
+  ];
+  const postRuntime = await startProxyRuntime(
+    routingConfiguration(
+      [primaryAddress.port, backupAddress.port],
+      { policy: "PRIORITY", origins: postOrigins, maxFailoverAttempts: 2 },
+      postProxyPort,
+    ),
+    { logger: quietLogger },
+  );
+  try {
+    const postResponse = await fetchRoutingRuntime(
+      postRuntime,
+      backup,
+      backupAddress.port,
+      { method: "POST", body: "commit-once" },
+    );
+    assert.equal(postResponse.status, 502);
+    assert.equal(primaryExecutions, 1);
+    assert.equal(backupRequests, 1);
+  } finally {
+    await postRuntime.close();
+    await closeServer(primary);
+    await closeServer(backup);
+  }
+});
+
+test("bodyless GET may fail over after TLS verification fails before secure-connect", async () => {
+  const certificates = await createTestTlsCertificates();
+  let upstreamRequests = 0;
+  const upstream = https.createServer(
+    { key: certificates.privateKey, cert: certificates.certificate },
+    (_request, response) => {
+      upstreamRequests += 1;
+      response.end("trusted backup");
+    },
+  );
+  const upstreamAddress = await listen(upstream);
+  const origin = (originId: string, originHostname: string, priority: number) => ({
+    originId,
+    originProtocol: "https" as const,
+    originHostname,
+    originPort: upstreamAddress.port,
+    enabled: true,
+    priority,
+    weight: 1,
+    tlsVerification: true,
+    connectTimeoutMs: 500,
+    responseTimeoutMs: 2_000,
+    requestTimeoutMs: 3_000,
+    originBasePath: "",
+  });
+  const configuration = parseProxyConfiguration({
+    mode: "local-development",
+    listen: { host: "127.0.0.1", port: await reservePort() },
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    routes: [{
+      hostname: "pool.example.test",
+      enabled: true,
+      routing: {
+        loadBalancingPolicy: "PRIORITY",
+        healthAwareRouting: false,
+        allowDegradedOrigins: false,
+        allowUnknownOrigins: false,
+        staleHealthPolicy: "EXCLUDE",
+        healthMaxStalenessMs: 900_000,
+        failoverEnabled: true,
+        maxFailoverAttempts: 2,
+        failoverTimeoutMs: 5_000,
+      },
+      origins: [
+        origin("11111111-1111-4111-8111-111111111111", "wrong.example.test", 0),
+        origin("22222222-2222-4222-8222-222222222222", "origin.example.test", 1),
+      ],
+    }],
+  });
+  const runtime = await startProxyRuntime(configuration, {
+    logger: quietLogger,
+    testOnlyHttpsCa: certificates.ca,
+    resolver: async () => [{ address: "127.0.0.1", family: 4 }],
+  });
+  try {
+    const response = await fetchRoutingRuntime(runtime, upstream, upstreamAddress.port);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "trusted backup");
+    assert.equal(upstreamRequests, 1);
+  } finally {
+    await runtime.close();
+    await closeServer(upstream);
+    await certificates.cleanup();
+  }
+});
+
+test("disabled failover does not retry or temporarily exclude the selected origin", async () => {
+  let primaryRequests = 0;
+  let backupRequests = 0;
+  const primary = http.createServer((_request, response) => {
+    primaryRequests += 1;
+    response.destroy();
+  });
+  const backup = http.createServer((_request, response) => {
+    backupRequests += 1;
+    response.end("backup");
+  });
+  const primaryAddress = await listen(primary);
+  const backupAddress = await listen(backup);
+  const runtime = await startProxyRuntime(
+    routingConfiguration(
+      [primaryAddress.port, backupAddress.port],
+      { policy: "PRIORITY", failoverEnabled: false },
+      await reservePort(),
+    ),
+    { logger: quietLogger },
+  );
+  try {
+    const first = await fetchRoutingRuntime(runtime, primary, primaryAddress.port);
+    assert.equal(first.status, 502);
+    assert.equal(primaryRequests, 1);
+    assert.equal(backupRequests, 0);
+
+    const second = await fetchRoutingRuntime(runtime, primary, primaryAddress.port);
+    assert.equal(second.status, 502);
+    assert.equal(primaryRequests, 2);
+    assert.equal(backupRequests, 0);
+  } finally {
+    await runtime.close();
+    await closeServer(primary);
+    await closeServer(backup);
+  }
+});
+
+test("failover stops at the configured maximum attempt count", async () => {
+  const firstReservation = http.createServer();
+  const secondReservation = http.createServer();
+  const [firstAddress, secondAddress] = await Promise.all([
+    listen(firstReservation),
+    listen(secondReservation),
+  ]);
+  await Promise.all([
+    closeServer(firstReservation),
+    closeServer(secondReservation),
+  ]);
+  const firstPort = firstAddress.port;
+  const secondPort = secondAddress.port;
+  const thirdOriginRequests = { count: 0 };
+  const thirdOrigin = http.createServer((_request, response) => {
+    thirdOriginRequests.count += 1;
+    response.end("third");
+  });
+  const thirdAddress = await listen(thirdOrigin);
+  const failures: string[] = [];
+  const runtime = await startProxyRuntime(
+    routingConfiguration(
+      [firstPort, secondPort, thirdAddress.port],
+      {
+        policy: "PRIORITY",
+        maxFailoverAttempts: 2,
+        origins: [
+          originConfiguration("11111111-1111-4111-8111-111111111111", firstPort, {
+            priority: 0,
+          }),
+          originConfiguration("22222222-2222-4222-8222-222222222222", secondPort, {
+            priority: 1,
+          }),
+          originConfiguration("33333333-3333-4333-8333-333333333333", thirdAddress.port, {
+            priority: 2,
+          }),
+        ],
+      },
+      await reservePort(),
+    ),
+    {
+      logger: {
+        ...quietLogger,
+        error: (message) => failures.push(message),
+      },
+    },
+  );
+  try {
+    const response = await fetchRoutingRuntime(runtime, thirdOrigin, thirdAddress.port);
+    assert.equal(response.status, 502);
+    assert.equal(failures.length, 2);
+    assert.equal(thirdOriginRequests.count, 0);
+  } finally {
+    await runtime.close();
+    await closeServer(thirdOrigin);
+  }
+});
+
+test("failover respects its total DNS and request time budget", async () => {
+  let secondOriginRequests = 0;
+  const secondOrigin = http.createServer((_request, response) => {
+    secondOriginRequests += 1;
+    response.end("second");
+  });
+  const secondAddress = await listen(secondOrigin);
+  const unavailableReservation = http.createServer();
+  const unavailableAddress = await listen(unavailableReservation);
+  await closeServer(unavailableReservation);
+  let resolverCalls = 0;
+  const runtime = await startProxyRuntime(
+    routingConfiguration(
+      [unavailableAddress.port, secondAddress.port],
+      {
+        policy: "PRIORITY",
+        failoverTimeoutMs: 250,
+        origins: [
+          originConfiguration(
+            "11111111-1111-4111-8111-111111111111",
+            unavailableAddress.port,
+            { priority: 0 },
+          ),
+          originConfiguration(
+            "22222222-2222-4222-8222-222222222222",
+            secondAddress.port,
+            { priority: 1 },
+          ),
+        ].map((origin, index) => ({
+          ...origin,
+          originHostname: index === 0 ? "first.example.test" : "second.example.test",
+        })),
+      },
+      await reservePort(),
+    ),
+    {
+      logger: quietLogger,
+      resolver: async () => {
+        resolverCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        return [{ address: "127.0.0.1", family: 4 }];
+      },
+    },
+  );
+  try {
+    const startedAt = Date.now();
+    const response = await fetchRoutingRuntime(runtime, secondOrigin, secondAddress.port);
+    const elapsedMs = Date.now() - startedAt;
+    assert.equal(response.status, 504);
+    assert.equal(resolverCalls, 2);
+    assert.equal(secondOriginRequests, 0);
+    assert.ok(elapsedMs < 450, `failover exceeded bounded budget: ${elapsedMs} ms`);
+  } finally {
+    await runtime.close();
+    await closeServer(secondOrigin);
+  }
+});
+
+test("runtime health state excludes unhealthy origins and fails closed when all are unhealthy", async () => {
+  const counts = [0, 0];
+  const firstOrigin = http.createServer((_request, response) => {
+    counts[0] = (counts[0] ?? 0) + 1;
+    response.end("first");
+  });
+  const secondOrigin = http.createServer((_request, response) => {
+    counts[1] = (counts[1] ?? 0) + 1;
+    response.end("second");
+  });
+  const firstAddress = await listen(firstOrigin);
+  const secondAddress = await listen(secondOrigin);
+  const proxyPort = await reservePort();
+  const origins = [
+    originConfiguration(
+      "11111111-1111-4111-8111-111111111111",
+      firstAddress.port,
+    ),
+    originConfiguration(
+      "22222222-2222-4222-8222-222222222222",
+      secondAddress.port,
+      { priority: 10 },
+    ),
+  ];
+  const configuration = routingConfiguration(
+    [firstAddress.port, secondAddress.port],
+    { healthAwareRouting: true, origins },
+    proxyPort,
+  );
+  const runtime = await startProxyRuntime(configuration, { logger: quietLogger });
+  const application = {
+    applicationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    versionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    version: 1,
+    hash: configurationHash(configuration),
+    configuration,
+    routingState: {
+      eligibleHostnames: ["pool.example.test"],
+      origins: origins.map((origin, index) => ({
+        originKey: origin.originId!,
+        enabled: true,
+        removed: false,
+        monitoringEnabled: true,
+        healthStatus: index === 0 ? "UNHEALTHY" as const : "HEALTHY" as const,
+        lastCheckAt: new Date().toISOString(),
+      })),
+    },
+  };
+  try {
+    await runtime.reload(configuration, 1, "a".repeat(64), [application]);
+    const healthyResponse = await fetchRoutingRuntime(
+      runtime,
+      firstOrigin,
+      firstAddress.port,
+    );
+    assert.equal(await healthyResponse.text(), "second");
+    assert.deepEqual(counts, [0, 1]);
+
+    await runtime.reload(configuration, 2, "b".repeat(64), [{
+      ...application,
+      routingState: {
+        ...application.routingState,
+        origins: application.routingState.origins.map((origin) => ({
+          ...origin,
+          healthStatus: "UNHEALTHY" as const,
+        })),
+      },
+    }]);
+    const unavailableResponse = await fetchRoutingRuntime(
+      runtime,
+      firstOrigin,
+      firstAddress.port,
+    );
+    assert.equal(unavailableResponse.status, 503);
+    assert.deepEqual(counts, [0, 1]);
+  } finally {
+    await runtime.close();
+    await closeServer(firstOrigin);
+    await closeServer(secondOrigin);
+  }
+});
+
+test("request failures temporarily exclude an origin and allow recovery re-entry", async () => {
+  let originRequests = 0;
+  const origin = http.createServer((_request, response) => {
+    originRequests += 1;
+    if (originRequests === 1) {
+      response.destroy();
+      return;
+    }
+    response.end("recovered");
+  });
+  const originAddress = await listen(origin);
+  const runtime = await startProxyRuntime(
+    routingConfiguration(
+      [originAddress.port],
+      { failoverEnabled: true },
+      await reservePort(),
+    ),
+    { logger: quietLogger },
+  );
+  try {
+    const failed = await fetchRoutingRuntime(runtime, origin, originAddress.port);
+    assert.equal(failed.status, 502);
+    assert.equal(originRequests, 1);
+
+    const temporarilyExcluded = await fetchRoutingRuntime(
+      runtime,
+      origin,
+      originAddress.port,
+    );
+    assert.equal(temporarilyExcluded.status, 503);
+    assert.equal(originRequests, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 1_050));
+    const recovered = await fetchRoutingRuntime(runtime, origin, originAddress.port);
+    assert.equal(recovered.status, 200);
+    assert.equal(await recovered.text(), "recovered");
+    assert.equal(originRequests, 2);
+  } finally {
+    await runtime.close();
+    await closeServer(origin);
   }
 });
 

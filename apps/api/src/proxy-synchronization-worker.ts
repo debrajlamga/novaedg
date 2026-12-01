@@ -7,6 +7,7 @@ import {
   configurationHash,
 } from "./canonical-json.js";
 import {
+  getProxyRouteOrigins,
   parseProxyConfiguration,
   parseProxyRuntimeConfiguration,
   type ProxyConfiguration,
@@ -20,6 +21,7 @@ import {
   type ProxyRuntimeAcknowledgement,
   type ProxyRuntimeApplicationSnapshot,
 } from "./proxy-sync-protocol.js";
+import type { RuntimeOriginHealth } from "./proxy-routing.js";
 
 const advisoryLockKey = 823_023_41;
 const maximumRetryDelayMs = 60_000;
@@ -66,6 +68,50 @@ async function loadActiveSnapshots(
     include: { activeConfigurationVersion: true },
     orderBy: { id: "asc" },
   });
+  const activeApplicationIds = activeApplications.map((application) => application.id);
+  const [hostnameRows, originRows] = await Promise.all([
+    transaction.proxyHostname.findMany({
+      where: { proxyApplicationId: { in: activeApplicationIds } },
+      select: {
+        organizationId: true,
+        proxyApplicationId: true,
+        hostname: true,
+        status: true,
+        verificationStatus: true,
+        enabled: true,
+        removedAt: true,
+      },
+    }),
+    transaction.proxyOrigin.findMany({
+      where: { proxyApplicationId: { in: activeApplicationIds } },
+      select: {
+        organizationId: true,
+        proxyApplicationId: true,
+        id: true,
+        enabled: true,
+        removedAt: true,
+        monitoringEnabled: true,
+        healthStatus: true,
+        lastCheckAt: true,
+      },
+    }),
+  ]);
+  const applicationKey = (organizationId: string, applicationId: string): string =>
+    `${organizationId}\0${applicationId}`;
+  const hostnamesByApplication = new Map<string, typeof hostnameRows>();
+  for (const hostname of hostnameRows) {
+    const key = applicationKey(hostname.organizationId, hostname.proxyApplicationId);
+    const group = hostnamesByApplication.get(key) ?? [];
+    group.push(hostname);
+    hostnamesByApplication.set(key, group);
+  }
+  const originsByApplication = new Map<string, typeof originRows>();
+  for (const origin of originRows) {
+    const key = applicationKey(origin.organizationId, origin.proxyApplicationId);
+    const group = originsByApplication.get(key) ?? [];
+    group.push(origin);
+    originsByApplication.set(key, group);
+  }
   const snapshots: ProxyRuntimeApplicationSnapshot[] = [];
   for (const application of activeApplications) {
     const version = application.activeConfigurationVersion;
@@ -81,6 +127,48 @@ async function loadActiveSnapshots(
       throw new Error("snapshot_hash_mismatch");
     }
     const configuration = parseProxyConfiguration(rawSnapshot);
+    const key = applicationKey(application.organizationId, application.id);
+    const hostnames = hostnamesByApplication.get(key) ?? [];
+    const databaseOrigins = originsByApplication.get(key) ?? [];
+    const hostnameByName = new Map(
+      hostnames.map((hostname) => [hostname.hostname, hostname]),
+    );
+    const originById = new Map(
+      databaseOrigins.map((origin) => [origin.id, origin]),
+    );
+    const configuredOrigins = new Map(
+      configuration.routes.flatMap((route) =>
+        getProxyRouteOrigins(route).map((origin) => [
+          origin.originId ?? "",
+          origin,
+        ] as const),
+      ),
+    );
+    const origins: RuntimeOriginHealth[] = [...configuredOrigins.keys()]
+      .filter((originId) => originId.length > 0)
+      .map((originId) => {
+        const origin = originById.get(originId);
+        return {
+          originKey: originId,
+          enabled: origin?.enabled === true,
+          removed: origin === undefined || origin.removedAt !== null,
+          monitoringEnabled: origin?.monitoringEnabled === true,
+          healthStatus: origin?.healthStatus ?? "UNKNOWN",
+          lastCheckAt: origin?.lastCheckAt?.toISOString() ?? null,
+        };
+      })
+      .sort((left, right) => left.originKey.localeCompare(right.originKey));
+    const eligibleHostnames = configuration.routes
+      .filter((route) => {
+        const hostname = hostnameByName.get(route.hostname);
+        return hostname !== undefined &&
+          hostname.status === "ENABLED" &&
+          hostname.verificationStatus === "VERIFIED" &&
+          hostname.enabled &&
+          hostname.removedAt === null;
+      })
+      .map((route) => route.hostname)
+      .sort((left, right) => left.localeCompare(right));
     snapshots.push({
       applicationId: application.id,
       organizationId: application.organizationId,
@@ -88,6 +176,7 @@ async function loadActiveSnapshots(
       version: version.version,
       hash: version.snapshotHash,
       configuration,
+      routingState: { eligibleHostnames, origins },
     });
   }
   return snapshots;

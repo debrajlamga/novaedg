@@ -12,10 +12,16 @@ import { join } from "node:path";
 import { z } from "zod";
 import { canonicalJson, configurationHash } from "./canonical-json.js";
 import {
+  getProxyRouteOrigins,
+  normalizeProxyHostname,
   parseProxyConfiguration,
   parseProxyRuntimeConfiguration,
   type ProxyConfiguration,
 } from "./proxy-config.js";
+import {
+  proxyOriginRoutingKey,
+  type RuntimeOriginHealth,
+} from "./proxy-routing.js";
 
 export interface ProxyRuntimeApplication {
   readonly applicationId: string;
@@ -27,6 +33,12 @@ export interface ProxyRuntimeApplication {
 
 export interface ProxyRuntimeApplicationSnapshot extends ProxyRuntimeApplication {
   readonly configuration: ProxyConfiguration;
+  readonly routingState?: ProxyRuntimeApplicationRoutingState;
+}
+
+export interface ProxyRuntimeApplicationRoutingState {
+  readonly eligibleHostnames: readonly string[];
+  readonly origins: readonly RuntimeOriginHealth[];
 }
 
 export interface ProxyRuntimeManifest {
@@ -81,6 +93,9 @@ export function proxyRuntimeManifestHash(
       versionId: application.versionId,
       version: application.version,
       hash: application.hash,
+      ...(application.routingState === undefined
+        ? {}
+        : { routingState: application.routingState }),
       configuration: application.configuration,
     })),
     configuration,
@@ -88,6 +103,58 @@ export function proxyRuntimeManifestHash(
   return createHash("sha256")
     .update(canonicalJson(content), "utf8")
     .digest("hex");
+}
+
+function parseRoutingState(
+  input: unknown,
+  configuration: ProxyConfiguration,
+): ProxyRuntimeApplicationRoutingState {
+  const defaultState = {
+    eligibleHostnames: configuration.routes
+      .filter((route) => route.enabled)
+      .map((route) => route.hostname),
+    origins: [],
+  };
+  const schema = z.object({
+    eligibleHostnames: z.array(z.string().min(1).max(253)).max(1_000),
+    origins: z.array(z.object({
+      originKey: z.string().min(1).max(1_024),
+      enabled: z.boolean(),
+      removed: z.boolean(),
+      monitoringEnabled: z.boolean(),
+      healthStatus: z.enum(["UNKNOWN", "HEALTHY", "DEGRADED", "UNHEALTHY", "DISABLED"]),
+      lastCheckAt: z.string().datetime().nullable(),
+    }).strict()).max(50),
+  }).strict();
+  const parsed = schema.safeParse(input === undefined ? defaultState : input);
+  if (!parsed.success) {
+    throw new Error("Runtime application routing state is invalid");
+  }
+  const routeHostnames = new Set(configuration.routes.map((route) => route.hostname));
+  const eligibleHostnames = new Set<string>();
+  for (const hostname of parsed.data.eligibleHostnames) {
+    const normalized = normalizeProxyHostname(hostname);
+    if (!routeHostnames.has(normalized) || eligibleHostnames.has(normalized)) {
+      throw new Error("Runtime application routing hostname is invalid");
+    }
+    eligibleHostnames.add(normalized);
+  }
+  const configuredOriginKeys = new Set(
+    configuration.routes.flatMap((route) =>
+      getProxyRouteOrigins(route).map(proxyOriginRoutingKey),
+    ),
+  );
+  const originKeys = new Set<string>();
+  for (const origin of parsed.data.origins) {
+    if (
+      !configuredOriginKeys.has(origin.originKey) ||
+      originKeys.has(origin.originKey)
+    ) {
+      throw new Error("Runtime application routing origin is invalid");
+    }
+    originKeys.add(origin.originKey);
+  }
+  return parsed.data;
 }
 
 export function createProxyRuntimeManifest(
@@ -98,13 +165,24 @@ export function createProxyRuntimeManifest(
   if (!Number.isSafeInteger(generation) || generation < 1) {
     throw new Error("Runtime manifest generation is invalid");
   }
-  const snapshots = [...applications].sort((left, right) =>
-    left.applicationId.localeCompare(right.applicationId),
-  );
+  const snapshots = [...applications]
+    .map((application) => {
+      const appConfiguration = parseProxyConfiguration(application.configuration);
+      return {
+        ...application,
+        configuration: appConfiguration,
+        routingState: parseRoutingState(
+          application.routingState,
+          appConfiguration,
+        ),
+      };
+    })
+    .sort((left, right) =>
+      left.applicationId.localeCompare(right.applicationId),
+    );
   const validatedConfiguration = parseProxyRuntimeConfiguration(configuration);
   for (const application of snapshots) {
-    const appConfiguration = parseProxyConfiguration(application.configuration);
-    if (configurationHash(appConfiguration) !== application.hash) {
+    if (configurationHash(application.configuration) !== application.hash) {
       throw new Error("Application snapshot hash does not match");
     }
   }
@@ -157,7 +235,18 @@ export function parseProxyRuntimeManifest(input: unknown): ProxyRuntimeManifest 
     if (configurationHash(appConfiguration) !== metadata.data.hash) {
       throw new Error("Application snapshot hash does not match");
     }
-    applications.push({ ...metadata.data, configuration: appConfiguration });
+    applications.push({
+      ...metadata.data,
+      configuration: appConfiguration,
+      ...(candidate.routingState === undefined
+        ? {}
+        : {
+          routingState: parseRoutingState(
+            candidate.routingState,
+            appConfiguration,
+          ),
+        }),
+    });
   }
 
   const configuration = parseProxyRuntimeConfiguration(value.configuration);

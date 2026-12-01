@@ -17,13 +17,26 @@ import {
   ProxyConfigurationError,
   systemOriginAddressResolver,
   validateResolvedOriginAddresses,
+  getProxyRouteOrigins,
+  getProxyRouteRoutingSettings,
+  type ProxyOriginRouteConfiguration,
   type OriginAddressResolver,
   type ProxyConfiguration,
   type ProxyRouteConfiguration,
   type ResolvedOriginAddress,
 } from "./proxy-config.js";
 import { log } from "./logger.js";
-import type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
+import { configurationHash } from "./canonical-json.js";
+import type {
+  ProxyRuntimeApplication,
+  ProxyRuntimeApplicationSnapshot,
+} from "./proxy-sync-protocol.js";
+import {
+  createOriginSelectionState,
+  proxyOriginRoutingKey,
+  selectOriginCandidates,
+  type RuntimeOriginHealth,
+} from "./proxy-routing.js";
 
 export type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
 
@@ -90,7 +103,7 @@ export interface StartedProxyRuntime {
     configuration: ProxyConfiguration,
     generation: number,
     hash: string,
-    applications: readonly ProxyRuntimeApplication[],
+    applications: readonly ProxyRuntimeApplicationSnapshot[],
   ) => Promise<void>;
   readonly status: () => ProxyRuntimeStatus;
 }
@@ -109,7 +122,7 @@ const reloadableProxyServers = new WeakMap<
       configuration: ProxyConfiguration,
       generation: number,
       hash: string,
-      applications: readonly ProxyRuntimeApplication[],
+      applications: readonly ProxyRuntimeApplicationSnapshot[],
     ) => Promise<void>;
     readonly status: () => ProxyRuntimeStatus;
     readonly configuration: () => ProxyConfiguration;
@@ -248,11 +261,11 @@ function routeHostname(
   }
 }
 
-function makeOriginHostHeader(route: ProxyRouteConfiguration): string {
-  const hostname = isIP(route.originHostname) === 6
-    ? `[${route.originHostname}]`
-    : route.originHostname;
-  return `${hostname}:${route.originPort}`;
+function makeOriginHostHeader(origin: ProxyOriginRouteConfiguration): string {
+  const hostname = isIP(origin.originHostname) === 6
+    ? `[${origin.originHostname}]`
+    : origin.originHostname;
+  return `${hostname}:${origin.originPort}`;
 }
 
 function pinnedLookup(
@@ -323,27 +336,39 @@ function normalizeContentLength(
   return Number.isSafeInteger(length) ? length : Number.NaN;
 }
 
-async function validateConfigurationOrigins(
-  configuration: ProxyConfiguration,
-  resolver: OriginAddressResolver,
-): Promise<void> {
-  for (const route of configuration.routes) {
-    let timer: NodeJS.Timeout | undefined;
-    try {
-      await Promise.race([
-        validateResolvedOriginAddresses(configuration, route, resolver),
-        new Promise<never>((_resolve, reject) => {
-          timer = setTimeout(
-            () => reject(new ProxyTimeoutError("resolution")),
-            route.requestTimeoutMs,
-          );
-          timer.unref();
-        }),
-      ]);
-    } finally {
-      if (timer) clearTimeout(timer);
+interface RouteRuntimeState {
+  readonly hostnameEligible: boolean;
+  readonly healthByOriginKey: ReadonlyMap<string, RuntimeOriginHealth>;
+}
+
+function createRouteRuntimeStates(
+  applications: readonly ProxyRuntimeApplicationSnapshot[],
+): ReadonlyMap<string, RouteRuntimeState> {
+  const states = new Map<string, RouteRuntimeState>();
+  for (const application of applications) {
+    const healthByOriginKey = new Map(
+      (application.routingState?.origins ?? []).map((origin) => [
+        origin.originKey,
+        origin,
+      ]),
+    );
+    const eligibleHostnames = new Set(
+      application.routingState?.eligibleHostnames ??
+        application.configuration.routes
+          .filter((route) => route.enabled)
+          .map((route) => route.hostname),
+    );
+    for (const route of application.configuration.routes) {
+      if (states.has(route.hostname)) {
+        throw new ProxyConfigurationError("Runtime hostname is assigned to multiple applications");
+      }
+      states.set(route.hostname, {
+        hostnameEligible: eligibleHostnames.has(route.hostname),
+        healthByOriginKey,
+      });
     }
   }
+  return states;
 }
 
 export async function createProxyHttpServer(
@@ -360,7 +385,6 @@ export async function createProxyHttpServer(
   const resolver = options.resolver ?? systemOriginAddressResolver;
   const logger = options.logger ?? defaultLogger();
   const initialConfiguration = parseProxyConfiguration(configuration);
-  await validateConfigurationOrigins(initialConfiguration, resolver);
 
   let activeSnapshot = {
     configuration: initialConfiguration,
@@ -370,7 +394,13 @@ export async function createProxyHttpServer(
     generation: 0,
     hash: null as string | null,
     applications: [] as readonly ProxyRuntimeApplication[],
+    routingByHostname: new Map<string, RouteRuntimeState>() as ReadonlyMap<
+      string,
+      RouteRuntimeState
+    >,
   };
+  const originSelectionState = createOriginSelectionState();
+  const temporaryOriginExclusions = new Map<string, number>();
   let activeRequests = 0;
 
   const server = http.createServer(
@@ -391,15 +421,11 @@ export async function createProxyHttpServer(
       let upstreamResponseStream: IncomingMessage | undefined;
       let upstreamAgent: http.Agent | undefined;
       let requestTimeout: NodeJS.Timeout | undefined;
-      let connectTimeout: NodeJS.Timeout | undefined;
-      let timedOut = false;
-      let timeoutPhase: ProxyTimeoutError["phase"] | undefined;
 
       const finish = (): void => {
         if (finished) return;
         finished = true;
         if (requestTimeout) clearTimeout(requestTimeout);
-        if (connectTimeout) clearTimeout(connectTimeout);
         upstreamAgent?.destroy();
         if (counted) activeRequests -= 1;
         const fields: Record<string, string | number | boolean> = {
@@ -463,6 +489,16 @@ export async function createProxyHttpServer(
           request.resume();
           return;
         }
+        if (
+          requestSnapshot.routingByHostname.get(host.hostname)
+            ?.hostnameEligible === false
+        ) {
+          statusCode = 503;
+          errorCategory = "hostname_ineligible";
+          sendProxyError(response, requestId, statusCode, "route_unavailable");
+          request.resume();
+          return;
+        }
         if (!supportedMethods.has(request.method ?? "")) {
           statusCode = 405;
           errorCategory = "unsupported_method";
@@ -503,185 +539,388 @@ export async function createProxyHttpServer(
           return;
         }
 
-        originStartedAt = Date.now();
-        let pinnedAddresses: readonly ResolvedOriginAddress[];
-        try {
-          pinnedAddresses = await Promise.race([
-            validateResolvedOriginAddresses(requestConfiguration, selectedRoute, resolver),
-            new Promise<never>((_resolve, reject) => {
-              requestTimeout = setTimeout(() => {
-                timedOut = true;
-                reject(new ProxyTimeoutError("resolution"));
-              }, selectedRoute.requestTimeoutMs);
-              requestTimeout.unref();
-            }),
-          ]);
-        } catch (error) {
-          if (response.destroyed) return;
-          if (requestTimeout) {
-            clearTimeout(requestTimeout);
-            requestTimeout = undefined;
+        const settings = getProxyRouteRoutingSettings(selectedRoute);
+        const bodyIsEmpty =
+          request.headers["transfer-encoding"] === undefined &&
+          (contentLength === null || contentLength === 0);
+        const methodIsIdempotent = new Set([
+          "GET",
+          "HEAD",
+          "OPTIONS",
+          "PUT",
+          "DELETE",
+        ]).has(request.method ?? "");
+        const routeRuntimeState =
+          requestSnapshot.routingByHostname.get(host.hostname);
+        const healthByOriginKey =
+          routeRuntimeState?.healthByOriginKey ?? new Map();
+        const now = Date.now();
+        const excludedOriginKeys = new Set<string>();
+        for (const [key, until] of temporaryOriginExclusions) {
+          if (until <= now) temporaryOriginExclusions.delete(key);
+          else if (key.startsWith(`${host.hostname}\0`)) {
+            excludedOriginKeys.add(key.slice(host.hostname.length + 1));
           }
-          const failure = errorStatus(
-            timedOut ? new ProxyTimeoutError("resolution") : error,
-          );
-          statusCode = failure.statusCode;
-          errorCategory = timedOut
-            ? "origin_resolution_timeout"
-            : "origin_resolution_failed";
-          sendProxyError(response, requestId, statusCode, failure.code);
+        }
+        const candidates = selectOriginCandidates(
+          selectedRoute,
+          healthByOriginKey,
+          originSelectionState,
+          now,
+          excludedOriginKeys,
+        );
+        if (candidates.length === 0) {
+          statusCode = 503;
+          errorCategory = "no_eligible_origin";
+          sendProxyError(response, requestId, statusCode, "origin_unavailable");
           request.resume();
           return;
         }
-        if (requestTimeout) {
-          clearTimeout(requestTimeout);
-          requestTimeout = undefined;
-        }
-        if (response.destroyed) return;
 
-        const connectionTokensFromRequest = connectionTokens(request.headers);
-        const requestHeaders = filterProxyHeaders(
-          request.headers,
-          connectionTokensFromRequest,
-        );
-        requestHeaders.host = makeOriginHostHeader(selectedRoute);
-        requestHeaders["x-forwarded-for"] =
-          request.socket.remoteAddress ?? "unknown";
-        requestHeaders["x-forwarded-host"] = host.hostname;
-        requestHeaders["x-forwarded-proto"] = "http";
-        requestHeaders["x-request-id"] = requestId;
-        requestHeaders.via = "1.1 novaedge-local";
+        const failoverDeadline = settings.failoverEnabled
+          ? now + settings.failoverTimeoutMs
+          : Number.POSITIVE_INFINITY;
+        const maximumAttempts = settings.failoverEnabled
+          ? Math.min(settings.maxFailoverAttempts, candidates.length)
+          : 1;
+        const attemptedOriginKeys = new Set<string>();
+        let lastFailure: {
+          readonly statusCode: number;
+          readonly code: string;
+          readonly category: string;
+        } | undefined;
 
-        const basePath = selectedRoute.originBasePath;
-        const originPath = `${basePath}${requestTarget}`;
-        const testOnlyCreateConnection = options.testOnlyCreateConnection;
-        if (testOnlyCreateConnection) {
-          upstreamAgent = new http.Agent({ keepAlive: false });
-          upstreamAgent.createConnection = () => testOnlyCreateConnection();
-        }
-        const requestOptions: http.RequestOptions = {
-          hostname: selectedRoute.originHostname,
-          port: selectedRoute.originPort,
-          method: request.method,
-          path: originPath,
-          headers: requestHeaders,
-          agent: upstreamAgent ?? false,
-          lookup: pinnedLookup(pinnedAddresses),
-          maxHeaderSize: requestConfiguration.maxHeaderSizeBytes,
-        };
-        const handleUpstreamResponse = (upstreamResponse: IncomingMessage): void => {
-          upstreamResponseStream = upstreamResponse;
-          originDurationMs = Math.max(0, Date.now() - (originStartedAt ?? Date.now()));
-          statusCode = upstreamResponse.statusCode ?? 502;
-          const responseHeaders = filterProxyHeaders(
-            upstreamResponse.headers,
-            connectionTokens(upstreamResponse.headers),
-            "response",
-          );
-          responseHeaders["x-request-id"] = requestId;
-          try {
-            response.writeHead(statusCode, responseHeaders);
-          } catch {
-            errorCategory = "invalid_upstream_headers";
-            upstreamResponse.destroy();
-            response.destroy();
-            return;
-          }
-          upstreamResponse.once("aborted", () => {
-            errorCategory = "upstream_response_failed";
-            if (!response.destroyed) response.destroy();
-          });
-          upstreamResponse.once("error", () => {
-            errorCategory = "upstream_response_failed";
-            if (!response.destroyed) response.destroy();
-          });
-          upstreamResponse.pipe(response);
-        };
-        upstreamRequest = selectedRoute.originProtocol === "https"
-          ? https.request(
-            {
-              ...requestOptions,
-              rejectUnauthorized: true,
-              ...(options.testOnlyHttpsCa
-                ? { ca: options.testOnlyHttpsCa }
-                : {}),
-              ...(isIP(selectedRoute.originHostname) === 0
-                ? { servername: selectedRoute.originHostname }
-                : {}),
-            },
-            handleUpstreamResponse,
-          )
-          : http.request(requestOptions, handleUpstreamResponse);
-
-        requestTimeout = setTimeout(() => {
-          timedOut = true;
-          timeoutPhase = "request";
-          upstreamRequest?.destroy(new ProxyTimeoutError("request"));
-        }, selectedRoute.requestTimeoutMs);
-        requestTimeout.unref();
-        upstreamRequest.once("socket", (socket) => {
-          if (!socket.connecting) return;
-          connectTimeout = setTimeout(() => {
-            timedOut = true;
-            timeoutPhase = "connect";
-            upstreamRequest?.destroy(new ProxyTimeoutError("connect"));
-          }, Math.min(selectedRoute.requestTimeoutMs, 5_000));
-          connectTimeout.unref();
-          socket.once("connect", () => {
-            if (connectTimeout) clearTimeout(connectTimeout);
-            connectTimeout = undefined;
-          });
-        });
-        upstreamRequest.once("response", (upstreamResponse) => {
-          upstreamResponse.once("end", () => {
-            if (requestTimeout) clearTimeout(requestTimeout);
-            requestTimeout = undefined;
-          });
-        });
-        upstreamRequest.once("error", (error: Error) => {
-          if (response.destroyed || response.writableEnded) return;
-          if (response.headersSent) {
-            errorCategory = timedOut
-              ? timeoutPhase === "connect"
-                ? "upstream_connect_timeout"
-                : "upstream_timeout"
-              : "upstream_error";
-            response.destroy();
-            return;
-          }
-          const failure = errorStatus(
-            timedOut
-              ? new ProxyTimeoutError(timeoutPhase ?? "request")
-              : error,
-          );
-          statusCode = failure.statusCode;
-          errorCategory = failure.code;
-          sendProxyError(response, requestId, statusCode, failure.code);
-          request.resume();
-        });
-
-        const bodyLimiter = new RequestBodyLimiter(
-          requestConfiguration.maxRequestBodyBytes,
-        );
-        bodyLimiter.once("error", (error: Error) => {
-          if (response.destroyed || response.writableEnded) return;
-          if (error instanceof RequestBodyLimitError) {
-            request.unpipe(bodyLimiter);
-            bodyLimiter.unpipe(upstreamRequest);
-            upstreamRequest?.destroy();
-            statusCode = 413;
-            errorCategory = "request_body_too_large";
-            sendProxyError(response, requestId, statusCode, "request_body_too_large");
-            request.resume();
-            return;
-          }
-          upstreamRequest?.destroy(error);
-        });
         request.once("aborted", () => {
           errorCategory = "client_disconnected";
           upstreamRequest?.destroy();
         });
-        request.pipe(bodyLimiter).pipe(upstreamRequest);
+
+        for (const origin of candidates) {
+          if (
+            response.destroyed ||
+            attemptedOriginKeys.size >= maximumAttempts
+          ) break;
+          const originKey = proxyOriginRoutingKey(origin);
+          if (attemptedOriginKeys.has(originKey)) continue;
+          attemptedOriginKeys.add(originKey);
+          originStartedAt = Date.now();
+
+          const remainingBudget = failoverDeadline - Date.now();
+          if (settings.failoverEnabled && remainingBudget <= 0) {
+            lastFailure = {
+              statusCode: 504,
+              code: "upstream_timeout",
+              category: "failover_budget_exceeded",
+            };
+            break;
+          }
+
+          let pinnedAddresses: readonly ResolvedOriginAddress[];
+          try {
+            const resolutionTimeoutMs = Math.max(
+              1,
+              Math.min(
+                origin.connectTimeoutMs,
+                origin.requestTimeoutMs,
+                settings.failoverEnabled ? remainingBudget : origin.requestTimeoutMs,
+              ),
+            );
+            pinnedAddresses = await Promise.race([
+              validateResolvedOriginAddresses(
+                requestConfiguration,
+                selectedRoute,
+                resolver,
+                origin,
+              ),
+              new Promise<never>((_resolve, reject) => {
+                requestTimeout = setTimeout(
+                  () => reject(new ProxyTimeoutError("resolution")),
+                  resolutionTimeoutMs,
+                );
+              }),
+            ]);
+          } catch (error) {
+            if (requestTimeout) clearTimeout(requestTimeout);
+            requestTimeout = undefined;
+            if (response.destroyed) return;
+            const failure = errorStatus(error);
+            lastFailure = {
+              statusCode: error instanceof ProxyTimeoutError ? 504 : 502,
+              code: failure.code,
+              category: error instanceof ProxyTimeoutError
+                ? "origin_resolution_timeout"
+                : "origin_resolution_failed",
+            };
+            const exclusionKey = `${host.hostname}\0${originKey}`;
+            if (settings.failoverEnabled) {
+              temporaryOriginExclusions.set(exclusionKey, Date.now() + 1_000);
+            }
+            logger.error("Proxy origin resolution failed", {
+              requestId,
+              originId: origin.originId ?? "legacy",
+              failureClass: lastFailure.category,
+            });
+            if (Date.now() >= failoverDeadline) break;
+            continue;
+          } finally {
+            if (requestTimeout) clearTimeout(requestTimeout);
+            requestTimeout = undefined;
+          }
+          if (response.destroyed) return;
+
+          const attemptResult = await new Promise<
+            | { readonly kind: "response" }
+            | { readonly kind: "client_error" }
+            | {
+              readonly kind: "failure";
+              readonly error: unknown;
+              readonly retrySafe: boolean;
+              readonly category: string;
+            }
+          >((resolve) => {
+            let settled = false;
+            let transportReady = false;
+            let responseReceived = false;
+            let attemptAgent: http.Agent | undefined;
+            let responseTimeout: NodeJS.Timeout | undefined;
+            let budgetTimeout: NodeJS.Timeout | undefined;
+            let totalTimeout: NodeJS.Timeout | undefined;
+            let attemptConnectTimeout: NodeJS.Timeout | undefined;
+            let attemptTimeoutPhase: ProxyTimeoutError["phase"] = "request";
+
+            const clearAttemptTimers = (): void => {
+              if (responseTimeout) clearTimeout(responseTimeout);
+              if (budgetTimeout) clearTimeout(budgetTimeout);
+              if (totalTimeout) clearTimeout(totalTimeout);
+              if (attemptConnectTimeout) clearTimeout(attemptConnectTimeout);
+            };
+            const handleUpstreamResponse = (
+              upstreamResponse: IncomingMessage,
+            ): void => {
+              if (settled || response.destroyed) {
+                upstreamResponse.destroy();
+                return;
+              }
+              responseReceived = true;
+              settled = true;
+              if (budgetTimeout) clearTimeout(budgetTimeout);
+              if (responseTimeout) clearTimeout(responseTimeout);
+              if (attemptConnectTimeout) clearTimeout(attemptConnectTimeout);
+              upstreamResponseStream = upstreamResponse;
+              originDurationMs = Math.max(0, Date.now() - (originStartedAt ?? Date.now()));
+              statusCode = upstreamResponse.statusCode ?? 502;
+              const responseHeaders = filterProxyHeaders(
+                upstreamResponse.headers,
+                connectionTokens(upstreamResponse.headers),
+                "response",
+              );
+              responseHeaders["x-request-id"] = requestId;
+              try {
+                response.writeHead(statusCode, responseHeaders);
+              } catch {
+                errorCategory = "invalid_upstream_headers";
+                upstreamResponse.destroy();
+                response.destroy();
+                resolve({ kind: "response" });
+                return;
+              }
+              temporaryOriginExclusions.delete(`${host.hostname}\0${originKey}`);
+              upstreamResponse.once("aborted", () => {
+                errorCategory = "upstream_response_failed";
+                if (!response.destroyed) response.destroy();
+              });
+              upstreamResponse.once("error", () => {
+                errorCategory = "upstream_response_failed";
+                if (!response.destroyed) response.destroy();
+              });
+              upstreamResponse.once("end", () => {
+                if (totalTimeout) clearTimeout(totalTimeout);
+                if (requestTimeout === totalTimeout) requestTimeout = undefined;
+                totalTimeout = undefined;
+              });
+              upstreamResponse.pipe(response);
+              resolve({ kind: "response" });
+            };
+
+            const connectionFactory = options.testOnlyCreateConnection;
+            if (connectionFactory) {
+              attemptAgent = new http.Agent({ keepAlive: false });
+              attemptAgent.createConnection = () => connectionFactory();
+              upstreamAgent = attemptAgent;
+            }
+            const requestHeaders = filterProxyHeaders(
+              request.headers,
+              connectionTokens(request.headers),
+            );
+            requestHeaders.host = makeOriginHostHeader(origin);
+            requestHeaders["x-forwarded-for"] =
+              request.socket.remoteAddress ?? "unknown";
+            requestHeaders["x-forwarded-host"] = host.hostname;
+            requestHeaders["x-forwarded-proto"] = "http";
+            requestHeaders["x-request-id"] = requestId;
+            requestHeaders.via = "1.1 novaedge-local";
+            const requestOptions: http.RequestOptions = {
+              hostname: origin.originHostname,
+              port: origin.originPort,
+              method: request.method,
+              path: `${origin.originBasePath}${requestTarget}`,
+              headers: requestHeaders,
+              agent: attemptAgent ?? false,
+              lookup: pinnedLookup(pinnedAddresses),
+              maxHeaderSize: requestConfiguration.maxHeaderSizeBytes,
+            };
+            const attemptRequest = origin.originProtocol === "https"
+              ? https.request(
+                {
+                  ...requestOptions,
+                  rejectUnauthorized: origin.tlsVerification,
+                  ...(options.testOnlyHttpsCa
+                    ? { ca: options.testOnlyHttpsCa }
+                    : {}),
+                  ...(isIP(origin.originHostname) === 0
+                    ? { servername: origin.originHostname }
+                    : {}),
+                },
+                handleUpstreamResponse,
+              )
+              : http.request(requestOptions, handleUpstreamResponse);
+            upstreamRequest = attemptRequest;
+            const fail = (
+              error: unknown,
+              category: string,
+              retrySafe: boolean,
+            ): void => {
+              if (settled || responseReceived) return;
+              settled = true;
+              clearAttemptTimers();
+              attemptRequest.destroy();
+              attemptAgent?.destroy();
+              if (upstreamRequest === attemptRequest) upstreamRequest = undefined;
+              if (upstreamAgent === attemptAgent) upstreamAgent = undefined;
+              resolve({ kind: "failure", error, retrySafe, category });
+            };
+
+            totalTimeout = setTimeout(() => {
+              attemptTimeoutPhase = "request";
+              attemptRequest?.destroy(new ProxyTimeoutError("request"));
+            }, origin.requestTimeoutMs);
+            requestTimeout = totalTimeout;
+            if (settings.failoverEnabled) {
+              budgetTimeout = setTimeout(() => {
+                attemptTimeoutPhase = "request";
+                attemptRequest?.destroy(new ProxyTimeoutError("request"));
+              }, Math.max(1, failoverDeadline - Date.now()));
+            }
+            attemptRequest.once("socket", (socket) => {
+              attemptConnectTimeout = setTimeout(() => {
+                attemptTimeoutPhase = "connect";
+                attemptRequest?.destroy(new ProxyTimeoutError("connect"));
+              }, Math.min(origin.connectTimeoutMs, origin.requestTimeoutMs));
+              const markReady = (): void => {
+                transportReady = true;
+                if (attemptConnectTimeout) clearTimeout(attemptConnectTimeout);
+                attemptConnectTimeout = undefined;
+              };
+              if (origin.originProtocol === "https") {
+                socket.once("secureConnect", markReady);
+              } else {
+                socket.once("connect", markReady);
+                if (!socket.connecting) markReady();
+              }
+            });
+            attemptRequest.once("finish", () => {
+              if (responseReceived || settled) return;
+              responseTimeout = setTimeout(() => {
+                attemptTimeoutPhase = "request";
+                attemptRequest?.destroy(new ProxyTimeoutError("request"));
+              }, origin.responseTimeoutMs);
+            });
+            attemptRequest.once("error", (error: Error) => {
+              if (responseReceived || response.destroyed || response.writableEnded) return;
+              const normalizedError = error instanceof ProxyTimeoutError
+                ? new ProxyTimeoutError(attemptTimeoutPhase)
+                : error;
+              const category = normalizedError instanceof ProxyTimeoutError
+                ? normalizedError.phase === "connect"
+                  ? "upstream_connect_timeout"
+                  : "upstream_timeout"
+                : "upstream_connection_failed";
+              fail(
+                normalizedError,
+                category,
+                bodyIsEmpty && methodIsIdempotent && !transportReady,
+              );
+            });
+            if (!bodyIsEmpty) {
+              const limiter = new RequestBodyLimiter(
+                requestConfiguration.maxRequestBodyBytes,
+              );
+              limiter.once("error", (error: Error) => {
+                if (error instanceof RequestBodyLimitError) {
+                  request.unpipe(limiter);
+                  limiter.unpipe(attemptRequest);
+                  attemptRequest?.destroy();
+                  if (settled) return;
+                  settled = true;
+                  clearAttemptTimers();
+                  statusCode = 413;
+                  errorCategory = "request_body_too_large";
+                  sendProxyError(response, requestId, 413, "request_body_too_large");
+                  request.resume();
+                  resolve({ kind: "client_error" });
+                  return;
+                }
+                attemptRequest?.destroy(error);
+              });
+              request.pipe(limiter).pipe(attemptRequest);
+            } else {
+              attemptRequest.end();
+            }
+          });
+
+          if (attemptResult.kind === "response") {
+            return;
+          }
+          if (attemptResult.kind === "client_error") {
+            return;
+          }
+          const failure = errorStatus(attemptResult.error);
+          lastFailure = {
+            statusCode: failure.statusCode,
+            code: failure.code,
+            category: attemptResult.category,
+          };
+          const exclusionKey = `${host.hostname}\0${originKey}`;
+          if (settings.failoverEnabled) {
+            temporaryOriginExclusions.set(exclusionKey, Date.now() + 1_000);
+          }
+          logger.error("Proxy origin request failed", {
+            requestId,
+            originId: origin.originId ?? "legacy",
+            failureClass: attemptResult.category,
+          });
+          if (
+            !attemptResult.retrySafe ||
+            attemptedOriginKeys.size >= maximumAttempts ||
+            Date.now() >= failoverDeadline
+          ) break;
+        }
+
+        if (response.destroyed || response.writableEnded) return;
+        const failure = lastFailure ?? {
+          statusCode: 503,
+          code: "origin_unavailable",
+          category: "no_eligible_origin",
+        };
+        statusCode = failure.statusCode;
+        errorCategory = failure.category;
+        const publicErrorCode = failure.statusCode === 504
+          ? failure.code
+          : failure.code === "upstream_error"
+          ? "upstream_error"
+          : "upstream_unavailable";
+        sendProxyError(response, requestId, failure.statusCode, publicErrorCode);
+        request.resume();
       })().catch((error: unknown) => {
         if (response.destroyed || response.writableEnded) return;
         const failure = errorStatus(error);
@@ -759,6 +998,8 @@ export async function createProxyHttpServer(
         );
       }
       const applicationIds = new Set<string>();
+      const applicationRoutes = new Set<string>();
+      const allowedRoutingStateKeys = new Set<string>();
       for (const application of applications) {
         if (
           !application.applicationId ||
@@ -773,9 +1014,71 @@ export async function createProxyHttpServer(
             "Runtime application metadata is invalid",
           );
         }
+        const appConfiguration = parseProxyConfiguration(application.configuration);
+        if (configurationHash(appConfiguration) !== application.hash) {
+          throw new ProxyConfigurationError(
+            "Runtime application snapshot hash does not match",
+          );
+        }
+        const originKeys = new Set(
+          appConfiguration.routes.flatMap((route) =>
+            getProxyRouteOrigins(route).map(proxyOriginRoutingKey),
+          ),
+        );
+        for (const origin of application.routingState?.origins ?? []) {
+          if (!originKeys.has(origin.originKey)) {
+            throw new ProxyConfigurationError(
+              "Runtime origin routing state is invalid",
+            );
+          }
+        }
+        for (const route of appConfiguration.routes) {
+          if (
+            !validatedConfiguration.routes.some(
+              (configuredRoute) => configuredRoute.hostname === route.hostname,
+            ) ||
+            applicationRoutes.has(route.hostname)
+          ) {
+            throw new ProxyConfigurationError(
+              "Runtime hostname is assigned to multiple applications",
+            );
+          }
+          applicationRoutes.add(route.hostname);
+          for (const origin of getProxyRouteOrigins(route)) {
+            allowedRoutingStateKeys.add(
+              `${route.hostname}\0${proxyOriginRoutingKey(origin)}`,
+            );
+          }
+        }
         applicationIds.add(application.applicationId);
       }
-      await validateConfigurationOrigins(validatedConfiguration, resolver);
+      if (
+        applicationRoutes.size !== validatedConfiguration.routes.length ||
+        validatedConfiguration.routes.some(
+          (route) => !applicationRoutes.has(route.hostname),
+        )
+      ) {
+        throw new ProxyConfigurationError(
+          "Runtime application routes do not match the aggregate configuration",
+        );
+      }
+
+      const routingByHostname = createRouteRuntimeStates(applications);
+      for (const key of temporaryOriginExclusions.keys()) {
+        if (!allowedRoutingStateKeys.has(key)) {
+          temporaryOriginExclusions.delete(key);
+        }
+      }
+      const activeHostnames = new Set(validatedConfiguration.routes.map((route) => route.hostname));
+      for (const state of [
+        originSelectionState.roundRobinCursors,
+        originSelectionState.priorityCursors,
+        originSelectionState.weightedCurrent,
+      ]) {
+        for (const hostname of state.keys()) {
+          if (!activeHostnames.has(hostname)) state.delete(hostname);
+        }
+      }
 
       activeSnapshot = {
         configuration: validatedConfiguration,
@@ -784,7 +1087,14 @@ export async function createProxyHttpServer(
         ),
         generation,
         hash,
-        applications: applications.map((application) => ({ ...application })),
+        applications: applications.map((application) => ({
+          applicationId: application.applicationId,
+          organizationId: application.organizationId,
+          versionId: application.versionId,
+          version: application.version,
+          hash: application.hash,
+        })),
+        routingByHostname,
       };
       logger.info("Proxy runtime configuration synchronized", {
         generation,

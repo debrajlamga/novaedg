@@ -8,6 +8,7 @@ import { parseProxyConfiguration } from "./proxy-config.js";
 import {
   createProxyRuntimeManifest,
   parseProxyRuntimeManifest,
+  proxyRuntimeManifestHash,
   readProxySyncFile,
   syncFilePath,
   writeProxySyncFile,
@@ -115,6 +116,28 @@ test("runtime manifests reject hostname collisions across applications", () => {
     () => createProxyRuntimeManifest(1, [first, second], configuration),
     /hostname/,
   );
+});
+
+test("runtime manifests accept pre-M8.4 snapshots without dynamic routing state", () => {
+  const legacyApplication = application(
+    "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    "legacy.example.test",
+  );
+  const manifest = {
+    schemaVersion: 1,
+    generation: 1,
+    hash: proxyRuntimeManifestHash(
+      [legacyApplication],
+      legacyApplication.configuration,
+    ),
+    applications: [legacyApplication],
+    configuration: legacyApplication.configuration,
+  };
+  const parsed = parseProxyRuntimeManifest(manifest);
+  assert.equal(parsed.applications[0]?.routingState, undefined);
+  assert.equal(parsed.configuration.routes[0]?.hostname, "legacy.example.test");
 });
 
 test("runtime synchronization files are atomically persisted with private permissions", async () => {
