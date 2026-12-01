@@ -3,6 +3,10 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   output: "standalone",
+  allowedDevOrigins: ["127.0.0.1", "localhost"],
+  experimental: {
+    cpus: 1,
+  },
   async headers() {
     return [{
       source: "/:path*",

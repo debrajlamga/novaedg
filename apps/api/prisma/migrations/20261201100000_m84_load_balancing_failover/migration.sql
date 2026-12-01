@@ -36,3 +36,11 @@ ALTER TABLE "ProxyOrigin"
     DROP CONSTRAINT "ProxyOrigin_priority_weight_check",
     ADD CONSTRAINT "ProxyOrigin_priority_weight_check"
     CHECK ("priority" BETWEEN 0 AND 1000 AND "weight" BETWEEN 1 AND 10000);
+
+ALTER TABLE "ProxyOriginHealthJob"
+    RENAME CONSTRAINT "ProxyOriginHealthJob_origin_fkey"
+    TO "ProxyOriginHealthJob_organizationId_proxyOriginId_fkey";
+
+ALTER TABLE "ProxyOriginHealthAttempt"
+    RENAME CONSTRAINT "ProxyOriginHealthAttempt_origin_fkey"
+    TO "ProxyOriginHealthAttempt_organizationId_proxyOriginId_fkey";

@@ -898,6 +898,10 @@ body:has(.dashboard-shell) .announcement { display: none; }
 .dashboard-details code { color: #495b62; font-size: 11px; }
 .dashboard-project-focus .dashboard-badge { margin-left: auto; }
 .dashboard-table-wrap { max-width: 100%; margin-top: 19px; overflow-x: auto; border: 1px solid #e2e8e4; border-radius: 7px; }
+.dashboard-card,
+.dashboard-table-wrap,
+.dashboard-table-wrap > table { min-width: 0; }
+.dashboard-table-wrap { width: 100%; contain: inline-size; }
 .dashboard-table { width: 100%; min-width: 650px; border-collapse: collapse; text-align: left; }
 .dashboard-table th,
 .dashboard-table td { padding: 12px 14px; border-bottom: 1px solid #e8edea; font-size: 12px; }
@@ -1100,6 +1104,8 @@ body:has(.dashboard-shell) .announcement { display: none; }
   .dashboard-nav a { min-height: 40px; padding: 9px; font-size: 11px; }
   .dashboard-page__heading h1 { font-size: 32px; }
   .dashboard-card { padding: 18px 15px; }
+  .dashboard-card { width: 100%; max-width: 100%; overflow: hidden; }
+  .dashboard-table-wrap { max-width: 100%; }
   .dns-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .dns-stat { min-height: 72px; padding: 12px; }
   .dns-stat strong { font-size: 21px; }

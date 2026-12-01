@@ -1,6 +1,7 @@
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
+import { Prisma } from "./generated/prisma/client.js";
 import { requireSession } from "./auth.js";
 import {
   elevatedOrganizationRoles,
@@ -247,16 +248,36 @@ export async function registerProxyControlRoutes(
       );
       if (!member) return;
       try {
-        const result = await server.prisma.$transaction((transaction) =>
-          activateProxyConfigurationVersion(
-            transaction,
-            application.organizationId,
-            application.id,
-            request.body.configurationVersionId,
-            member.userId,
-            request.id,
-          ),
-        );
+        let result: Awaited<ReturnType<typeof activateProxyConfigurationVersion>> = {
+          status: "FAILED",
+          configurationVersionId: null,
+          previousConfigurationVersionId: null,
+          errorCode: "activation_failed",
+        };
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try {
+            result = await server.prisma.$transaction((transaction) =>
+              activateProxyConfigurationVersion(
+                transaction,
+                application.organizationId,
+                application.id,
+                request.body.configurationVersionId,
+                member.userId,
+                request.id,
+              ),
+            );
+            break;
+          } catch (error) {
+            if (
+              !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+              error.code !== "P2034" ||
+              attempt === 2
+            ) {
+              throw error;
+            }
+            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+          }
+        }
         if (result.status === "FAILED") {
           return sendApiError(
             reply,

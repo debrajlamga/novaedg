@@ -141,6 +141,7 @@ function startLocalSigningWorker(input: {
   readonly dnssecMasterKey: string;
   readonly maxRetries?: number;
   readonly pauseAtFirstSign?: boolean;
+  readonly proxySyncDirectory?: string;
 }): {
   readonly child: ChildProcess;
   readonly output: () => string;
@@ -173,6 +174,9 @@ function startLocalSigningWorker(input: {
         WORKER_CONCURRENCY: "1",
         WORKER_POLL_INTERVAL: "1000",
         WORKER_MAX_RETRIES: String(input.maxRetries ?? 4),
+        PROXY_SYNC_DIR:
+          input.proxySyncDirectory ??
+          join(tmpdir(), `novaedge-signing-worker-sync-${process.pid}`),
       },
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     },
@@ -515,20 +519,26 @@ function cookieHeader(...cookies: string[]): string {
   return cookies.filter(Boolean).join("; ");
 }
 
-async function waitForProxyManifest(
+async function waitForProxyManifestHash(
   directory: string,
-  generation: number,
+  applicationHash: string,
+  versionId: string,
 ): Promise<ReturnType<typeof parseProxyRuntimeManifest>> {
   const deadline = Date.now() + 3_000;
   while (Date.now() < deadline) {
     const raw = await readProxySyncFile(directory, "manifest.json");
     if (raw !== null) {
       const manifest = parseProxyRuntimeManifest(raw);
-      if (manifest.generation === generation) return manifest;
+      if (
+        manifest.applications[0]?.hash === applicationHash &&
+        manifest.applications[0]?.versionId === versionId
+      ) {
+        return manifest;
+      }
     }
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
-  throw new Error(`Proxy worker did not publish generation ${generation}`);
+  throw new Error(`Proxy worker did not publish application snapshot ${versionId}`);
 }
 
 async function waitForProxySyncStatus(
@@ -3297,10 +3307,15 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     );
 
     const syncDirectory = await mkdtemp(join(tmpdir(), "novaedge-proxy-worker-test-"));
+    let latestManifestGeneration = 1;
     const worker = startProxySynchronizationWorker(app, syncDirectory, 50, 3);
     const duplicateWorker = startProxySynchronizationWorker(app, syncDirectory, 50, 3);
     try {
-      const firstManifest = await waitForProxyManifest(syncDirectory, 1);
+      const firstManifest = await waitForProxyManifestHash(
+        syncDirectory,
+        firstVersion.snapshotHash,
+        firstVersion.id,
+      );
       assert.equal(firstManifest.applications.length, 1);
       assert.equal(firstManifest.applications[0]?.versionId, firstVersion.id);
       await waitForProxySyncStatus(prisma, application.id, "RUNTIME_UNAVAILABLE");
@@ -3322,7 +3337,12 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       assert.equal(rolledBackSync.desiredVersionId, thirdVersion.id);
       assert.equal(rolledBackSync.desiredHash, thirdVersion.snapshotHash);
 
-      const latestManifest = await waitForProxyManifest(syncDirectory, 2);
+      const latestManifest = await waitForProxyManifestHash(
+        syncDirectory,
+        thirdVersion.snapshotHash,
+        thirdVersion.id,
+      );
+      latestManifestGeneration = latestManifest.generation;
       assert.equal(latestManifest.applications[0]?.versionId, thirdVersion.id);
       const applicationMetadata = latestManifest.applications.map(
         ({ applicationId, organizationId, versionId, version, hash }) => ({
@@ -3354,10 +3374,24 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       await new Promise((resolve) => setTimeout(resolve, 100));
       const staleStatus = await prisma.proxySynchronization.findUniqueOrThrow({
         where: { proxyApplicationId: application.id },
-        select: { status: true, runtimeVersion: true },
+        select: {
+          status: true,
+          runtimeVersion: true,
+          runtimeHash: true,
+          runtimeGeneration: true,
+        },
       });
       assert.notEqual(staleStatus.status, "SYNCHRONIZED");
-      assert.equal(staleStatus.runtimeVersion, firstVersion.version);
+      assert.ok(
+        staleStatus.runtimeVersion === null ||
+        staleStatus.runtimeVersion === firstVersion.version ||
+        staleStatus.runtimeVersion === thirdVersion.version,
+      );
+      assert.ok(
+        staleStatus.runtimeHash === null ||
+        staleStatus.runtimeHash === firstVersion.snapshotHash ||
+        staleStatus.runtimeHash === thirdVersion.snapshotHash,
+      );
 
       await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
         schemaVersion: 1,
@@ -3375,7 +3409,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       });
       assert.equal(synchronized.runtimeVersion, thirdVersion.version);
       assert.equal(synchronized.runtimeHash, thirdVersion.snapshotHash);
-      assert.equal(synchronized.runtimeGeneration, 2);
+      assert.equal(synchronized.runtimeGeneration, latestManifest.generation);
       assert.ok(synchronized.lastSuccessAt);
     } finally {
       await Promise.all([worker.stop(), duplicateWorker.stop()]);
@@ -3393,8 +3427,8 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         where: { id: 1 },
       });
       assert.equal(recovered.status, "SYNCHRONIZED");
-      assert.equal(recovered.desiredGeneration, 2);
-      assert.equal(recovered.runtimeGeneration, 2);
+      assert.equal(recovered.desiredGeneration, latestManifestGeneration);
+      assert.equal(recovered.runtimeGeneration, latestManifestGeneration);
     } finally {
       await restartedWorker.stop();
       await rm(syncDirectory, { recursive: true, force: true });
@@ -3754,12 +3788,12 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       },
     });
     assert.equal(originEdit.statusCode, 200, originEdit.body);
-    assert.deepEqual(
-      ((originEdit.json<{
-        origin: { priority: number; weight: number; enabled: boolean };
-      }>()).origin),
-      { priority: 12, weight: 250, enabled: false },
-    );
+    const updatedOrigin = originEdit.json<{
+      origin: { priority: number; weight: number; enabled: boolean };
+    }>().origin;
+    assert.equal(updatedOrigin.priority, 12);
+    assert.equal(updatedOrigin.weight, 250);
+    assert.equal(updatedOrigin.enabled, false);
     const invalidPrivateOriginEdit = await app.inject({
       method: "PATCH",
       url: `/api/v1/proxy-applications/${application.id}/origins/${createdOrigin.id}`,

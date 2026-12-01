@@ -156,13 +156,19 @@
   checks at 360, 390, 768, 1024, 1440 and 1920 px found no document overflow.
   No public production monitoring is claimed. See
   [M8.3 report](docs/M8.3_ORIGIN_HEALTH_MONITORING.md).
-- **M8.4 — INCOMPLETE (local implementation; review required).** Multi-origin
-  round robin, smooth weighted round robin, priority routing, synchronized
-  health/hostname eligibility and conservative bounded failover are
-  implemented. Focused proxy tests pass 59/59; Web tests pass 10/10; typechecks,
-  lint, production builds and Prisma validation pass. No disposable database
-  was available, so migration/API integration, full workspace gates and
-  API-backed dashboard settings could not be verified. The browser shell
-  showed no overflow at 360/390/768/1024/1440/1920 px but reported `Failed to
-  fetch`; this is not dashboard feature verification. M8.5 remains not started.
-  See [M8.4 report](docs/M8.4_LOAD_BALANCING_FAILOVER.md).
+- **M8.4 — PASS (local acceptance; review required before next milestone).**
+  Multi-origin round robin, smooth weighted round robin, priority routing,
+  synchronized health/hostname eligibility, bounded failover and conservative
+  request replay controls are verified. Two consecutive complete
+  `npm run check` gates passed: API 132/132 and Web 10/10 each, no skips,
+  TypeScript/ESLint/build passed, and all 76 Web routes were generated with one
+  worker. Each gate used a separate loopback disposable database with all 15
+  migrations applied and up to date; the development database was not
+  contacted. Real runtime acknowledgement matched desired/actual versions and
+  hashes, the dashboard reported `SYNCHRONIZED`, and authenticated responsive
+  browser checks passed at 360/390/768/1024/1440/1920 px. The historical
+  intermittent prerender error remains unexplained but did not recur in
+  targeted builds or either gate. M8.5 remains not started. See
+  [M8.4 report](docs/M8.4_LOAD_BALANCING_FAILOVER.md),
+  [remediation report](docs/M8.4_ACCEPTANCE_REMEDIATION.md), and
+  [runtime/build closure report](docs/M8.4_RUNTIME_BUILD_CLOSURE.md).

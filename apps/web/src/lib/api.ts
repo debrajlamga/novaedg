@@ -9,7 +9,7 @@ export class ApiError extends Error {
 }
 
 const apiBase =
-  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://localhost:3001";
+  process.env.NEXT_PUBLIC_API_BASE_URL ?? "http://127.0.0.1:3001";
 
 async function fetchApi(
   path: string,
