@@ -49,8 +49,17 @@ export function createRateLimit(
   return async (request, reply) => {
     const now = new Date();
     const resetAt = new Date(now.getTime() + windowMs);
+    const principalId =
+      request.auth?.kind === "session"
+        ? `session:${request.auth.userId}`
+        :         request.auth?.kind === "api-key"
+            ? `api-key:${request.auth.organizationId}:${request.auth.userId}`
+          : "anonymous";
+    const params = request.params as Record<string, unknown>;
+    const resourceId =
+      typeof params.id === "string" ? params.id : "";
     const bucketKey = createHash("sha256")
-      .update(`${request.routeOptions.url}:${request.ip}`)
+      .update(`${request.routeOptions.url}:${principalId}:${resourceId}:${request.ip}`)
       .digest("hex");
     const [bucket] = await request.server.prisma.$queryRaw<
       Array<{ count: number; resetAt: Date }>
@@ -73,6 +82,14 @@ export function createRateLimit(
     if (!bucket) {
       throw new Error("Rate-limit bucket was not returned by PostgreSQL");
     }
+    const remaining = Math.max(0, limit - bucket.count);
+    const resetAfter = Math.max(
+      0,
+      Math.ceil((bucket.resetAt.getTime() - now.getTime()) / 1000),
+    );
+    reply.header("RateLimit-Limit", String(limit));
+    reply.header("RateLimit-Remaining", String(remaining));
+    reply.header("RateLimit-Reset", String(resetAfter));
 
     requestsSinceCleanup += 1;
     if (requestsSinceCleanup >= 100) {
@@ -83,11 +100,7 @@ export function createRateLimit(
     }
 
     if (bucket && bucket.count > limit) {
-      const retryAfter = Math.max(
-        1,
-        Math.ceil((bucket.resetAt.getTime() - now.getTime()) / 1000),
-      );
-      reply.header("retry-after", String(retryAfter));
+      reply.header("retry-after", String(Math.max(1, resetAfter)));
       sendApiError(reply, request.id, 429, "rate_limited", "Too many requests");
     }
   };

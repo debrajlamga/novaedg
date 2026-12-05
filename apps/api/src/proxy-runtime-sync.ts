@@ -31,6 +31,11 @@ function observedManifestMetadata(value: unknown): {
 }
 
 function safeRuntimeErrorCode(error: unknown): string {
+  if (error instanceof Error && error.message.includes("TLS certificate")) {
+    return error.message.includes("unavailable")
+      ? "tls_certificate_unavailable"
+      : "tls_certificate_validation_failed";
+  }
   if (error instanceof Error && error.message.includes("cache storage")) {
     return "cache_storage_unavailable";
   }
@@ -82,6 +87,7 @@ export function startProxyRuntimeSynchronization(
       activeGeneration: active.generation,
       activeHash: active.hash,
       applications: active.applications,
+      tlsCertificates: active.tlsCertificates,
       cacheMetrics: active.cacheMetrics.map((application) => ({
         organizationId: application.organizationId,
         applicationId: application.applicationId,

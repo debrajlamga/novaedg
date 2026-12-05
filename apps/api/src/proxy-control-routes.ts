@@ -19,6 +19,25 @@ import {
   ProxyControlError,
 } from "./proxy-control.js";
 
+async function retryProxyControlTransaction<T>(
+  operation: () => Promise<T>,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (
+        !(error instanceof Prisma.PrismaClientKnownRequestError) ||
+        error.code !== "P2034" ||
+        attempt === 2
+      ) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
+    }
+  }
+}
+
 async function findProxyApplication(
   server: FastifyInstance,
   proxyApplicationId: string,
@@ -61,6 +80,10 @@ export async function registerProxyControlRoutes(
             transaction,
             application.organizationId,
             application.id,
+            {
+              localDevelopmentOriginAddresses:
+                server.appConfig.proxyLocalDevelopmentOriginAddresses,
+            },
           ),
         );
         return reply.send({
@@ -98,6 +121,10 @@ export async function registerProxyControlRoutes(
             transaction,
             application.organizationId,
             application.id,
+            {
+              localDevelopmentOriginAddresses:
+                server.appConfig.proxyLocalDevelopmentOriginAddresses,
+            },
           ),
         );
         return reply.send({
@@ -143,6 +170,10 @@ export async function registerProxyControlRoutes(
             application.organizationId,
             application.id,
             member.userId,
+            {
+              localDevelopmentOriginAddresses:
+                server.appConfig.proxyLocalDevelopmentOriginAddresses,
+            },
           );
           await recordAudit(transaction, {
             actorId: member.userId,
@@ -248,36 +279,18 @@ export async function registerProxyControlRoutes(
       );
       if (!member) return;
       try {
-        let result: Awaited<ReturnType<typeof activateProxyConfigurationVersion>> = {
-          status: "FAILED",
-          configurationVersionId: null,
-          previousConfigurationVersionId: null,
-          errorCode: "activation_failed",
-        };
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try {
-            result = await server.prisma.$transaction((transaction) =>
-              activateProxyConfigurationVersion(
-                transaction,
-                application.organizationId,
-                application.id,
-                request.body.configurationVersionId,
-                member.userId,
-                request.id,
-              ),
-            );
-            break;
-          } catch (error) {
-            if (
-              !(error instanceof Prisma.PrismaClientKnownRequestError) ||
-              error.code !== "P2034" ||
-              attempt === 2
-            ) {
-              throw error;
-            }
-            await new Promise((resolve) => setTimeout(resolve, 10 * (attempt + 1)));
-          }
-        }
+        const result = await retryProxyControlTransaction(() =>
+          server.prisma.$transaction((transaction) =>
+            activateProxyConfigurationVersion(
+              transaction,
+              application.organizationId,
+              application.id,
+              request.body.configurationVersionId,
+              member.userId,
+              request.id,
+            ),
+          ),
+        );
         if (result.status === "FAILED") {
           return sendApiError(
             reply,
@@ -330,14 +343,16 @@ export async function registerProxyControlRoutes(
       );
       if (!member) return;
       try {
-        const result = await server.prisma.$transaction((transaction) =>
-          rollbackProxyConfigurationVersion(
-            transaction,
-            application.organizationId,
-            application.id,
-            request.body.configurationVersionId,
-            member.userId,
-            request.id,
+        const result = await retryProxyControlTransaction(() =>
+          server.prisma.$transaction((transaction) =>
+            rollbackProxyConfigurationVersion(
+              transaction,
+              application.organizationId,
+              application.id,
+              request.body.configurationVersionId,
+              member.userId,
+              request.id,
+            ),
           ),
         );
         if (result.status === "FAILED") {

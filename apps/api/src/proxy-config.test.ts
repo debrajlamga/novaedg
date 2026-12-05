@@ -42,8 +42,151 @@ test("proxy config validates explicit routes and applies loopback listener defau
     maxHeaderSizeBytes: 16_384,
     maxConcurrentRequests: 100,
     gracefulShutdownTimeoutMs: 5_000,
+    tlsCertificates: [],
     routes: [{ ...route, originBasePath: "" }],
   });
+});
+
+test("proxy rate-limit snapshots reject cross-tenant and mismatched application policy records", () => {
+  const rateLimit = {
+    id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",
+    organizationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    proxyApplicationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    hostname: null,
+    endpointPattern: null,
+    methods: [],
+    scopeTypes: ["SOURCE_IP"],
+    algorithm: "SLIDING_WINDOW",
+    action: "BLOCK",
+    priority: 1,
+    version: 1,
+    requestLimit: 10,
+    windowMs: 60_000,
+    bucketCapacity: null,
+    refillPerSecond: null,
+  };
+  const scopedRoute = {
+    ...route,
+    applicationId: rateLimit.proxyApplicationId,
+    organizationId: rateLimit.organizationId,
+    rateLimits: [rateLimit],
+  };
+  assert.equal(configuration({ routes: [scopedRoute] }).routes[0]?.rateLimits?.length, 1);
+  assert.throws(
+    () => configuration({ routes: [{ ...scopedRoute, rateLimits: [{ ...rateLimit, organizationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc" }] }] }),
+    ProxyConfigurationError,
+  );
+  assert.throws(
+    () => configuration({ routes: [{ ...scopedRoute, rateLimits: [{ ...rateLimit, proxyApplicationId: "dddddddd-dddd-4ddd-8ddd-dddddddddddd" }] }] }),
+    ProxyConfigurationError,
+  );
+});
+
+test("bot runtime snapshots restrict RATE_LIMIT to a compatible M11 source-IP policy", () => {
+  const rateLimit = {
+    id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",
+    organizationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    proxyApplicationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    hostname: null,
+    endpointPattern: null,
+    methods: [],
+    scopeTypes: ["SOURCE_IP"],
+    algorithm: "SLIDING_WINDOW",
+    action: "BLOCK",
+    priority: 1,
+    version: 1,
+    requestLimit: 10,
+    windowMs: 60_000,
+    bucketCapacity: null,
+    refillPerSecond: null,
+  };
+  const botManagement = {
+    id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+    organizationId: rateLimit.organizationId,
+    proxyApplicationId: rateLimit.proxyApplicationId,
+    hostname: null,
+    enabled: true,
+    defaultAction: "LOG",
+    rules: [{
+      id: "likely-bot-rate",
+      priority: 1,
+      classification: "LIKELY_BOT",
+      action: "RATE_LIMIT",
+      rateLimitPolicyId: rateLimit.id,
+    }],
+    frequencyLimit: 120,
+    mitigationSeconds: 30,
+    version: 1,
+  };
+  const scopedRoute = {
+    ...route,
+    applicationId: rateLimit.proxyApplicationId,
+    organizationId: rateLimit.organizationId,
+    rateLimits: [rateLimit],
+    botManagement,
+  };
+  assert.equal(configuration({ routes: [scopedRoute] }).routes[0]?.botManagement?.burstIntervalMs, 100);
+  assert.throws(
+    () => configuration({
+      routes: [{
+        ...scopedRoute,
+        rateLimits: [{ ...rateLimit, scopeTypes: ["SOURCE_IP", "ORGANIZATION"] }],
+      }],
+    }),
+    ProxyConfigurationError,
+  );
+});
+
+test("proxy DDoS snapshots validate tenant scope and bounded endpoint settings", () => {
+  const ddosProtection = {
+    id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",
+    organizationId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+    proxyApplicationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+    hostname: "app.example.test",
+    enabled: true,
+    emergencyMode: false,
+    sensitivity: "STANDARD",
+    windowMs: 10_000,
+    requestThreshold: 100,
+    expensiveRequestThreshold: 20,
+    expensiveEndpointPrefixes: ["/reports/export"],
+    baselineMultiplier: 3,
+    mitigationAction: "THROTTLE",
+    mitigationDurationSeconds: 30,
+    maxInflightOriginRequests: 25,
+    version: 1,
+  };
+  const scopedRoute = {
+    ...route,
+    applicationId: ddosProtection.proxyApplicationId,
+    organizationId: ddosProtection.organizationId,
+    ddosProtection,
+  };
+  assert.equal(configuration({ routes: [scopedRoute] }).routes[0]?.ddosProtection?.enabled, true);
+  assert.throws(
+    () => configuration({
+      routes: [{
+        ...scopedRoute,
+        ddosProtection: {
+          ...ddosProtection,
+          organizationId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+        },
+      }],
+    }),
+    ProxyConfigurationError,
+  );
+  assert.throws(
+    () => configuration({
+      routes: [{
+        ...scopedRoute,
+        ddosProtection: {
+          ...ddosProtection,
+          expensiveEndpointPrefixes: ["/reports?all=true"],
+        },
+      }],
+    }),
+    ProxyConfigurationError,
+  );
 });
 
 test("proxy route and origin hostnames are normalized and exact duplicates rejected", () => {

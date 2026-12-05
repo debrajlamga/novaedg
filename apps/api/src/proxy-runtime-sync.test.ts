@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { once } from "node:events";
+import { performance } from "node:perf_hooks";
 import {
   parseProxyConfiguration,
 } from "./proxy-config.js";
@@ -43,8 +44,8 @@ async function reservePort(): Promise<number> {
 }
 
 async function waitForAcknowledgement(directory: string, generation: number) {
-  const deadline = Date.now() + 2_000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 2_000;
+  while (performance.now() < deadline) {
     const raw = await readProxySyncFile(directory, "acknowledgement.json");
     if (raw !== null) {
       const acknowledgement = parseProxyRuntimeAcknowledgement(raw);
@@ -58,8 +59,8 @@ async function waitForAcknowledgement(directory: string, generation: number) {
 }
 
 async function waitForPurgeAcknowledgement(directory: string, purgeId: string) {
-  const deadline = Date.now() + 3_000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 3_000;
+  while (performance.now() < deadline) {
     const raw = await readProxySyncFile(
       directory,
       "cache-purge-acknowledgements.json",

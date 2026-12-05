@@ -5,6 +5,7 @@ import { log } from "./logger.js";
 import type { FastifyInstance } from "fastify";
 import { startDomainMonitor } from "./domain-monitor.js";
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
+import { startTlsCertificateWorker } from "./tls-certificate-worker.js";
 
 export { createAppServer };
 
@@ -12,6 +13,22 @@ export async function startServer(config: AppConfig): Promise<FastifyInstance> {
   const prisma = createPrismaClient(config.databaseUrl);
   await prisma.$connect();
   const server = createAppServer(config, prisma);
+  let monitor: ReturnType<typeof startDomainMonitor> | undefined;
+  let proxySynchronization:
+    | ReturnType<typeof startProxySynchronizationWorker>
+    | undefined;
+  let tlsCertificateWorker:
+    | ReturnType<typeof startTlsCertificateWorker>
+    | undefined;
+  if (config.workerEnabled) {
+    server.addHook("onClose", async () => {
+      await Promise.all([
+        monitor?.stop() ?? Promise.resolve(),
+        proxySynchronization?.stop() ?? Promise.resolve(),
+        tlsCertificateWorker?.stop() ?? Promise.resolve(),
+      ]);
+    });
+  }
   try {
     await server.listen({ port: config.port, host: config.host });
   } catch (error) {
@@ -19,25 +36,23 @@ export async function startServer(config: AppConfig): Promise<FastifyInstance> {
     throw error;
   }
   if (config.workerEnabled) {
-    const monitor = startDomainMonitor(
+    monitor = startDomainMonitor(
       server,
       config.workerPollInterval,
       config.workerConcurrency,
       config.workerMaxRetries,
     );
-    server.addHook("onClose", async () => {
-      await monitor.stop();
-    });
+    tlsCertificateWorker = startTlsCertificateWorker(
+      server,
+      config.workerPollInterval,
+    );
     if (config.proxySyncDirectory) {
-      const proxySynchronization = startProxySynchronizationWorker(
+      proxySynchronization = startProxySynchronizationWorker(
         server,
         config.proxySyncDirectory,
         config.workerPollInterval,
         config.workerMaxRetries,
       );
-      server.addHook("onClose", async () => {
-        await proxySynchronization.stop();
-      });
     }
   }
   return server;

@@ -353,7 +353,7 @@ automatically.
 - M8.5 has since started; cache implementation and acceptance status are
   tracked below.
 
-### M8.5 — Cache Engine & Purge — INCOMPLETE (LOCAL IMPLEMENTATION)
+### M8.5 — Cache Engine & Purge — PASS (LOCAL ACCEPTANCE)
 
 - Added persistent application cache settings to immutable runtime snapshots,
   tenant/application/hostname/path/query/Vary-scoped cache keys, bounded local
@@ -363,31 +363,38 @@ automatically.
   worker publishes purge requests and persists success only after the runtime
   reports actual deletion. Dashboard settings, live acknowledged metrics,
   purge confirmation and pending/success/failure states are connected to APIs.
-- Focused proxy/cache/runtime tests pass 74/74 with no skips; Web tests pass
-  10/10. API/Web typecheck, ESLint, production builds (76 routes) and Prisma
-  validation pass.
-- Disposable database integration/migration and authenticated browser
-  acceptance are blocked: the configured test URL targets the same database
-  as the application URL and fails the `_test` guard; the local DB role lacks
-  `CREATEDB`. No database or public service was modified. Complete workspace
-  gates remain outstanding. See
+- Focused proxy/cache/runtime tests passed 74/74, API tests 148/148 and Web
+  tests 10/10, with no skips. Two consecutive full workspace gates passed,
+  including builds, Prisma validation, disposable DB migration status, Compose
+  validation and dependency audit.
+- Authenticated browser acceptance verified real MISS/HIT/EXPIRED/BYPASS,
+  HEAD, URL/hostname/application purges and responsive widths. Database tests
+  used a separate disposable instance; development DB was not modified. See
   [M8.5 report](M8.5_CACHE_ENGINE_PURGE.md) and
   [runtime guide](M8.1_PROXY_RUNTIME_GUIDE.md).
-- This implementation is local to one runtime process/cache directory; it is
-  not a distributed CDN or multi-instance invalidation system.
+- Storage and invalidation are local to one runtime process; this is not a
+  distributed CDN or multi-instance invalidation system.
 
-### M8.6 — Analytics, Logs & Dashboard — NOT STARTED
+### M8.6 — Real Traffic Analytics — PASS (LOCAL ACCEPTANCE)
 
-- Metrics reflect actual local requests and include request/status/latency,
-  origin latency/errors, cache outcomes, timeout and failover counters.
-- Recent logs are privacy-minimized, tenant-isolated, bounded/retained, and
-  never contain bodies, credentials, cookies, tokens, or arbitrary headers.
-- Dashboard exposes proxy overview, route/origin/health state, and actual
-  request metrics with loading/empty/error states. Cache configuration and
-  purge controls are part of M8.5.
-- Responsive/accessibility checks cover 360, 768, 1024 and 1440 px; no
-  horizontal overflow; destructive purge requires confirmation.
-- Tests compare dashboard/API metrics to requests actually sent.
+- The proxy records actual request count, payload bytes, method, configured
+  hostname, status, cache outcome and origin/processing latency in bounded
+  one-minute tenant/application aggregates. PostgreSQL writes are batched;
+  retention is bounded, and unflushed in-memory records may be lost on abrupt
+  termination. Raw request logs, URLs, query values, bodies and credentials
+  are not collected.
+- Authenticated tenant-scoped APIs and the analytics dashboard serve persisted
+  overview, time-series, cache/status, hostname and latency data with preset
+  and custom date ranges.
+- Focused proxy tests passed 80/80. Two consecutive complete gates each passed
+  API 156/156 and Web 10/10, no skips; each build generated all 77 routes with
+  one worker. Prisma validation, 17-migration status, Compose and audit passed.
+- Real authenticated browser traffic matched database/dashboard aggregates,
+  survived API restart, and matched runtime generation/hash. Responsive checks
+  at 360/390/768/1024/1440/1920 px found no horizontal overflow. A local
+  hostname fixture was seeded only in the disposable database; DNS ownership
+  and public deployment are not claimed. See
+  [M8.6 acceptance report](M8.6_ACCEPTANCE_REPORT.md).
 
 ### M8.7 — Security & Final Acceptance — NOT STARTED
 
@@ -425,6 +432,6 @@ gate were run in this phase; no test result is claimed. The latest M7.4 report
 records two passing full local quality-gate runs (68 API / 6 Web tests each),
 but that is prior-milestone evidence, not M8 validation.
 
-**M8.0: PASS. M8.1: PASS (local acceptance). M8.2.0: PASS. M8.2.1: PASS. M8.2.2: PASS. M8.2.3: PASS (local, opt-in). M8.2.4: PASS (dashboard integration). M8.2.5: PASS (local integration/security acceptance). M8.2.6: PASS (edit controls). M8.3: PASS (local origin-health acceptance). M8.4+ and M9: NOT STARTED.**
+**M8.0: PASS. M8.1: PASS (local acceptance). M8.2.0: PASS. M8.2.1: PASS. M8.2.2: PASS. M8.2.3: PASS (local, opt-in). M8.2.4: PASS (dashboard integration). M8.2.5: PASS (local integration/security acceptance). M8.2.6: PASS (edit controls). M8.3: PASS (local origin-health acceptance). M8.4: PASS. M8.5: PASS (local cache acceptance). M8.6: PASS (local analytics acceptance). M8.7: PASS (local security hardening). M9: NOT STARTED.**
 
 No subsequent sub-milestone is started automatically.

@@ -132,7 +132,45 @@ function applicationKey(scope: Pick<ProxyCacheScope, "organizationId" | "applica
   return `${scope.organizationId}\0${scope.applicationId}`;
 }
 
+export function normalizeCacheRequestTarget(value: string): string {
+  if (
+    !value.startsWith("/") ||
+    value.startsWith("//") ||
+    value.includes("#") ||
+    value.includes("\\") ||
+    /[\u0000-\u0020\u007f]/.test(value)
+  ) {
+    throw new Error("Invalid cache request target");
+  }
+  const parts = value.split("?");
+  const rawPath = parts[0] ?? "/";
+  const rawQuery = parts.length > 1 ? parts.slice(1).join("?") : undefined;
+  const segments: string[] = [];
+  for (const segment of rawPath.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (/%2e(?:%2e)?/i.test(segment) ||
+      /%2f/i.test(segment) ||
+      /%5c/i.test(segment)) {
+      throw new Error("Unsafe cache path encoding");
+    }
+    if (segment === "..") {
+      segments.pop();
+      continue;
+    }
+    segments.push(segment);
+  }
+  let path = `/${segments.join("/")}`;
+  if (rawPath.endsWith("/") && path !== "/") path += "/";
+  const query = rawQuery === undefined
+    ? ""
+    : `?${rawQuery.split("&").filter((part) => part.length > 0).sort((left, right) =>
+      left.localeCompare(right),
+    ).join("&")}`;
+  return `${path}${query}`;
+}
+
 function makeBaseHash(scope: ProxyCacheScope, requestTarget: string): string {
+  const normalizedRequestTarget = normalizeCacheRequestTarget(requestTarget);
   return createHash("sha256")
     .update(scope.organizationId)
     .update("\0")
@@ -140,7 +178,7 @@ function makeBaseHash(scope: ProxyCacheScope, requestTarget: string): string {
     .update("\0")
     .update(scope.hostname)
     .update("\0")
-    .update(requestTarget)
+    .update(normalizedRequestTarget)
     .digest("hex");
 }
 
@@ -393,6 +431,7 @@ export class ProxyCacheStorage {
   ): Promise<ProxyCacheLookup> {
     await this.initialize();
     const counters = this.countersFor(scope);
+    requestTarget = normalizeCacheRequestTarget(requestTarget);
     const generation = this.currentGeneration(scope, requestTarget);
     const baseHash = makeBaseHash(scope, requestTarget);
     const candidates = this.entriesByBase.get(baseHash);
@@ -517,6 +556,12 @@ export class ProxyCacheStorage {
   }): Promise<Transform | null> {
     await this.initialize();
     const { scope } = input;
+    let normalizedRequestTarget: string;
+    try {
+      normalizedRequestTarget = normalizeCacheRequestTarget(input.requestTarget);
+    } catch {
+      return null;
+    }
     if (
       input.expectedBytes < 0 ||
       input.expectedBytes > this.maximumObjectBytes ||
@@ -526,7 +571,7 @@ export class ProxyCacheStorage {
     const varyRequestHeaders = Object.fromEntries(
       input.varyNames.map((name) => [name, headerValue(input.requestHeaders, name)]),
     );
-    const baseHash = makeBaseHash(scope, input.requestTarget);
+    const baseHash = makeBaseHash(scope, normalizedRequestTarget);
     const entryHash = makeEntryHash(baseHash, input.varyNames, varyRequestHeaders);
     const directory = join(this.directory, scope.organizationId, scope.applicationId);
     await ensurePrivateDirectory(join(this.directory, scope.organizationId));
@@ -560,7 +605,7 @@ export class ProxyCacheStorage {
         organizationId: scope.organizationId,
         applicationId: scope.applicationId,
         hostname: scope.hostname,
-        requestTarget: input.requestTarget,
+        requestTarget: normalizedRequestTarget,
         baseHash,
         entryHash,
         statusCode: 200,
@@ -581,7 +626,7 @@ export class ProxyCacheStorage {
         expectedBytes: input.expectedBytes,
         reservationBytes: input.expectedBytes + maximumMetadataBytes,
         generation: input.generation ??
-          this.currentGeneration(scope, input.requestTarget),
+          this.currentGeneration(scope, normalizedRequestTarget),
         ...(input.onStorageError === undefined
           ? {}
           : { onStorageError: input.onStorageError }),
@@ -606,7 +651,13 @@ export class ProxyCacheStorage {
         const hostKey = `${appKey}\0${target.hostname}`;
         this.hostnameEpoch.set(hostKey, (this.hostnameEpoch.get(hostKey) ?? 0) + 1);
         if (target.scope === "URL") {
-          const urlKey = `${hostKey}\0${target.requestTarget}`;
+          let normalizedRequestTarget: string;
+          try {
+            normalizedRequestTarget = normalizeCacheRequestTarget(target.requestTarget);
+          } catch {
+            normalizedRequestTarget = target.requestTarget;
+          }
+          const urlKey = `${hostKey}\0${normalizedRequestTarget}`;
           this.urlEpoch.set(urlKey, (this.urlEpoch.get(urlKey) ?? 0) + 1);
         }
       }
@@ -615,7 +666,7 @@ export class ProxyCacheStorage {
         (target.scope === "APPLICATION" ||
           entry.metadata.hostname === target.hostname) &&
         (target.scope !== "URL" ||
-          entry.metadata.requestTarget === target.requestTarget),
+          entry.metadata.requestTarget === normalizeCacheRequestTarget(target.requestTarget)),
       );
       let entriesRemoved = 0;
       let bytesRemoved = 0;
@@ -658,7 +709,7 @@ export class ProxyCacheStorage {
   private currentGeneration(scope: ProxyCacheScope, requestTarget: string): string {
     const appKey = applicationKey(scope);
     const hostKey = `${appKey}\0${scope.hostname}`;
-    const urlKey = `${hostKey}\0${requestTarget}`;
+    const urlKey = `${hostKey}\0${normalizeCacheRequestTarget(requestTarget)}`;
     return [
       this.applicationEpoch.get(appKey) ?? 0,
       this.hostnameEpoch.get(hostKey) ?? 0,

@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import http, {
   type IncomingHttpHeaders,
@@ -8,6 +8,7 @@ import http, {
   type ServerResponse,
 } from "node:http";
 import https from "node:https";
+import tls from "node:tls";
 import { Transform } from "node:stream";
 import type { AddressInfo, Socket } from "node:net";
 import {
@@ -25,8 +26,10 @@ import {
   type ProxyConfiguration,
   type ProxyRouteConfiguration,
   type ProxyRouteCacheSettings,
+  type ProxyTlsCertificateMetadata,
   type ResolvedOriginAddress,
 } from "./proxy-config.js";
+import { validateTlsCertificateBundle } from "./m9-tls.js";
 import {
   ProxyCacheStorage,
   type ProxyCacheMetrics,
@@ -38,6 +41,7 @@ import { configurationHash } from "./canonical-json.js";
 import type {
   ProxyRuntimeApplication,
   ProxyRuntimeApplicationSnapshot,
+  ProxyRuntimeTlsCertificate,
 } from "./proxy-sync-protocol.js";
 import {
   createOriginSelectionState,
@@ -45,6 +49,29 @@ import {
   selectOriginCandidates,
   type RuntimeOriginHealth,
 } from "./proxy-routing.js";
+import type {
+  ProxyAnalyticsCacheStatus,
+  ProxyAnalyticsSink,
+} from "./proxy-analytics.js";
+import {
+  inspectWafRequest,
+  safeWafCorrelationId,
+  type WafDecision,
+} from "./waf-engine.js";
+import {
+  getProxyRouteDdosProtection,
+  getProxyRouteWafSettings,
+  getProxyRouteRateLimits,
+  getProxyRouteBotManagement,
+} from "./proxy-config.js";
+import {
+  evaluateRateLimit,
+  normalizeRateLimitEventPath,
+  type RateLimitScope,
+  type RateLimitStorage,
+} from "./rate-limit-engine.js";
+import type { DdosProtectionStorage } from "./ddos-protection.js";
+import type { BotManagementEngine } from "./bot-management.js";
 
 export type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
 
@@ -57,6 +84,7 @@ const supportedMethods = new Set([
   "DELETE",
   "OPTIONS",
 ]);
+const proxyHeadersTimeoutMs = 10_000;
 
 const requestHopByHopHeaders = new Set([
   "connection",
@@ -96,17 +124,68 @@ export interface ProxyRuntimeLogger {
   readonly error: (message: string, fields: ProxyLogFields) => void;
 }
 
+export interface TlsCertificateMaterial {
+  readonly certificatePem: string | Buffer;
+  readonly privateKeyPem: string | Buffer;
+}
+
+export type TlsCertificateLoader = (
+  metadata: ProxyTlsCertificateMetadata,
+) => Promise<TlsCertificateMaterial | null>;
+
+export interface ProxyWafEventSink {
+  readonly record: (event: {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly hostname: string;
+    readonly decision: WafDecision;
+    readonly method: string;
+    readonly normalizedPath: string;
+    readonly sourceIpHash: string | null;
+  }) => void;
+}
+
+export interface ProxyRateLimitEventSink {
+  readonly record: (event: {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly policyId: string;
+    readonly policyVersion: number;
+    readonly hostname: string;
+    readonly scopeType: RateLimitScope;
+    readonly action: "BLOCK" | "LOG";
+    readonly enforcementSource: "RATE_LIMIT_POLICY" | "BOT_MANAGEMENT";
+    readonly endpoint: string;
+    readonly method: string;
+    readonly correlationId: string;
+    readonly limit: number;
+    readonly remaining: number;
+  }) => Promise<void>;
+}
+
 export interface ProxyRuntimeOptions {
   readonly resolver?: OriginAddressResolver;
   readonly logger?: ProxyRuntimeLogger;
   readonly testOnlyHttpsCa?: Buffer;
   readonly testOnlyCreateConnection?: () => Socket;
   readonly cacheStorage?: ProxyCacheStorage;
+  readonly analytics?: ProxyAnalyticsSink;
+  readonly tlsListen?: { readonly host: string; readonly port: number };
+  readonly tlsCertificateLoader?: TlsCertificateLoader;
+  readonly testOnlyTlsTrustRoots?: readonly string[];
+  readonly wafEvents?: ProxyWafEventSink;
+  readonly rateLimitStorage?: RateLimitStorage;
+  readonly rateLimitSecret?: string;
+  readonly rateLimitEvents?: ProxyRateLimitEventSink;
+  readonly ddosProtectionStorage?: DdosProtectionStorage;
+  readonly botManagement?: BotManagementEngine;
 }
 
 export interface StartedProxyRuntime {
   readonly server: Server;
   readonly address: AddressInfo;
+  readonly tlsServer?: https.Server;
+  readonly tlsAddress?: AddressInfo;
   readonly close: () => Promise<void>;
   readonly reload: (
     configuration: ProxyConfiguration,
@@ -127,6 +206,7 @@ export interface ProxyRuntimeStatus {
   readonly hash: string | null;
   readonly routeCount: number;
   readonly applications: readonly ProxyRuntimeApplication[];
+  readonly tlsCertificates: readonly ProxyRuntimeTlsCertificate[];
   readonly cacheMetrics: readonly {
     readonly organizationId: string;
     readonly applicationId: string;
@@ -138,6 +218,7 @@ export interface ProxyRuntimeStatus {
 const reloadableProxyServers = new WeakMap<
   Server,
   {
+    readonly tlsServer?: https.Server;
     readonly reload: (
       configuration: ProxyConfiguration,
       generation: number,
@@ -149,6 +230,82 @@ const reloadableProxyServers = new WeakMap<
     readonly configuration: () => ProxyConfiguration;
   }
 >();
+
+async function buildTlsSecureContexts(
+  certificates: readonly ProxyTlsCertificateMetadata[],
+  loader: TlsCertificateLoader | undefined,
+  trustedRootCertificates?: readonly string[],
+): Promise<{
+  readonly contextsByHostname: ReadonlyMap<string, tls.SecureContext>;
+  readonly activeCertificates: readonly ProxyRuntimeTlsCertificate[];
+}> {
+  const contextsByHostname = new Map<string, tls.SecureContext>();
+  const activeCertificates: ProxyRuntimeTlsCertificate[] = [];
+  if (certificates.length === 0) {
+    return { contextsByHostname, activeCertificates };
+  }
+  if (!loader) {
+    throw new ProxyConfigurationError("TLS certificate loader is unavailable");
+  }
+
+  for (const certificate of certificates) {
+    const material = await loader(certificate);
+    if (!material) {
+      throw new ProxyConfigurationError("TLS certificate material is unavailable");
+    }
+    try {
+      let parsed: ReturnType<typeof validateTlsCertificateBundle>;
+      try {
+        parsed = validateTlsCertificateBundle({
+          certificatePem: material.certificatePem,
+          privateKeyPem: material.privateKeyPem,
+          expectedHostnames: certificate.hostnames,
+          expectedFingerprintSha256: certificate.fingerprintSha256,
+          ...(trustedRootCertificates
+            ? { trustedRootCertificates }
+            : {}),
+        });
+      } catch {
+        throw new ProxyConfigurationError("TLS certificate validation failed");
+      }
+      const context = tls.createSecureContext({
+        cert: material.certificatePem,
+        key: material.privateKeyPem,
+        minVersion: "TLSv1.2",
+      });
+      for (const hostname of certificate.hostnames) {
+        contextsByHostname.set(hostname.toLowerCase(), context);
+      }
+      activeCertificates.push({
+        certificateId: certificate.certificateId,
+        organizationId: certificate.organizationId,
+        primaryHostname: certificate.primaryHostname,
+        fingerprintSha256: parsed.fingerprintSha256,
+        status: "ACTIVE",
+      });
+    } finally {
+      if (Buffer.isBuffer(material.privateKeyPem)) material.privateKeyPem.fill(0);
+      if (Buffer.isBuffer(material.certificatePem)) material.certificatePem.fill(0);
+    }
+  }
+  return { contextsByHostname, activeCertificates };
+}
+
+function selectTlsContextForHostname(
+  contextsByHostname: ReadonlyMap<string, tls.SecureContext>,
+  serverName: string,
+): tls.SecureContext | undefined {
+  const normalized = serverName.trim().toLowerCase().replace(/\.$/, "");
+  if (!normalized) return undefined;
+  const exact = contextsByHostname.get(normalized);
+  if (exact) return exact;
+  const dotIndex = normalized.indexOf(".");
+  if (dotIndex > 0) {
+    const wildcard = `*.${normalized.slice(dotIndex + 1)}`;
+    return contextsByHostname.get(wildcard);
+  }
+  return undefined;
+}
 
 function requestHeaderValue(headers: IncomingHttpHeaders, name: string): string {
   const value = headers[name];
@@ -522,12 +679,14 @@ function sendProxyError(
   requestId: string,
   statusCode: number,
   code: string,
+  onBodyBytes?: (bytes: number) => void,
 ): void {
   if (response.destroyed || response.headersSent) {
     response.destroy();
     return;
   }
   const body = JSON.stringify({ error: { code, requestId } });
+  onBodyBytes?.(Buffer.byteLength(body));
   response.writeHead(statusCode, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),
@@ -538,6 +697,21 @@ function sendProxyError(
   response.end(body);
 }
 
+function createByteCounter(onBytes: (bytes: number) => void): Transform {
+  return new Transform({
+    transform(
+      chunk: Buffer | string,
+      encoding: BufferEncoding,
+      callback: (error?: Error | null, data?: Buffer | string) => void,
+    ) {
+      onBytes(typeof chunk === "string"
+        ? Buffer.byteLength(chunk, encoding)
+        : chunk.length);
+      callback(null, chunk);
+    },
+  });
+}
+
 function normalizeContentLength(
   headers: IncomingHttpHeaders,
 ): number | null {
@@ -546,6 +720,42 @@ function normalizeContentLength(
   if (Array.isArray(raw) || !/^(?:0|[1-9][0-9]*)$/.test(raw)) return Number.NaN;
   const length = Number(raw);
   return Number.isSafeInteger(length) ? length : Number.NaN;
+}
+
+function validateRequestFraming(request: IncomingMessage): "valid" | "invalid" {
+  const counts = new Map<string, string[]>();
+  for (let index = 0; index < request.rawHeaders.length; index += 2) {
+    const name = request.rawHeaders[index]?.toLowerCase();
+    if (!name) continue;
+    const value = request.rawHeaders[index + 1];
+    if (value !== undefined) {
+      counts.set(name, [...(counts.get(name) ?? []), value]);
+    }
+  }
+
+  const contentLengths = counts.get("content-length") ?? [];
+  const transferEncodings = counts.get("transfer-encoding") ?? [];
+  if (transferEncodings.length > 0) {
+    if (contentLengths.length > 0 || transferEncodings.length !== 1) {
+      return "invalid";
+    }
+    if (transferEncodings[0]?.split(",").map((value) => value.trim().toLowerCase()).join(",") !== "chunked") {
+      return "invalid";
+    }
+  }
+  if (contentLengths.length > 1) {
+    const normalized = contentLengths.map((value) => value.trim());
+    if (normalized.some((value) => !/^(?:0|[1-9][0-9]*)$/.test(value)) ||
+      new Set(normalized).size !== 1) {
+      return "invalid";
+    }
+  }
+  if (transferEncodings.length === 0 && contentLengths.length === 1 &&
+    !/^(?:0|[1-9][0-9]*)$/.test(contentLengths[0]?.trim() ?? "")) {
+    return "invalid";
+  }
+  if (counts.has("expect")) return "invalid";
+  return "valid";
 }
 
 interface RouteRuntimeState {
@@ -589,7 +799,8 @@ export async function createProxyHttpServer(
 ): Promise<Server> {
   if (
     (options.testOnlyHttpsCa !== undefined ||
-      options.testOnlyCreateConnection !== undefined) &&
+      options.testOnlyCreateConnection !== undefined ||
+      options.testOnlyTlsTrustRoots !== undefined) &&
     configuration.mode !== "local-development"
   ) {
     throw new Error("Proxy test-only options require local-development mode");
@@ -609,6 +820,11 @@ export async function createProxyHttpServer(
     );
   }
 
+  const initialTls = await buildTlsSecureContexts(
+    initialConfiguration.tlsCertificates,
+    options.tlsCertificateLoader,
+    options.testOnlyTlsTrustRoots,
+  );
   let activeSnapshot = {
     configuration: initialConfiguration,
     routes: new Map(
@@ -621,14 +837,15 @@ export async function createProxyHttpServer(
       string,
       RouteRuntimeState
     >,
+    tlsContextsByHostname: initialTls.contextsByHostname,
+    tlsCertificates: initialTls.activeCertificates,
   };
   const originSelectionState = createOriginSelectionState();
   const temporaryOriginExclusions = new Map<string, number>();
+  const inFlightByOrigin = new Map<string, number>();
   let activeRequests = 0;
 
-  const server = http.createServer(
-    { maxHeaderSize: initialConfiguration.maxHeaderSizeBytes },
-    (request, response) => {
+  const requestHandler: http.RequestListener = (request, response) => {
       const requestSnapshot = activeSnapshot;
       const requestConfiguration = requestSnapshot.configuration;
       const requestId = randomUUID();
@@ -638,24 +855,140 @@ export async function createProxyHttpServer(
       let originDurationMs: number | undefined;
       let statusCode = 0;
       let errorCategory = "none";
+      let cacheStatus: ProxyAnalyticsCacheStatus = "BYPASS";
+      let incomingBytes = 0;
+      let outgoingBytes = 0;
       let finished = false;
+      let analyticsRecorded = false;
+      let analyticsResponseFinished = false;
+      let analyticsResponseTimestampMs = 0;
+      let analyticsCompletedStatusCode = 0;
+      let analyticsProcessingLatencyMs = 0;
+      let capturedRequestBody: Buffer | undefined;
       let counted = false;
+      let releaseOriginSlot: (() => void) | undefined;
       let upstreamRequest: http.ClientRequest | undefined;
       let upstreamResponseStream: IncomingMessage | undefined;
       let upstreamAgent: http.Agent | undefined;
       let requestTimeout: NodeJS.Timeout | undefined;
+      let slowRequestTimeout: NodeJS.Timeout | undefined;
+      let activeDdosPolicy: ReturnType<typeof getProxyRouteDdosProtection>;
+      let ddosBytesRecorded = false;
+      let activeBotPolicyId: string | undefined;
+      let activeBotSourceKey: string | undefined;
+      let activeBotBucketAt: Date | undefined;
+      let botRateLimitPolicyId: string | undefined;
+      const addOutgoingBytes = (bytes: number): void => {
+        outgoingBytes += bytes;
+      };
+      let incomingBodyTracked = false;
+      const countIncomingBytes = (chunk: Buffer): void => {
+        incomingBytes += chunk.length;
+      };
+      const trackIncomingBody = (): void => {
+        if (incomingBodyTracked) return;
+        incomingBodyTracked = true;
+        request.on("data", countIncomingBytes);
+        const completeBody = (): void => {
+          request.off("data", countIncomingBytes);
+          if (slowRequestTimeout) {
+            clearTimeout(slowRequestTimeout);
+            slowRequestTimeout = undefined;
+          }
+          if (
+            ddosBytesRecorded ||
+            !activeDdosPolicy ||
+            !options.ddosProtectionStorage?.recordRequestBytes
+          ) return;
+          ddosBytesRecorded = true;
+          const bucketAt = new Date(
+            Math.floor(startedAt / 10_000) * 10_000,
+          );
+          void options.ddosProtectionStorage.recordRequestBytes(
+            activeDdosPolicy,
+            bucketAt,
+            incomingBytes,
+          ).catch((error: unknown) => {
+            logger.error("Proxy DDoS byte accounting failed safely", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+          });
+        };
+        request.once("end", completeBody);
+        request.once("aborted", completeBody);
+      };
+      const drainRequestBody = (): void => {
+        trackIncomingBody();
+        request.resume();
+      };
+      const responseCounter = createByteCounter(addOutgoingBytes);
+
+      const recordAnalytics = (): void => {
+        if (
+          !analyticsResponseFinished ||
+          analyticsRecorded ||
+          !route?.applicationId ||
+          !route.organizationId
+        ) return;
+        analyticsRecorded = true;
+        try {
+          options.analytics?.record({
+            organizationId: route.organizationId,
+            applicationId: route.applicationId,
+            hostname: route.hostname,
+            method: supportedMethods.has(request.method ?? "")
+              ? request.method ?? "OTHER"
+              : "OTHER",
+            statusCode: analyticsCompletedStatusCode,
+            cacheStatus,
+            timestampMs: analyticsResponseTimestampMs,
+            incomingBytes,
+            outgoingBytes,
+            originLatencyMs: originDurationMs ?? null,
+            processingLatencyMs: analyticsProcessingLatencyMs,
+          });
+        } catch (error) {
+          logger.error("Proxy analytics enqueue failed safely", {
+            requestId,
+            errorType: error instanceof Error ? error.name : "UnknownError",
+          });
+        }
+      };
 
       const finish = (): void => {
         if (finished) return;
         finished = true;
         if (requestTimeout) clearTimeout(requestTimeout);
+        if (slowRequestTimeout) clearTimeout(slowRequestTimeout);
+        releaseOriginSlot?.();
         upstreamAgent?.destroy();
         if (counted) activeRequests -= 1;
+        const completedStatusCode = statusCode || response.statusCode;
+        const durationMs = Math.max(0, Date.now() - startedAt);
+        if (
+          activeBotPolicyId &&
+          activeBotSourceKey &&
+          activeBotBucketAt &&
+          options.botManagement
+        ) {
+          void options.botManagement.recordResponse(
+            activeBotPolicyId,
+            activeBotSourceKey,
+            activeBotBucketAt,
+            completedStatusCode,
+          ).catch((error: unknown) => {
+            logger.error("Proxy bot response signal persistence failed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+          });
+        }
         const fields: Record<string, string | number | boolean> = {
           requestId,
           method: request.method ?? "UNKNOWN",
-          statusCode: statusCode || response.statusCode,
-          durationMs: Math.max(0, Date.now() - startedAt),
+          statusCode: completedStatusCode,
+          durationMs,
           errorCategory,
         };
         if (route) fields.hostname = route.hostname;
@@ -663,6 +996,17 @@ export async function createProxyHttpServer(
           fields.originDurationMs = originDurationMs;
         }
         logger.info("Proxy request completed", fields);
+        analyticsResponseFinished = true;
+        analyticsResponseTimestampMs = Date.now();
+        analyticsCompletedStatusCode = completedStatusCode;
+        analyticsProcessingLatencyMs = durationMs;
+        if (request.readableEnded || request.destroyed || !incomingBodyTracked) {
+          recordAnalytics();
+        } else {
+          request.once("end", recordAnalytics);
+          request.once("aborted", recordAnalytics);
+          request.once("close", recordAnalytics);
+        }
       };
 
       response.setHeader("x-request-id", requestId);
@@ -682,19 +1026,26 @@ export async function createProxyHttpServer(
         statusCode = 503;
         errorCategory = "concurrency_limit";
         response.setHeader("retry-after", "1");
-        sendProxyError(response, requestId, statusCode, "proxy_busy");
+        sendProxyError(response, requestId, statusCode, "proxy_busy", addOutgoingBytes);
         return;
       }
       activeRequests += 1;
       counted = true;
 
       void (async () => {
+        if (validateRequestFraming(request) !== "valid") {
+          statusCode = 400;
+          errorCategory = "invalid_request_framing";
+          sendProxyError(response, requestId, statusCode, "invalid_request", addOutgoingBytes);
+          drainRequestBody();
+          return;
+        }
         const host = routeHostname(request);
         if ("error" in host) {
           statusCode = 400;
           errorCategory = "invalid_host";
-          sendProxyError(response, requestId, statusCode, "invalid_host");
-          request.resume();
+          sendProxyError(response, requestId, statusCode, "invalid_host", addOutgoingBytes);
+          drainRequestBody();
           return;
         }
         const selectedRoute = requestSnapshot.routes.get(host.hostname);
@@ -702,15 +1053,15 @@ export async function createProxyHttpServer(
         if (!selectedRoute) {
           statusCode = 421;
           errorCategory = "unknown_hostname";
-          sendProxyError(response, requestId, statusCode, "unknown_hostname");
-          request.resume();
+          sendProxyError(response, requestId, statusCode, "unknown_hostname", addOutgoingBytes);
+          drainRequestBody();
           return;
         }
         if (!selectedRoute.enabled) {
           statusCode = 503;
           errorCategory = "route_disabled";
-          sendProxyError(response, requestId, statusCode, "route_disabled");
-          request.resume();
+          sendProxyError(response, requestId, statusCode, "route_disabled", addOutgoingBytes);
+          drainRequestBody();
           return;
         }
         if (
@@ -719,25 +1070,16 @@ export async function createProxyHttpServer(
         ) {
           statusCode = 503;
           errorCategory = "hostname_ineligible";
-          sendProxyError(response, requestId, statusCode, "route_unavailable");
-          request.resume();
+          sendProxyError(response, requestId, statusCode, "route_unavailable", addOutgoingBytes);
+          drainRequestBody();
           return;
         }
-        if (!supportedMethods.has(request.method ?? "")) {
-          statusCode = 405;
-          errorCategory = "unsupported_method";
-          response.setHeader("allow", [...supportedMethods].join(", "));
-          sendProxyError(response, requestId, statusCode, "method_not_allowed");
-          request.resume();
-          return;
-        }
-
         const requestTarget = validRequestTarget(request.url);
         if (!requestTarget) {
           statusCode = 400;
           errorCategory = "invalid_request_target";
-          sendProxyError(response, requestId, statusCode, "invalid_request");
-          request.resume();
+          sendProxyError(response, requestId, statusCode, "invalid_request", addOutgoingBytes);
+          drainRequestBody();
           return;
         }
 
@@ -758,9 +1100,487 @@ export async function createProxyHttpServer(
             Number.isNaN(contentLength)
               ? "invalid_request"
               : "request_body_too_large",
+            addOutgoingBytes,
           );
-          request.resume();
+          drainRequestBody();
           return;
+        }
+
+        const normalizedRequestPath = (requestTarget.split("?", 1)[0] || "/").slice(0, 512);
+        const ddosPolicy = getProxyRouteDdosProtection(selectedRoute);
+        if (ddosPolicy?.enabled) {
+          activeDdosPolicy = ddosPolicy;
+          trackIncomingBody();
+          if (!options.ddosProtectionStorage) {
+            statusCode = 503;
+            errorCategory = "ddos_protection_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          const sourceIp = request.socket.remoteAddress;
+          if (!sourceIp) {
+            statusCode = 503;
+            errorCategory = "ddos_identity_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          try {
+            const decision = await options.ddosProtectionStorage.inspect(
+              ddosPolicy,
+              {
+                sourceIp,
+                normalizedPath: normalizedRequestPath,
+                incomingBytes: 0,
+                correlationId: requestId,
+                method: request.method ?? "OTHER",
+                userAgent: typeof request.headers["user-agent"] === "string"
+                  ? request.headers["user-agent"].slice(0, 512)
+                  : "",
+                headerNames: request.rawHeaders
+                  .filter((_value, index) => index % 2 === 0)
+                  .slice(0, 100)
+                  .map((name) => name.toLowerCase()),
+                now: new Date(startedAt),
+              },
+            );
+            await options.ddosProtectionStorage.maybeCleanup?.(new Date());
+            if (decision.action === "THROTTLE" || decision.action === "BLOCK") {
+              const blockedStatus = decision.action === "THROTTLE" ? 429 : 403;
+              statusCode = blockedStatus;
+              errorCategory = `ddos_${decision.category?.toLowerCase() ?? "mitigated"}`;
+              if (decision.action === "THROTTLE") {
+                response.setHeader(
+                  "Retry-After",
+                  String(Math.max(1, decision.retryAfterSeconds ?? 1)),
+                );
+              }
+              sendProxyError(
+                response,
+                requestId,
+                blockedStatus,
+                decision.action === "THROTTLE" ? "temporarily_throttled" : "request_blocked",
+                addOutgoingBytes,
+              );
+              drainRequestBody();
+              return;
+            }
+          } catch (error) {
+            logger.error("Proxy DDoS protection failed closed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            statusCode = 503;
+            errorCategory = "ddos_protection_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            if (!request.readableEnded) drainRequestBody();
+            return;
+          }
+
+          const transferEncoding = request.headers["transfer-encoding"];
+          const hasRequestBody = (contentLength ?? 0) > 0 ||
+            (typeof transferEncoding === "string" &&
+              transferEncoding.toLowerCase().includes("chunked"));
+          if (hasRequestBody && !request.readableEnded) {
+            const slowTimeoutMs = ddosPolicy.slowRequestTimeoutMs ?? 30_000;
+            slowRequestTimeout = setTimeout(() => {
+              slowRequestTimeout = undefined;
+              if (finished || request.readableEnded || response.writableEnded) return;
+              const slowAction = ddosPolicy.emergencyMode
+                ? "BLOCK"
+                : ddosPolicy.mitigationAction;
+              if (slowAction !== "LOG") {
+                request.pause();
+                upstreamRequest?.destroy();
+                upstreamResponseStream?.destroy();
+                statusCode = slowAction === "THROTTLE" ? 429 : 403;
+                errorCategory = "ddos_slow_request";
+                response.setHeader("Connection", "close");
+                response.shouldKeepAlive = false;
+                if (slowAction === "THROTTLE") {
+                  response.setHeader(
+                    "Retry-After",
+                    String(ddosPolicy.mitigationDurationSeconds),
+                  );
+                }
+                sendProxyError(
+                  response,
+                  requestId,
+                  statusCode,
+                  slowAction === "THROTTLE"
+                    ? "temporarily_throttled"
+                    : "request_blocked",
+                  addOutgoingBytes,
+                );
+              }
+              const recordSlowRequest =
+                options.ddosProtectionStorage?.recordSlowRequest;
+              if (!recordSlowRequest) {
+                logger.error("Proxy DDoS slow-request recorder unavailable", {
+                  requestId,
+                  errorType: "StorageCapabilityUnavailable",
+                });
+                if (!response.writableEnded) {
+                  response.setHeader("Connection", "close");
+                  response.shouldKeepAlive = false;
+                  statusCode = 503;
+                  errorCategory = "ddos_protection_unavailable";
+                  sendProxyError(
+                    response,
+                    requestId,
+                    statusCode,
+                    "protection_unavailable",
+                    addOutgoingBytes,
+                  );
+                }
+                return;
+              }
+              void recordSlowRequest.call(options.ddosProtectionStorage, ddosPolicy, {
+                sourceIp,
+                correlationId: requestId,
+                durationMs: Math.max(0, Date.now() - startedAt),
+                now: new Date(),
+              }).catch((error: unknown) => {
+                logger.error("Proxy slow-request event persistence failed safely", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
+              });
+            }, slowTimeoutMs);
+            slowRequestTimeout.unref();
+          }
+        }
+
+        const botPolicy = getProxyRouteBotManagement(selectedRoute);
+        if (botPolicy?.enabled) {
+          if (!options.botManagement) {
+            statusCode = 503;
+            errorCategory = "bot_management_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          const sourceIp = request.socket.remoteAddress;
+          if (!sourceIp) {
+            statusCode = 503;
+            errorCategory = "bot_identity_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          try {
+            const decision = await options.botManagement.inspect(botPolicy, {
+              sourceIp,
+              hostname: selectedRoute.hostname,
+              method: request.method ?? "OTHER",
+              normalizedPath: normalizedRequestPath.slice(0, 512),
+              userAgent: requestHeaderValue(request.headers, "user-agent").slice(0, 512),
+              accept: requestHeaderValue(request.headers, "accept").slice(0, 256),
+              acceptLanguage: requestHeaderValue(request.headers, "accept-language").slice(0, 128),
+              secFetchDest: requestHeaderValue(request.headers, "sec-fetch-dest").slice(0, 64),
+              secFetchMode: requestHeaderValue(request.headers, "sec-fetch-mode").slice(0, 64),
+              secFetchSite: requestHeaderValue(request.headers, "sec-fetch-site").slice(0, 64),
+              secChUa: requestHeaderValue(request.headers, "sec-ch-ua").slice(0, 256),
+              hasCookie: request.headers.cookie !== undefined,
+              hasReferer: request.headers.referer !== undefined,
+              correlationId: requestId,
+              now: new Date(startedAt),
+            });
+            activeBotPolicyId = botPolicy.id;
+            activeBotSourceKey = decision.sourceKey;
+            activeBotBucketAt = decision.bucketAt;
+            if (decision.action === "BLOCK") {
+              statusCode = 403;
+              errorCategory = "bot_blocked";
+              sendProxyError(response, requestId, statusCode, "request_blocked", addOutgoingBytes);
+              drainRequestBody();
+              return;
+            }
+            if (decision.action === "RATE_LIMIT") {
+              const rateLimitPolicy = getProxyRouteRateLimits(selectedRoute).find(
+                (policy) => policy.id === decision.rateLimitPolicyId,
+              );
+              if (
+                !options.rateLimitStorage ||
+                !options.rateLimitSecret ||
+                !rateLimitPolicy ||
+                rateLimitPolicy.action !== "BLOCK" ||
+                rateLimitPolicy.scopeTypes.length !== 1 ||
+                rateLimitPolicy.scopeTypes[0] !== "SOURCE_IP" ||
+                rateLimitPolicy.hostname !== null &&
+                  rateLimitPolicy.hostname !== selectedRoute.hostname ||
+                rateLimitPolicy.endpointPattern !== null ||
+                rateLimitPolicy.methods.length !== 0
+              ) {
+                statusCode = 503;
+                errorCategory = "bot_rate_limit_unavailable";
+                sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+                drainRequestBody();
+                return;
+              }
+              const rateLimitDecision = await evaluateRateLimit(
+                rateLimitPolicy,
+                {
+                  sourceIp,
+                  organizationId: botPolicy.organizationId,
+                  applicationId: botPolicy.proxyApplicationId,
+                  hostname: selectedRoute.hostname,
+                  endpoint: normalizeRateLimitEventPath(
+                    rateLimitPolicy.endpointPattern ?? normalizedRequestPath,
+                  ),
+                },
+                options.rateLimitSecret,
+                options.rateLimitStorage,
+              );
+              if (!rateLimitDecision) {
+                throw new Error("Bot rate-limit policy could not derive an identity");
+              }
+              botRateLimitPolicyId = rateLimitPolicy.id;
+              await options.rateLimitStorage.maybeCleanup?.(new Date(), 86_400_000);
+              const resetSeconds = Math.max(
+                0,
+                Math.ceil((rateLimitDecision.resetAt.getTime() - Date.now()) / 1000),
+              );
+              response.setHeader("RateLimit-Limit", String(rateLimitDecision.limit));
+              response.setHeader("RateLimit-Remaining", String(rateLimitDecision.remaining));
+              response.setHeader("RateLimit-Reset", String(resetSeconds));
+              if (!rateLimitDecision.allowed) {
+                try {
+                  await options.rateLimitEvents?.record({
+                    organizationId: rateLimitPolicy.organizationId,
+                    applicationId: botPolicy.proxyApplicationId,
+                    policyId: rateLimitPolicy.id,
+                    policyVersion: rateLimitPolicy.version,
+                    hostname: selectedRoute.hostname,
+                    scopeType: rateLimitDecision.scopeType,
+                    action: rateLimitPolicy.action,
+                    enforcementSource: "BOT_MANAGEMENT",
+                    endpoint: normalizedRequestPath,
+                    method: request.method ?? "OTHER",
+                    correlationId: requestId,
+                    limit: rateLimitDecision.limit,
+                    remaining: rateLimitDecision.remaining,
+                  });
+                } catch (error) {
+                  logger.error("Bot rate-limit event persistence failed safely", {
+                    requestId,
+                    errorType: error instanceof Error ? error.name : "UnknownError",
+                  });
+                }
+                statusCode = 429;
+                errorCategory = "bot_rate_limited";
+                response.setHeader(
+                  "Retry-After",
+                  String(Math.max(
+                    1,
+                    Math.ceil((rateLimitDecision.retryAfterAt.getTime() - Date.now()) / 1000),
+                  )),
+                );
+                sendProxyError(response, requestId, statusCode, "rate_limited", addOutgoingBytes);
+                drainRequestBody();
+                return;
+              }
+            }
+          } catch (error) {
+            logger.error("Proxy bot management failed closed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            statusCode = 503;
+            errorCategory = "bot_management_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+        }
+
+        if (!supportedMethods.has(request.method ?? "")) {
+          statusCode = 405;
+          errorCategory = "unsupported_method";
+          response.setHeader("allow", [...supportedMethods].join(", "));
+          sendProxyError(response, requestId, statusCode, "method_not_allowed", addOutgoingBytes);
+          drainRequestBody();
+          return;
+        }
+
+        const normalizedRateLimitPath = normalizedRequestPath;
+        for (const policy of getProxyRouteRateLimits(selectedRoute)) {
+          if (policy.id === botRateLimitPolicyId) continue;
+          if (policy.methods.length > 0 && !policy.methods.includes(request.method ?? "")) continue;
+          if (policy.endpointPattern && policy.endpointPattern !== normalizedRateLimitPath) continue;
+          if (!options.rateLimitStorage || !options.rateLimitSecret) {
+            statusCode = 503;
+            errorCategory = "rate_limit_unavailable";
+            sendProxyError(response, requestId, statusCode, "rate_limit_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          try {
+            const decision = await evaluateRateLimit(
+              policy,
+              {
+                ...(typeof request.socket.remoteAddress === "string"
+                  ? { sourceIp: request.socket.remoteAddress }
+                  : {}),
+                organizationId: selectedRoute.organizationId ?? policy.organizationId,
+                ...(selectedRoute.applicationId ? { applicationId: selectedRoute.applicationId } : {}),
+                hostname: selectedRoute.hostname,
+                endpoint: normalizeRateLimitEventPath(policy.endpointPattern ?? normalizedRateLimitPath),
+              },
+              options.rateLimitSecret,
+              options.rateLimitStorage,
+            );
+            if (!decision) continue;
+            await options.rateLimitStorage.maybeCleanup?.(new Date(), 86_400_000);
+            const resetSeconds = Math.max(0, Math.ceil((decision.resetAt.getTime() - Date.now()) / 1000));
+            response.setHeader("RateLimit-Limit", String(decision.limit));
+            response.setHeader("RateLimit-Remaining", String(decision.remaining));
+            response.setHeader("RateLimit-Reset", String(resetSeconds));
+            if (!decision.allowed) {
+              try {
+                await options.rateLimitEvents?.record({
+                  organizationId: policy.organizationId,
+                  applicationId: selectedRoute.applicationId ?? policy.proxyApplicationId,
+                  policyId: policy.id,
+                  policyVersion: policy.version,
+                  hostname: selectedRoute.hostname,
+                  scopeType: decision.scopeType,
+                  action: policy.action,
+                  enforcementSource: "RATE_LIMIT_POLICY",
+                  endpoint: normalizedRateLimitPath,
+                  method: request.method ?? "OTHER",
+                  correlationId: requestId,
+                  limit: decision.limit,
+                  remaining: decision.remaining,
+                });
+              } catch (error) {
+                logger.error("Proxy rate-limit event persistence failed safely", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
+              }
+              if (policy.action === "BLOCK") {
+                statusCode = 429;
+                errorCategory = "rate_limited";
+                const retryAfterSeconds = Math.max(1, Math.ceil((decision.retryAfterAt.getTime() - Date.now()) / 1000));
+                response.setHeader("Retry-After", String(retryAfterSeconds));
+                sendProxyError(response, requestId, statusCode, "rate_limited", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+            }
+          } catch (error) {
+            logger.error("Proxy rate-limit enforcement failed closed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            statusCode = 503;
+            errorCategory = "rate_limit_unavailable";
+            sendProxyError(response, requestId, statusCode, "rate_limit_unavailable", addOutgoingBytes);
+            if (!request.readableEnded) drainRequestBody();
+            return;
+          }
+        }
+
+        const wafSettings = getProxyRouteWafSettings(selectedRoute);
+        if (wafSettings.enabled) {
+          const canInspectBody =
+            ["POST", "PUT", "PATCH"].includes(request.method ?? "") &&
+            (contentLength === null || contentLength > 0);
+          if (canInspectBody) {
+            const chunks: Buffer[] = [];
+            let receivedBytes = 0;
+            const bodyCollected = await new Promise<"collected" | "too_large" | "aborted">(
+              (resolveBody) => {
+                let settled = false;
+                const finish = (value: "collected" | "too_large" | "aborted"): void => {
+                  if (settled) return;
+                  settled = true;
+                  resolveBody(value);
+                };
+                request.on("data", (chunk: Buffer) => {
+                  receivedBytes += chunk.length;
+                  if (receivedBytes > wafSettings.maxInspectionBodyBytes) {
+                    chunks.length = 0;
+                    finish("too_large");
+                    return;
+                  }
+                  chunks.push(Buffer.from(chunk));
+                });
+                request.once("end", () => finish("collected"));
+                request.once("aborted", () => finish("aborted"));
+              },
+            );
+            if (bodyCollected === "too_large") {
+              statusCode = 413;
+              errorCategory = "waf_body_too_large";
+              sendProxyError(response, requestId, statusCode, "request_body_too_large", addOutgoingBytes);
+              drainRequestBody();
+              return;
+            }
+            if (bodyCollected === "aborted") {
+              statusCode = 400;
+              errorCategory = "client_disconnected";
+              drainRequestBody();
+              return;
+            }
+            capturedRequestBody = Buffer.concat(chunks, Math.min(receivedBytes, wafSettings.maxInspectionBodyBytes));
+          }
+
+          const correlationId = safeWafCorrelationId(
+            typeof request.headers["x-correlation-id"] === "string"
+              ? request.headers["x-correlation-id"]
+              : undefined,
+          );
+          const normalizedPath = (requestTarget.split("?", 1)[0] || "/").slice(0, 2_048);
+          const decision = inspectWafRequest(
+            {
+              enabled: wafSettings.enabled,
+              maxInspectionBodyBytes: wafSettings.maxInspectionBodyBytes,
+              rules: wafSettings.rules,
+            },
+            {
+              method: request.method ?? "UNKNOWN",
+              requestTarget,
+              headers: request.headers,
+              body: capturedRequestBody?.toString("utf8").slice(0, wafSettings.maxInspectionBodyBytes),
+              sourceIp: typeof request.socket.remoteAddress === "string"
+                ? request.socket.remoteAddress
+                : undefined,
+              correlationId,
+            },
+          );
+          if (decision.action !== "ALLOW") {
+            try {
+              const sourceIpHash = request.socket.remoteAddress
+                ? createHash("sha256").update(request.socket.remoteAddress).digest("hex")
+                : null;
+              options.wafEvents?.record({
+                organizationId: selectedRoute.organizationId!,
+                applicationId: selectedRoute.applicationId!,
+                hostname: selectedRoute.hostname,
+                decision,
+                method: supportedMethods.has(request.method ?? "")
+                  ? request.method!
+                  : "OTHER",
+                normalizedPath,
+                sourceIpHash,
+              });
+            } catch (error) {
+              logger.error("Proxy WAF event persistence failed safely", {
+                requestId,
+                errorType: error instanceof Error ? error.name : "UnknownError",
+              });
+            }
+          }
+          if (decision.action === "BLOCK") {
+            statusCode = 403;
+            errorCategory = "waf_blocked";
+            sendProxyError(response, requestId, statusCode, "waf_blocked", addOutgoingBytes);
+            if (!request.readableEnded) drainRequestBody();
+            return;
+          }
         }
 
         const bodyIsEmpty =
@@ -811,6 +1631,7 @@ export async function createProxyHttpServer(
                 }
               }
               if (request.method === "HEAD" || cachedBody) {
+                cacheStatus = "HIT";
                 const ageSeconds = Math.max(
                   0,
                   Math.floor((Date.now() - lookup.entry.storedAt) / 1_000),
@@ -830,17 +1651,19 @@ export async function createProxyHttpServer(
                   cachedBody.body.once("error", () => {
                     if (!response.destroyed) response.destroy();
                   });
-                  cachedBody.body.pipe(response);
+                  cachedBody.body.pipe(responseCounter).pipe(response);
                 }
                 return;
               }
               cacheResponseStatus = "BYPASS";
             } else {
               cacheResponseStatus = lookup.kind === "expired" ? "EXPIRED" : "MISS";
+              cacheStatus = cacheResponseStatus;
               canStoreCacheResponse = true;
               cacheWriteGeneration = lookup.generation;
             }
           } catch (error) {
+            cacheStatus = "BYPASS";
             options.cacheStorage.recordBypass(cacheScope);
             logger.error("Proxy cache lookup failed safely", {
               requestId,
@@ -882,8 +1705,14 @@ export async function createProxyHttpServer(
         if (candidates.length === 0) {
           statusCode = 503;
           errorCategory = "no_eligible_origin";
-          sendProxyError(response, requestId, statusCode, "origin_unavailable");
-          request.resume();
+          sendProxyError(
+            response,
+            requestId,
+            statusCode,
+            "origin_unavailable",
+            addOutgoingBytes,
+          );
+          drainRequestBody();
           return;
         }
 
@@ -912,11 +1741,50 @@ export async function createProxyHttpServer(
           ) break;
           const originKey = proxyOriginRoutingKey(origin);
           if (attemptedOriginKeys.has(originKey)) continue;
+          const ddosPolicy = getProxyRouteDdosProtection(selectedRoute);
+          const originScopeKey =
+            `${selectedRoute.applicationId ?? selectedRoute.hostname}\0${host.hostname}\0${originKey}`;
+          if (ddosPolicy?.enabled) {
+            const inFlight = inFlightByOrigin.get(originScopeKey) ?? 0;
+            if (inFlight >= ddosPolicy.maxInflightOriginRequests) {
+              try {
+                await options.ddosProtectionStorage?.recordOriginOverload?.(
+                  ddosPolicy,
+                  {
+                    originId: origin.originId ?? null,
+                    correlationId: requestId,
+                  },
+                );
+              } catch (error) {
+                logger.error("Proxy origin-overload event persistence failed safely", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
+              }
+              lastFailure = {
+                statusCode: 503,
+                code: "origin_overloaded",
+                category: "origin_concurrency_limit",
+              };
+              continue;
+            }
+            inFlightByOrigin.set(originScopeKey, inFlight + 1);
+            let released = false;
+            releaseOriginSlot = () => {
+              if (released) return;
+              released = true;
+              const current = inFlightByOrigin.get(originScopeKey) ?? 0;
+              if (current <= 1) inFlightByOrigin.delete(originScopeKey);
+              else inFlightByOrigin.set(originScopeKey, current - 1);
+            };
+          }
           attemptedOriginKeys.add(originKey);
           originStartedAt = Date.now();
 
           const remainingBudget = failoverDeadline - Date.now();
           if (settings.failoverEnabled && remainingBudget <= 0) {
+            releaseOriginSlot?.();
+            releaseOriginSlot = undefined;
             lastFailure = {
               statusCode: 504,
               code: "upstream_timeout",
@@ -950,6 +1818,8 @@ export async function createProxyHttpServer(
               }),
             ]);
           } catch (error) {
+            releaseOriginSlot?.();
+            releaseOriginSlot = undefined;
             if (requestTimeout) clearTimeout(requestTimeout);
             requestTimeout = undefined;
             if (response.destroyed) return;
@@ -1088,6 +1958,7 @@ export async function createProxyHttpServer(
                   }
                 }
                 response.setHeader("x-cache", finalCacheStatus);
+                cacheStatus = finalCacheStatus;
                 responseHeaders["x-cache"] = finalCacheStatus;
                 try {
                   response.writeHead(statusCode, responseHeaders);
@@ -1123,9 +1994,12 @@ export async function createProxyHttpServer(
                   totalTimeout = undefined;
                 });
                 if (cacheWriter) {
-                  upstreamResponse.pipe(cacheWriter).pipe(response);
+                  upstreamResponse
+                    .pipe(cacheWriter)
+                    .pipe(responseCounter)
+                    .pipe(response);
                 } else {
-                  upstreamResponse.pipe(response);
+                  upstreamResponse.pipe(responseCounter).pipe(response);
                 }
                 resolve({ kind: "response" });
               })().catch((error: unknown) => {
@@ -1263,14 +2137,26 @@ export async function createProxyHttpServer(
                   clearAttemptTimers();
                   statusCode = 413;
                   errorCategory = "request_body_too_large";
-                  sendProxyError(response, requestId, 413, "request_body_too_large");
-                  request.resume();
+                  sendProxyError(
+                    response,
+                    requestId,
+                    413,
+                    "request_body_too_large",
+                    addOutgoingBytes,
+                  );
+                  drainRequestBody();
                   resolve({ kind: "client_error" });
                   return;
                 }
                 attemptRequest?.destroy(error);
               });
-              request.pipe(limiter).pipe(attemptRequest);
+              trackIncomingBody();
+              if (capturedRequestBody) {
+                limiter.pipe(attemptRequest);
+                limiter.end(capturedRequestBody);
+              } else {
+                request.pipe(limiter).pipe(attemptRequest);
+              }
             } else {
               attemptRequest.end();
             }
@@ -1280,8 +2166,12 @@ export async function createProxyHttpServer(
             return;
           }
           if (attemptResult.kind === "client_error") {
+            releaseOriginSlot?.();
+            releaseOriginSlot = undefined;
             return;
           }
+          releaseOriginSlot?.();
+          releaseOriginSlot = undefined;
           const failure = errorStatus(attemptResult.error);
           lastFailure = {
             statusCode: failure.statusCode,
@@ -1310,6 +2200,9 @@ export async function createProxyHttpServer(
           code: "origin_unavailable",
           category: "no_eligible_origin",
         };
+        if (failure.category === "origin_concurrency_limit") {
+          response.setHeader("Retry-After", "1");
+        }
         statusCode = failure.statusCode;
         errorCategory = failure.category;
         const publicErrorCode = failure.statusCode === 504
@@ -1317,8 +2210,14 @@ export async function createProxyHttpServer(
           : failure.code === "upstream_error"
           ? "upstream_error"
           : "upstream_unavailable";
-        sendProxyError(response, requestId, failure.statusCode, publicErrorCode);
-        request.resume();
+        sendProxyError(
+          response,
+          requestId,
+          failure.statusCode,
+          publicErrorCode,
+          addOutgoingBytes,
+        );
+        drainRequestBody();
       })().catch((error: unknown) => {
         if (response.destroyed || response.writableEnded) return;
         const failure = errorStatus(error);
@@ -1328,44 +2227,92 @@ export async function createProxyHttpServer(
           requestId,
           errorType: error instanceof Error ? error.name : "UnknownError",
         });
-        sendProxyError(response, requestId, statusCode, failure.code);
+        sendProxyError(
+          response,
+          requestId,
+          statusCode,
+          failure.code,
+          addOutgoingBytes,
+        );
       });
-    },
-  );
+  };
 
-  server.headersTimeout = 10_000;
-  server.requestTimeout = 30_000;
-  server.keepAliveTimeout = 5_000;
-  server.maxHeadersCount = 100;
-  server.on("clientError", (error, socket) => {
-    logger.error("Malformed proxy HTTP request", {
-      errorCode:
-        "code" in error && typeof error.code === "string"
-          ? error.code
-          : "unknown",
+  const server: Server = http.createServer(
+    { maxHeaderSize: initialConfiguration.maxHeaderSizeBytes },
+    requestHandler,
+  );
+  const tlsServer: https.Server | undefined = options.tlsListen
+    ? https.createServer({
+      minVersion: "TLSv1.2",
+      handshakeTimeout: 10_000,
+      ALPNProtocols: ["http/1.1"],
+      SNICallback: (serverName, callback) => {
+        const context = selectTlsContextForHostname(
+          activeSnapshot.tlsContextsByHostname,
+          serverName,
+        );
+        if (!context) {
+          callback(new Error("Unknown TLS hostname"));
+          return;
+        }
+        callback(null, context);
+      },
+    }, requestHandler)
+    : undefined;
+
+  const updateListenerTimeouts = (
+    configuration: ProxyConfiguration,
+  ): void => {
+    const requestTimeout = Math.max(
+      30_000,
+      ...configuration.routes.map((route) =>
+        route.ddosProtection?.enabled
+          ? (route.ddosProtection.slowRequestTimeoutMs ?? 30_000) +
+            proxyHeadersTimeoutMs
+          : 30_000,
+      ),
+    );
+    for (const listener of [server, ...(tlsServer ? [tlsServer] : [])]) {
+      listener.headersTimeout = proxyHeadersTimeoutMs;
+      listener.requestTimeout = requestTimeout;
+    }
+  };
+
+  updateListenerTimeouts(initialConfiguration);
+  for (const listener of [server, ...(tlsServer ? [tlsServer] : [])]) {
+    listener.keepAliveTimeout = 5_000;
+    listener.maxHeadersCount = 100;
+    listener.on("clientError", (error, socket) => {
+      logger.error("Malformed proxy HTTP request", {
+        errorCode:
+          "code" in error && typeof error.code === "string"
+            ? error.code
+            : "unknown",
+      });
+      if (!socket.writable) return;
+      const headerOverflow = "code" in error && error.code === "HPE_HEADER_OVERFLOW";
+      const statusCode = headerOverflow ? 431 : 400;
+      const statusText = headerOverflow
+        ? "Request Header Fields Too Large"
+        : "Bad Request";
+      socket.end(
+        `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+      );
     });
-    if (!socket.writable) return;
-    const headerOverflow = "code" in error && error.code === "HPE_HEADER_OVERFLOW";
-    const statusCode = headerOverflow ? 431 : 400;
-    const statusText = headerOverflow
-      ? "Request Header Fields Too Large"
-      : "Bad Request";
-    socket.end(
-      `HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
-    );
-  });
-  server.on("connect", (_request, socket) => {
-    socket.end(
-      "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-    );
-  });
-  server.on("upgrade", (_request, socket) => {
-    socket.end(
-      "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
-    );
-  });
+    listener.on("connect", (_request, socket) => {
+      socket.end(
+        "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      );
+    });
+    listener.on("upgrade", (_request, socket) => {
+      socket.end(
+        "HTTP/1.1 405 Method Not Allowed\r\nAllow: GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
+      );
+    });
+  }
 
   reloadableProxyServers.set(server, {
+    ...(tlsServer ? { tlsServer } : {}),
     reload: async (nextConfiguration, generation, hash, applications) => {
       if (!Number.isSafeInteger(generation) || generation < 1) {
         throw new ProxyConfigurationError("Runtime generation is invalid");
@@ -1482,6 +2429,11 @@ export async function createProxyHttpServer(
       }
 
       const routingByHostname = createRouteRuntimeStates(applications);
+      const nextTls = await buildTlsSecureContexts(
+        validatedConfiguration.tlsCertificates,
+        options.tlsCertificateLoader,
+        options.testOnlyTlsTrustRoots,
+      );
       for (const key of temporaryOriginExclusions.keys()) {
         if (!allowedRoutingStateKeys.has(key)) {
           temporaryOriginExclusions.delete(key);
@@ -1513,11 +2465,15 @@ export async function createProxyHttpServer(
           hash: application.hash,
         })),
         routingByHostname,
+        tlsContextsByHostname: nextTls.contextsByHostname,
+        tlsCertificates: nextTls.activeCertificates,
       };
+      updateListenerTimeouts(validatedConfiguration);
       logger.info("Proxy runtime configuration synchronized", {
         generation,
         hash,
         routeCount: validatedConfiguration.routes.length,
+        tlsCertificateCount: nextTls.activeCertificates.length,
       });
     },
     status: () => ({
@@ -1525,6 +2481,7 @@ export async function createProxyHttpServer(
       hash: activeSnapshot.hash,
       routeCount: activeSnapshot.routes.size,
       applications: activeSnapshot.applications,
+      tlsCertificates: activeSnapshot.tlsCertificates,
       cacheMetrics: cacheMetricsForConfiguration(
         activeSnapshot.configuration,
         activeSnapshot.applications,
@@ -1569,6 +2526,35 @@ export async function startProxyRuntime(
     await closeProxyServer(server, configuration.gracefulShutdownTimeoutMs);
     throw new Error("Proxy listener did not provide a TCP address");
   }
+  const controller = reloadableProxyServers.get(server);
+  const tlsServer = controller?.tlsServer;
+  let tlsAddress: AddressInfo | undefined;
+  if (tlsServer && options.tlsListen) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          tlsServer.off("listening", onListening);
+          reject(error);
+        };
+        const onListening = (): void => {
+          tlsServer.off("error", onError);
+          resolve();
+        };
+        tlsServer.once("error", onError);
+        tlsServer.once("listening", onListening);
+        tlsServer.listen(options.tlsListen!.port, options.tlsListen!.host);
+      });
+      const boundTls = tlsServer.address();
+      if (!boundTls || typeof boundTls === "string") {
+        throw new Error("Proxy TLS listener did not provide a TCP address");
+      }
+      tlsAddress = boundTls;
+    } catch (error) {
+      await closeProxyServer(tlsServer, configuration.gracefulShutdownTimeoutMs);
+      await closeProxyServer(server, configuration.gracefulShutdownTimeoutMs);
+      throw error;
+    }
+  }
   const logger = options.logger ?? defaultLogger();
   const cacheCleanupTimer = options.cacheStorage
     ? setInterval(() => {
@@ -1583,20 +2569,23 @@ export async function startProxyRuntime(
   logger.info("Local reverse proxy listening", {
     host: address.address,
     port: address.port,
+    ...(tlsAddress ? { tlsHost: tlsAddress.address, tlsPort: tlsAddress.port } : {}),
     mode: configuration.mode,
     routeCount: configuration.routes.length,
   });
   return {
     server,
     address,
-    close: () => {
+    ...(tlsServer ? { tlsServer } : {}),
+    ...(tlsAddress ? { tlsAddress } : {}),
+    close: async () => {
       if (cacheCleanupTimer) clearInterval(cacheCleanupTimer);
-      const controller = reloadableProxyServers.get(server);
-      return closeProxyServer(
-        server,
-        controller?.configuration().gracefulShutdownTimeoutMs ??
-          configuration.gracefulShutdownTimeoutMs,
-      );
+      const timeoutMs = controller?.configuration().gracefulShutdownTimeoutMs ??
+        configuration.gracefulShutdownTimeoutMs;
+      await Promise.all([
+        closeProxyServer(server, timeoutMs),
+        ...(tlsServer ? [closeProxyServer(tlsServer, timeoutMs)] : []),
+      ]);
     },
     reload: (nextConfiguration, generation, hash, applications) => {
       const controller = reloadableProxyServers.get(server);

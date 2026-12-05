@@ -50,6 +50,7 @@ async function authenticateApiKey(
   if (updated.count !== 1) return null;
   return {
     kind: "api-key",
+    apiKeyId: key.id,
     userId: key.createdById,
     organizationId: key.organizationId,
     scopes: key.scopes,

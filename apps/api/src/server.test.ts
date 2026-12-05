@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import dgram from "node:dgram";
@@ -10,11 +11,18 @@ import { join } from "node:path";
 import test from "node:test";
 import dnsPacket, { DNSSEC_OK } from "dns-packet";
 import { createAppServer } from "./app.js";
+import { startServer } from "./server.js";
 import { AuthoritativeDnsServer } from "./authoritative-dns.js";
 import { readConfig } from "./config.js";
+import {
+  createTlsEncryptionKeyProvider,
+  decryptTlsSecretWithProvider,
+  encryptTlsSecretWithProvider,
+} from "./m9-tls.js";
+import { rotateStoredTlsKeys } from "./tls-key-rotation.js";
 import { createPrismaClient } from "./database.js";
 import { dnskeyDsDigest } from "./dnssec.js";
-import { digestToken } from "./security.js";
+import { ACCESS_COOKIE, digestToken } from "./security.js";
 import {
   runDnssecSigningJobs,
   startDnssecSigningLeaseRenewal,
@@ -24,7 +32,6 @@ import {
   configurationHash,
   createProxyConfigurationVersion,
   deactivateProxyApplication,
-  rollbackProxyConfigurationVersion,
 } from "./proxy-control.js";
 import {
   parseProxyCachePurgeBatch,
@@ -32,8 +39,16 @@ import {
   readProxySyncFile,
   writeProxySyncFile,
 } from "./proxy-sync-protocol.js";
+import { createProxyHttpServer } from "./proxy-runtime.js";
+import { parseProxyConfiguration } from "./proxy-config.js";
+import { ProxyCacheStorage } from "./proxy-cache-store.js";
+import {
+  PrismaProxyAnalyticsStorage,
+  ProxyAnalyticsWriter,
+} from "./proxy-analytics.js";
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
 import { startProxyOriginHealthWorker } from "./proxy-origin-health-worker.js";
+import { startTlsCertificateWorker } from "./tls-certificate-worker.js";
 import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
 
 const origin = "http://localhost:3000";
@@ -582,6 +597,9 @@ function getTestDatabaseUrl(): string {
     throw new Error("TEST_DATABASE_URL must use a local PostgreSQL host");
   }
   const databaseName = decodeURIComponent(parsedUrl.pathname.slice(1));
+  if (databaseName === "novaedge_m2_dev") {
+    throw new Error("TEST_DATABASE_URL must never target novaedge_m2_dev");
+  }
   if (!/_test$/.test(databaseName)) {
     throw new Error("TEST_DATABASE_URL database name must end in _test");
   }
@@ -597,6 +615,20 @@ function getTestDatabaseUrl(): string {
     }
   }
   return databaseUrl;
+}
+
+async function verifyTestDatabaseIdentity(
+  prisma: PrismaClient,
+  databaseUrl: string,
+): Promise<void> {
+  const expectedDatabase = decodeURIComponent(new URL(databaseUrl).pathname.slice(1));
+  const rows = await prisma.$queryRaw<readonly { databaseName: string }[]>`
+    SELECT current_database() AS "databaseName"
+  `;
+  if (rows[0]?.databaseName !== expectedDatabase ||
+    rows[0].databaseName === "novaedge_m2_dev") {
+    throw new Error("Connected PostgreSQL identity does not match the isolated test database URL");
+  }
 }
 
 test("integration tests refuse non-local or non-dedicated databases", () => {
@@ -621,6 +653,10 @@ test("integration tests refuse non-local or non-dedicated databases", () => {
       "postgresql://test:test@127.0.0.1:5432/novaedge_dev";
     assert.throws(getTestDatabaseUrl, /end in _test/);
 
+    process.env.TEST_DATABASE_URL =
+      "postgresql://test:test@127.0.0.1:5432/novaedge_m2_dev";
+    assert.throws(getTestDatabaseUrl, /novaedge_m2_dev/);
+
     process.env.DATABASE_URL =
       "postgresql://app:app@127.0.0.1:5432/novaedge_test";
     process.env.TEST_DATABASE_URL =
@@ -643,6 +679,7 @@ test("integration tests refuse non-local or non-dedicated databases", () => {
 async function clearTestData(prisma: PrismaClient): Promise<void> {
   await prisma.$executeRaw`
     TRUNCATE TABLE "ProxyCachePurgeRequest",
+      "ProxyTrafficMinute",
       "ProxySynchronization",
       "ProxyActivation",
       "ProxyConfigurationVersion",
@@ -670,6 +707,10 @@ async function clearTestData(prisma: PrismaClient): Promise<void> {
   await prisma.dnsRecord.deleteMany();
   await prisma.dnsZoneSoa.deleteMany();
   await prisma.dnsZone.deleteMany();
+  await prisma.rateLimitPolicy.deleteMany();
+  await prisma.rateLimitHit.deleteMany();
+  await prisma.rateLimitTokenBucket.deleteMany();
+  await prisma.rateLimitIdentityKey.deleteMany();
   await prisma.auditLog.deleteMany();
   await prisma.apiKey.deleteMany();
   await prisma.refreshToken.deleteMany();
@@ -691,9 +732,11 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     DNS_RESOLVERS: "127.0.0.1",
     DNS_LOOKUP_TIMEOUT_MS: "100",
     DNSSEC_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    CERTIFICATE_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
   });
   const prisma = createPrismaClient(config.databaseUrl);
   await prisma.$connect();
+  await verifyTestDatabaseIdentity(prisma, config.databaseUrl);
   await clearTestData(prisma);
 
   const app = createAppServer(config, prisma);
@@ -701,6 +744,207 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   suite.after(async () => {
     await clearTestData(prisma);
     await app.close();
+  });
+
+  await suite.test("allows browser preflight for DDoS policy updates", async () => {
+    const preflight = await app.inject({
+      method: "OPTIONS",
+      url: "/api/v1/proxy-applications/00000000-0000-4000-8000-000000000001/ddos/policies?organizationId=00000000-0000-4000-8000-000000000002",
+      headers: {
+        origin,
+        "access-control-request-method": "PUT",
+        "access-control-request-headers": "content-type",
+      },
+    });
+    assert.equal(preflight.statusCode, 204);
+    assert.match(preflight.headers["access-control-allow-methods"] ?? "", /\bPUT\b/);
+    assert.equal(preflight.headers["access-control-allow-origin"], origin);
+  });
+
+  await suite.test("TLS key rotation safely resumes and verifies encrypted records", async () => {
+    const suffix = randomUUID();
+    const organization = await prisma.organization.create({
+      data: { name: "TLS rotation test", slug: `tls-rotation-${suffix.slice(0, 8)}` },
+    });
+    const oldKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const newKey = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+    const oldVersion = 1_000 + Number.parseInt(suffix.slice(0, 6), 16) % 1_000_000;
+    const targetVersion = oldVersion + 1;
+    const oldProvider = createTlsEncryptionKeyProvider({
+      keyringJson: JSON.stringify({ [oldVersion]: oldKey }),
+      activeKeyVersion: oldVersion,
+    })!;
+    const accountSecret = Buffer.from("rotation-account-secret");
+    const certificateSecret = Buffer.from("rotation-certificate");
+    const privateKeySecret = Buffer.from("rotation-private-key");
+    const challengeSecret = Buffer.from("rotation-challenge-secret");
+    const encryptedAccount = encryptTlsSecretWithProvider(accountSecret, oldProvider);
+    const encryptedCertificate = encryptTlsSecretWithProvider(certificateSecret, oldProvider);
+    const encryptedPrivateKey = encryptTlsSecretWithProvider(privateKeySecret, oldProvider);
+    const encryptedChallenge = encryptTlsSecretWithProvider(challengeSecret, oldProvider);
+    accountSecret.fill(0);
+    certificateSecret.fill(0);
+    privateKeySecret.fill(0);
+    challengeSecret.fill(0);
+
+    try {
+      const account = await prisma.acmeAccount.create({
+        data: {
+          organizationId: organization.id,
+          directoryUrl: "https://acme-staging-v02.api.letsencrypt.org/directory",
+          email: `rotation-${suffix}@example.test`,
+          accountKeyEncrypted: new Uint8Array(encryptedAccount.ciphertext),
+          accountKeyIv: new Uint8Array(encryptedAccount.iv),
+          accountKeyTag: new Uint8Array(encryptedAccount.tag),
+          keyVersion: oldVersion,
+          status: "REGISTERED",
+        },
+      });
+      const certificate = await prisma.tlsCertificate.create({
+        data: {
+          organizationId: organization.id,
+          acmeAccountId: account.id,
+          primaryHostname: "rotation.example.test",
+          certificatePemCiphertext: new Uint8Array(encryptedCertificate.ciphertext),
+          certificatePemIv: new Uint8Array(encryptedCertificate.iv),
+          certificatePemTag: new Uint8Array(encryptedCertificate.tag),
+          privateKeyCiphertext: new Uint8Array(encryptedPrivateKey.ciphertext),
+          privateKeyIv: new Uint8Array(encryptedPrivateKey.iv),
+          privateKeyTag: new Uint8Array(encryptedPrivateKey.tag),
+          keyVersion: oldVersion,
+        },
+      });
+      const order = await prisma.tlsCertificateOrder.create({
+        data: {
+          organizationId: organization.id,
+          certificateId: certificate.id,
+          acmeOrderUrl: `https://acme-staging-v02.api.letsencrypt.org/order/${suffix}`,
+          status: "PENDING",
+        },
+      });
+      const challenge = await prisma.tlsCertificateChallenge.create({
+        data: {
+          organizationId: organization.id,
+          certificateId: certificate.id,
+          orderId: order.id,
+          hostname: certificate.primaryHostname,
+          challengeType: "HTTP_01",
+          acmeUrl: `https://acme-staging-v02.api.letsencrypt.org/challenge/${suffix}`,
+          tokenHash: "e".repeat(64),
+          keyAuthorizationHash: "f".repeat(64),
+          httpContentCiphertext: new Uint8Array(encryptedChallenge.ciphertext),
+          httpContentIv: new Uint8Array(encryptedChallenge.iv),
+          httpContentTag: new Uint8Array(encryptedChallenge.tag),
+          keyVersion: oldVersion,
+        },
+      });
+      const wrongProvider = createTlsEncryptionKeyProvider({
+        keyringJson: JSON.stringify({
+          [oldVersion]: "f".repeat(64),
+          [targetVersion]: newKey,
+        }),
+        activeKeyVersion: targetVersion,
+      })!;
+      await assert.rejects(rotateStoredTlsKeys(prisma, wrongProvider));
+      const failedRotation = await prisma.tlsKeyRotation.findFirstOrThrow({
+        where: { targetKeyVersion: targetVersion },
+        orderBy: { startedAt: "desc" },
+      });
+      assert.equal(failedRotation.status, "FAILED");
+      assert.equal((await prisma.acmeAccount.findUniqueOrThrow({
+        where: { id: account.id },
+      })).keyVersion, oldVersion, "failed rotation must preserve source ciphertext");
+
+      const rotationProvider = createTlsEncryptionKeyProvider({
+        keyringJson: JSON.stringify({
+          [oldVersion]: oldKey,
+          [targetVersion]: newKey,
+        }),
+        activeKeyVersion: targetVersion,
+      })!;
+      const result = await rotateStoredTlsKeys(prisma, rotationProvider);
+      assert.equal(result.status, "COMPLETED");
+      const rotatedCertificate = await prisma.tlsCertificate.findUniqueOrThrow({
+        where: { id: certificate.id },
+      });
+      assert.equal(rotatedCertificate.keyVersion, targetVersion);
+      const plaintext = decryptTlsSecretWithProvider({
+        ciphertext: Buffer.from(rotatedCertificate.privateKeyCiphertext!),
+        iv: Buffer.from(rotatedCertificate.privateKeyIv!),
+        tag: Buffer.from(rotatedCertificate.privateKeyTag!),
+      }, targetVersion, rotationProvider);
+      try {
+        assert.equal(plaintext.toString(), "rotation-private-key");
+      } finally {
+        plaintext.fill(0);
+      }
+      const rotatedChallenge = await prisma.tlsCertificateChallenge.findUniqueOrThrow({
+        where: { id: challenge.id },
+      });
+      assert.equal(rotatedChallenge.keyVersion, targetVersion);
+      const progress = await prisma.tlsKeyRotation.findUniqueOrThrow({
+        where: { id: result.id },
+      });
+      assert.equal(progress.status, "COMPLETED");
+      assert.equal(progress.lastSourceKeyVersion, oldVersion);
+      assert.equal(progress.processedAccounts, 1);
+      assert.equal(progress.processedCertificates, 1);
+      assert.equal(progress.processedChallenges, 1);
+
+      const lateSecret = Buffer.from("late-old-version-account");
+      const lateEncrypted = encryptTlsSecretWithProvider(lateSecret, oldProvider);
+      lateSecret.fill(0);
+      const lateAccount = await prisma.acmeAccount.create({
+        data: {
+          organizationId: organization.id,
+          directoryUrl: "https://acme-staging-v02.api.letsencrypt.org/directory",
+          email: `late-rotation-${suffix}@example.test`,
+          accountKeyEncrypted: new Uint8Array(lateEncrypted.ciphertext),
+          accountKeyIv: new Uint8Array(lateEncrypted.iv),
+          accountKeyTag: new Uint8Array(lateEncrypted.tag),
+          keyVersion: oldVersion,
+          status: "REGISTERED",
+        },
+      });
+      await assert.rejects(rotateStoredTlsKeys(prisma, rotationProvider));
+      assert.equal(
+        (await prisma.tlsKeyRotation.findUniqueOrThrow({
+          where: { id: result.id },
+        })).status,
+        "FAILED",
+        "a completed run must be downgraded if verification detects a late old-key record",
+      );
+      const resumed = await rotateStoredTlsKeys(prisma, rotationProvider);
+      assert.equal(resumed.status, "COMPLETED");
+      assert.equal((await prisma.acmeAccount.findUniqueOrThrow({
+        where: { id: lateAccount.id },
+      })).keyVersion, targetVersion);
+    } finally {
+      await prisma.organization.deleteMany({ where: { id: organization.id } });
+    }
+  });
+
+  await suite.test("M8.6 API server starts and closes with sync workers enabled", async () => {
+    const syncDirectory = await mkdtemp(join(tmpdir(), "novaedge-m86-server-sync-"));
+    let workerServer: Awaited<ReturnType<typeof startServer>> | undefined;
+    try {
+      workerServer = await startServer({
+        ...config,
+        port: 0,
+        workerEnabled: true,
+        workerPollInterval: 1_000,
+        proxySyncDirectory: syncDirectory,
+      });
+      const workerHealth = await workerServer.inject({
+        method: "GET",
+        url: "/health/worker",
+      });
+      assert.equal(workerHealth.statusCode, 200);
+      assert.equal(workerHealth.json<{ status: string }>().status, "enabled");
+    } finally {
+      if (workerServer) await workerServer.close();
+      await rm(syncDirectory, { recursive: true, force: true });
+    }
   });
 
   await suite.test("registration, validation and protected current-user response", async () => {
@@ -1018,6 +1262,506 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       headers: { cookie: outsiderCookie },
     });
     assert.equal(crossOrganizationRead.statusCode, 404);
+
+    await organizationSuite.test("rate-limit policy APIs enforce RBAC, tenant isolation, and real API limits", async (rateLimitSuite) => {
+      rateLimitSuite.after(async () => {
+        const policies = await prisma.rateLimitPolicy.findMany({
+          where: { organizationId },
+          select: { id: true },
+        });
+        const identities = await prisma.rateLimitIdentityKey.findMany({
+          where: { policyId: { in: policies.map((policy) => policy.id) } },
+          select: { key: true },
+        });
+        const keys = identities.map((identity) => identity.key);
+        await prisma.rateLimitHit.deleteMany({ where: { key: { in: keys } } });
+        await prisma.rateLimitTokenBucket.deleteMany({ where: { key: { in: keys } } });
+        await prisma.rateLimitPolicy.deleteMany({ where: { organizationId } });
+      });
+
+      const requestPolicy = {
+        scopeTypes: ["USER"],
+        algorithm: "SLIDING_WINDOW",
+        action: "BLOCK",
+        enabled: true,
+        priority: 1,
+        methods: ["GET"],
+        requestLimit: 1,
+        windowMs: 60_000,
+        endpointPattern: "/api/v1/auth/me",
+      };
+      const viewerCreate = await app.inject({
+        method: "POST",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: requestPolicy,
+      });
+      assert.equal(viewerCreate.statusCode, 403);
+
+      const createdPolicy = await app.inject({
+        method: "POST",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: requestPolicy,
+      });
+      assert.equal(createdPolicy.statusCode, 201);
+      const policyId = createdPolicy.json<{ policy: { id: string; activationStatus: string } }>().policy.id;
+      assert.equal(createdPolicy.json<{ policy: { activationStatus: string } }>().policy.activationStatus, "ACTIVE");
+
+      const outsiderPolicyList = await app.inject({
+        method: "GET",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderPolicyList.statusCode, 404);
+
+      const firstRequest = await app.inject({
+        method: "GET",
+        url: "/api/v1/auth/me",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(firstRequest.statusCode, 200);
+      const limitedRequest = await app.inject({
+        method: "GET",
+        url: "/api/v1/auth/me",
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(limitedRequest.statusCode, 429);
+      assert.equal(limitedRequest.headers["ratelimit-limit"], "1");
+      assert.equal(limitedRequest.headers["ratelimit-remaining"], "0");
+      assert.ok(Number(limitedRequest.headers["retry-after"]) >= 1);
+      const persisted = await prisma.rateLimitEvent.findMany({
+        where: { organizationId, policyId },
+      });
+      assert.equal(persisted.length, 1);
+      assert.equal(persisted[0]?.action, "BLOCK");
+      assert.equal(persisted[0]?.endpoint, "/api/v1/auth/me");
+      const eventHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/rate-limits/events?organizationId=${organizationId}&action=BLOCK&endpoint=%2Fapi%2Fv1%2Fauth%2Fme&method=GET`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(eventHistory.statusCode, 200);
+      assert.equal(eventHistory.json<{ events: unknown[] }>().events.length, 1);
+      const outsiderEvents = await app.inject({
+        method: "GET",
+        url: `/api/v1/rate-limits/events?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderEvents.statusCode, 404);
+
+      const viewerUpdate = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { priority: 2 },
+      });
+      assert.equal(viewerUpdate.statusCode, 403);
+      const ownerUpdate = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { priority: 2 },
+      });
+      assert.equal(ownerUpdate.statusCode, 200);
+      assert.equal(ownerUpdate.json<{ policy: { version: number; priority: number } }>().policy.version, 2);
+      assert.equal(ownerUpdate.json<{ policy: { priority: number } }>().policy.priority, 2);
+
+      const createdApiKey = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/api-keys`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { name: "Rate-limit API-key integration", scopes: ["projects:read"] },
+      });
+      assert.equal(createdApiKey.statusCode, 201);
+      const apiKeySecret = createdApiKey.json<{ apiKey: { secret: string } }>().apiKey.secret;
+      const apiKeyPolicy = await app.inject({
+        method: "POST",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          scopeTypes: ["API_KEY"],
+          algorithm: "SLIDING_WINDOW",
+          action: "BLOCK",
+          enabled: true,
+          priority: 2,
+          methods: ["GET"],
+          requestLimit: 1,
+          windowMs: 60_000,
+          endpointPattern: "/api/v1/projects/:id",
+        },
+      });
+      assert.equal(apiKeyPolicy.statusCode, 201);
+      const apiKeyHeaders = { authorization: `Bearer ${apiKeySecret}` };
+      const apiKeyFirst = await app.inject({
+        method: "GET",
+        url: `/api/v1/projects/${projectId}`,
+        headers: apiKeyHeaders,
+      });
+      assert.equal(apiKeyFirst.statusCode, 200);
+      const apiKeyLimited = await app.inject({
+        method: "GET",
+        url: `/api/v1/projects/${projectId}`,
+        headers: apiKeyHeaders,
+      });
+      assert.equal(apiKeyLimited.statusCode, 429);
+
+      const sourceIpPolicy = await app.inject({
+        method: "POST",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          scopeTypes: ["SOURCE_IP"],
+          algorithm: "SLIDING_WINDOW",
+          action: "BLOCK",
+          enabled: true,
+          priority: 3,
+          methods: ["GET"],
+          requestLimit: 1,
+          windowMs: 60_000,
+          endpointPattern: "/api/v1/projects/:id",
+        },
+      });
+      assert.equal(sourceIpPolicy.statusCode, 201);
+      const sourceIpFirst = await app.inject({
+        method: "GET",
+        url: `/api/v1/projects/${projectId}`,
+        headers: { cookie: ownerCookie, "x-forwarded-for": "198.51.100.11" },
+      });
+      assert.equal(sourceIpFirst.statusCode, 200);
+      const sourceIpLimited = await app.inject({
+        method: "GET",
+        url: `/api/v1/projects/${projectId}`,
+        headers: { cookie: ownerCookie, "x-forwarded-for": "203.0.113.99" },
+      });
+      assert.equal(sourceIpLimited.statusCode, 429);
+      assert.equal(sourceIpLimited.headers["ratelimit-limit"], "1");
+      assert.equal(sourceIpLimited.headers["ratelimit-remaining"], "0");
+      assert.ok(Number(sourceIpLimited.headers["retry-after"]) >= 1);
+
+      const organizationPolicy = await app.inject({
+        method: "POST",
+        url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          scopeTypes: ["ORGANIZATION"],
+          algorithm: "SLIDING_WINDOW",
+          action: "BLOCK",
+          enabled: true,
+          priority: 4,
+          methods: ["GET"],
+          requestLimit: 1,
+          windowMs: 60_000,
+          endpointPattern: "/api/v1/organizations/:id/projects",
+        },
+      });
+      assert.equal(organizationPolicy.statusCode, 201);
+      const organizationFirst = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${organizationId}/projects`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(organizationFirst.statusCode, 200);
+      const organizationLimited = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${organizationId}/projects`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(organizationLimited.statusCode, 429);
+
+      const analytics = await app.inject({
+        method: "GET",
+        url: `/api/v1/rate-limits/analytics?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(analytics.statusCode, 200);
+      assert.equal(analytics.json<{ totalDecisions: number; blockedRequests: number }>().totalDecisions, 4);
+      assert.equal(analytics.json<{ totalDecisions: number; blockedRequests: number }>().blockedRequests, 4);
+      const outsiderAnalytics = await app.inject({
+        method: "GET",
+        url: `/api/v1/rate-limits/analytics?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderAnalytics.statusCode, 404);
+    });
+
+    await organizationSuite.test("DDoS policy APIs enforce RBAC and tenant isolation", async (ddosSuite) => {
+      let proxyApplicationId = "";
+      ddosSuite.after(async () => {
+        if (proxyApplicationId) {
+          await prisma.ddosProtectionPolicy.deleteMany({
+            where: { proxyApplicationId },
+          });
+          await prisma.proxyApplication.deleteMany({
+            where: { id: proxyApplicationId },
+          });
+        }
+      });
+      const suffix = randomUUID();
+      const proxyApplication = await prisma.proxyApplication.create({
+        data: {
+          organizationId,
+          name: "DDoS API test",
+          slug: `ddos-api-${suffix.slice(0, 8)}`,
+        },
+      });
+      proxyApplicationId = proxyApplication.id;
+      const hostname = `ddos-${suffix.slice(0, 8)}.example.test`;
+      await prisma.proxyHostname.create({
+        data: {
+          organizationId,
+          proxyApplicationId,
+          hostname,
+          status: "ENABLED",
+          verificationStatus: "VERIFIED",
+          enabled: true,
+        },
+      });
+      const policy = {
+        hostname,
+        enabled: true,
+        emergencyMode: false,
+        sensitivity: "STANDARD",
+        windowMs: 10_000,
+        requestThreshold: 100,
+        expensiveRequestThreshold: 20,
+        expensiveEndpointPrefixes: ["/reports/export"],
+        baselineMultiplier: 3,
+        mitigationAction: "THROTTLE",
+        mitigationDurationSeconds: 30,
+        maxInflightOriginRequests: 20,
+      };
+      const endpoint = `/api/v1/proxy-applications/${proxyApplicationId}/ddos`;
+      const anonymousRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+      });
+      assert.equal(anonymousRead.statusCode, 401);
+      const viewerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: policy,
+      });
+      assert.equal(viewerWrite.statusCode, 403);
+      const invalidPolicy = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, frequencyLimit: 10_001 },
+      });
+      assert.equal(invalidPolicy.statusCode, 400);
+      const ownerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: policy,
+      });
+      assert.equal(ownerWrite.statusCode, 200);
+      assert.equal(
+        ownerWrite.json<{ policy: { status: string; enabled: boolean } }>().policy.status,
+        "PENDING",
+        "database intent must not report runtime activation",
+      );
+      const stored = await prisma.ddosProtectionPolicy.findFirstOrThrow({
+        where: { proxyApplicationId },
+      });
+      assert.equal(stored.status, "PENDING");
+      assert.equal(stored.enabled, true);
+
+      const ownerRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(ownerRead.statusCode, 200);
+      assert.equal(ownerRead.json<{ policies: unknown[] }>().policies.length, 1);
+      const viewerRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: viewerCookie },
+      });
+      assert.equal(viewerRead.statusCode, 200);
+      const outsiderRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderRead.statusCode, 404);
+      const crossTenantRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${randomUUID()}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(crossTenantRead.statusCode, 404);
+      await prisma.proxyHostname.updateMany({
+        where: { proxyApplicationId },
+        data: { verificationStatus: "PENDING" },
+      });
+      const activationWithoutEligibleHostname = await app.inject({
+        method: "POST",
+        url: `${endpoint}/activate?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(activationWithoutEligibleHostname.statusCode, 400);
+      assert.match(activationWithoutEligibleHostname.body, /no_eligible_hostname/);
+      const stillPending = await prisma.ddosProtectionPolicy.findFirstOrThrow({
+        where: { proxyApplicationId },
+      });
+      assert.equal(stillPending.status, "PENDING");
+      assert.equal(stillPending.runtimeHash, null);
+    });
+
+    await organizationSuite.test("bot management policy APIs enforce RBAC, tenant scope and pending activation", async (botSuite) => {
+      let proxyApplicationId = "";
+      botSuite.after(async () => {
+        if (!proxyApplicationId) return;
+        await prisma.botManagementEvent.deleteMany({ where: { proxyApplicationId } });
+        await prisma.botMitigation.deleteMany({ where: { proxyApplicationId } });
+        await prisma.botBehaviorBucket.deleteMany({
+          where: { policy: { proxyApplicationId } },
+        });
+        await prisma.botManagementPolicyVersion.deleteMany({
+          where: { policy: { proxyApplicationId } },
+        });
+        await prisma.botManagementPolicy.deleteMany({ where: { proxyApplicationId } });
+        await prisma.proxyApplication.deleteMany({ where: { id: proxyApplicationId } });
+      });
+      const suffix = randomUUID();
+      const proxyApplication = await prisma.proxyApplication.create({
+        data: {
+          organizationId,
+          name: "Bot Management API test",
+          slug: `bot-api-${suffix.slice(0, 8)}`,
+        },
+      });
+      proxyApplicationId = proxyApplication.id;
+      const hostname = `bot-${suffix.slice(0, 8)}.example.test`;
+      await prisma.proxyHostname.create({
+        data: {
+          organizationId,
+          proxyApplicationId,
+          hostname,
+          status: "PENDING",
+          verificationStatus: "PENDING",
+          enabled: false,
+        },
+      });
+      const endpoint = `/api/v1/proxy-applications/${proxyApplicationId}/bots`;
+      const policy = {
+        hostname,
+        enabled: true,
+        defaultAction: "LOG",
+        burstIntervalMs: 100,
+        frequencyLimit: 120,
+        mitigationSeconds: 30,
+        rules: [{
+          id: "verified-googlebot",
+          priority: 10,
+          classification: "VERIFIED_BOT",
+          crawler: "googlebot",
+          action: "ALLOW",
+        }],
+      };
+      const anonymousRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+      });
+      assert.equal(anonymousRead.statusCode, 401);
+      const viewerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: policy,
+      });
+      assert.equal(viewerWrite.statusCode, 403);
+      const ownerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: policy,
+      });
+      assert.equal(ownerWrite.statusCode, 200);
+      const saved = ownerWrite.json<{ policy: { id: string; version: number; status: string } }>().policy;
+      assert.equal(saved.version, 1);
+      assert.equal(saved.status, "PENDING");
+      assert.equal(
+        await prisma.botManagementPolicyVersion.count({ where: { policyId: saved.id } }),
+        1,
+      );
+      const ownerUpdate = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, frequencyLimit: 240, rules: [] },
+      });
+      assert.equal(ownerUpdate.statusCode, 200);
+      assert.equal(
+        ownerUpdate.json<{ policy: { version: number } }>().policy.version,
+        2,
+      );
+      const viewerRollback = await app.inject({
+        method: "POST",
+        url: `${endpoint}/policies/${saved.id}/rollback?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(viewerRollback.statusCode, 403);
+      const ownerRollback = await app.inject({
+        method: "POST",
+        url: `${endpoint}/policies/${saved.id}/rollback?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(ownerRollback.statusCode, 200, ownerRollback.body);
+      const restored = ownerRollback.json<{
+        policy: { version: number; frequencyLimit: number; status: string };
+      }>().policy;
+      assert.equal(restored.version, 3);
+      assert.equal(restored.frequencyLimit, 120);
+      assert.equal(restored.status, "PENDING");
+      assert.equal(
+        await prisma.botManagementPolicyVersion.count({ where: { policyId: saved.id } }),
+        3,
+      );
+      const ownerRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(ownerRead.statusCode, 200);
+      assert.equal(ownerRead.json<{ policies: unknown[] }>().policies.length, 1);
+      const outsiderRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderRead.statusCode, 404);
+      const crossTenantRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${randomUUID()}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(crossTenantRead.statusCode, 404);
+      const analytics = await app.inject({
+        method: "GET",
+        url: `${endpoint}/analytics?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(analytics.statusCode, 200);
+      assert.equal(analytics.json<{ requests: number }>().requests, 0);
+      const pendingActivation = await app.inject({
+        method: "POST",
+        url: `${endpoint}/activate?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(pendingActivation.statusCode, 400);
+      assert.match(pendingActivation.body, /no_eligible_hostname/);
+      assert.equal(
+        (await prisma.botManagementPolicy.findUniqueOrThrow({ where: { id: saved.id } })).status,
+        "PENDING",
+      );
+    });
 
     const createdKey = await app.inject({
       method: "POST",
@@ -3165,6 +3909,31 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         enabled: true,
       },
     });
+    const ddosPolicy = await prisma.ddosProtectionPolicy.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        hostname: "versioned.example.test",
+        enabled: true,
+        status: "PENDING",
+      },
+    });
+    const botPolicy = await prisma.botManagementPolicy.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        hostname: "versioned.example.test",
+        enabled: true,
+        defaultAction: "LOG",
+        rules: [{
+          id: "verified-crawler",
+          priority: 10,
+          classification: "VERIFIED_BOT",
+          action: "ALLOW",
+        }],
+        status: "PENDING",
+      },
+    });
     const cacheSettingsUpdate = await app.inject({
       method: "PATCH",
       url: `/api/v1/proxy-applications/${application.id}`,
@@ -3383,16 +4152,16 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
           command.requestTarget === "/assets/app.js?lang=en";
       }, "Proxy worker did not publish the authorized cache purge");
 
-      const rolledBack = await prisma.$transaction((transaction) =>
-        rollbackProxyConfigurationVersion(
-          transaction,
-          organization.id,
-          application.id,
-          thirdVersion.id,
-          actor.id,
-          "m823-rollback-test",
-        ),
-      );
+      const rollbackResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/proxy-applications/${application.id}/config/rollback`,
+        headers: { origin, cookie: ownerCookieForCsrf },
+        payload: { configurationVersionId: thirdVersion.id },
+      });
+      assert.equal(rollbackResponse.statusCode, 200, rollbackResponse.body);
+      const rolledBack = rollbackResponse.json<{
+        activation: { status: string };
+      }>().activation;
       assert.equal(rolledBack.status, "SUCCEEDED");
       const rolledBackSync = await prisma.proxySynchronization.findUniqueOrThrow({
         where: { proxyApplicationId: application.id },
@@ -3407,6 +4176,22 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       );
       latestManifestGeneration = latestManifest.generation;
       assert.equal(latestManifest.applications[0]?.versionId, thirdVersion.id);
+      await prisma.ddosProtectionPolicy.update({
+        where: { id: ddosPolicy.id },
+        data: {
+          status: "PENDING",
+          desiredHash: thirdVersion.snapshotHash,
+          failureCode: null,
+        },
+      });
+      await prisma.botManagementPolicy.update({
+        where: { id: botPolicy.id },
+        data: {
+          status: "PENDING",
+          desiredHash: thirdVersion.snapshotHash,
+          failureCode: null,
+        },
+      });
       const applicationMetadata = latestManifest.applications.map(
         ({ applicationId, organizationId, versionId, version, hash }) => ({
           applicationId,
@@ -3455,6 +4240,46 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         staleStatus.runtimeHash === firstVersion.snapshotHash ||
         staleStatus.runtimeHash === thirdVersion.snapshotHash,
       );
+      assert.equal(
+        (await prisma.ddosProtectionPolicy.findUniqueOrThrow({
+          where: { id: ddosPolicy.id },
+        })).status,
+        "PENDING",
+        "a stale application acknowledgement must not activate a DDoS policy",
+      );
+      assert.equal(
+        (await prisma.botManagementPolicy.findUniqueOrThrow({
+          where: { id: botPolicy.id },
+        })).status,
+        "PENDING",
+        "a stale application acknowledgement must not activate a bot policy",
+      );
+
+      await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
+        schemaVersion: 1,
+        observedGeneration: latestManifest.generation,
+        observedHash: latestManifest.hash,
+        activeGeneration: latestManifest.generation,
+        activeHash: latestManifest.hash,
+        applications: [],
+        errorCode: null,
+        updatedAt: new Date().toISOString(),
+      });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      assert.equal(
+        (await prisma.ddosProtectionPolicy.findUniqueOrThrow({
+          where: { id: ddosPolicy.id },
+        })).status,
+        "PENDING",
+        "an empty application acknowledgement must not activate a DDoS policy",
+      );
+      assert.equal(
+        (await prisma.botManagementPolicy.findUniqueOrThrow({
+          where: { id: botPolicy.id },
+        })).status,
+        "PENDING",
+        "an empty application acknowledgement must not activate a bot policy",
+      );
 
       await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
         schemaVersion: 1,
@@ -3467,6 +4292,18 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         updatedAt: new Date().toISOString(),
       });
       await waitForProxySyncStatus(prisma, application.id, "SYNCHRONIZED");
+      await waitForCondition(async () =>
+        (await prisma.ddosProtectionPolicy.findUnique({
+          where: { id: ddosPolicy.id },
+          select: { status: true },
+        }))?.status === "ACTIVE",
+      "matching runtime acknowledgement did not activate the enabled DDoS policy");
+      await waitForCondition(async () =>
+        (await prisma.botManagementPolicy.findUnique({
+          where: { id: botPolicy.id },
+          select: { status: true },
+        }))?.status === "ACTIVE",
+      "matching runtime acknowledgement did not activate the enabled bot policy");
       const synchronized = await prisma.proxySynchronization.findUniqueOrThrow({
         where: { proxyApplicationId: application.id },
       });
@@ -3492,6 +4329,14 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       assert.equal(recovered.status, "SYNCHRONIZED");
       assert.equal(recovered.desiredGeneration, latestManifestGeneration);
       assert.equal(recovered.runtimeGeneration, latestManifestGeneration);
+      assert.equal(
+        (await prisma.botManagementPolicy.findUniqueOrThrow({
+          where: { id: botPolicy.id },
+          select: { status: true },
+        })).status,
+        "ACTIVE",
+        "worker restart must preserve acknowledgement-backed bot activation",
+      );
     } finally {
       await restartedWorker.stop();
       await rm(syncDirectory, { recursive: true, force: true });
@@ -4126,18 +4971,16 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       headers: { origin, cookie: outsiderCookie },
     });
     assert.equal(outsiderManualRequest.statusCode, 404);
-    const anotherManualRequest = await app.inject({
-      method: "POST",
-      url: `${basePath}/check`,
-      headers: { origin, cookie: ownerCookieForCsrf },
-    });
-    assert.equal(anotherManualRequest.statusCode, 409);
-    const rateLimitedManualRequest = await app.inject({
-      method: "POST",
-      url: `${basePath}/check`,
-      headers: { origin, cookie: ownerCookieForCsrf },
-    });
-    assert.equal(rateLimitedManualRequest.statusCode, 429);
+    const manualResponses: number[] = [];
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      const response = await app.inject({
+        method: "POST",
+        url: `${basePath}/check`,
+        headers: { origin, cookie: ownerCookieForCsrf },
+      });
+      manualResponses.push(response.statusCode);
+    }
+    assert.deepEqual(manualResponses, [409, 409, 429, 429]);
     const queuedJobBeforeConfigChange = await prisma.proxyOriginHealthJob.findUniqueOrThrow({
       where: { proxyOriginId: originId },
     });
@@ -4434,6 +5277,780 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         resourceId: originId,
       },
     }) > 0);
+  });
+
+  await suite.test("M8.6 real proxy traffic persists and tenant analytics are bounded", async () => {
+    const suffix = Date.now().toString();
+    const owner = await prisma.user.findUniqueOrThrow({
+      where: { email: "owner@example.test" },
+      select: { id: true },
+    });
+    const organization = await prisma.organization.create({
+      data: {
+        name: `Analytics ${suffix}`,
+        slug: `m86-analytics-${suffix}`,
+      },
+    });
+    await prisma.organizationMember.create({
+      data: {
+        organizationId: organization.id,
+        userId: owner.id,
+        role: "OWNER",
+      },
+    });
+    const project = await prisma.project.create({
+      data: {
+        organizationId: organization.id,
+        name: "Analytics project",
+        slug: `analytics-${suffix}`,
+      },
+    });
+    const application = await prisma.proxyApplication.create({
+      data: {
+        organizationId: organization.id,
+        projectId: project.id,
+        name: "Analytics application",
+        slug: `analytics-app-${suffix}`,
+        status: "ACTIVE",
+      },
+    });
+    const cacheDirectory = await mkdtemp(join(tmpdir(), "novaedge-m86-cache-"));
+    const cacheStorage = new ProxyCacheStorage({
+      directory: join(cacheDirectory, "cache"),
+    });
+    const originServer = http.createServer((request, response) => {
+      const chunks: Buffer[] = [];
+      request.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+      request.on("end", () => {
+        const requestBody = Buffer.concat(chunks).toString();
+        const responseBody = `origin:${requestBody}`;
+        response.writeHead(request.method === "POST" ? 201 : 200, {
+          "cache-control": "public, max-age=60",
+          "content-length": String(Buffer.byteLength(responseBody)),
+        });
+        response.end(responseBody);
+      });
+    });
+    let proxyServer: http.Server | undefined;
+    const analyticsPrisma = createPrismaClient(config.databaseUrl);
+    const writer = new ProxyAnalyticsWriter(
+      new PrismaProxyAnalyticsStorage(analyticsPrisma),
+      {
+        info: () => undefined,
+        error: () => undefined,
+      },
+      { flushIntervalMs: 60_000, retentionCleanupIntervalMs: 60_000 },
+    );
+    let writerClosed = false;
+
+    try {
+      originServer.listen(0, "127.0.0.1");
+      await once(originServer, "listening");
+      const originAddress = originServer.address();
+      assert.ok(originAddress && typeof originAddress !== "string");
+      const hostname = `analytics-${suffix}.example.test`;
+      const proxyConfiguration = parseProxyConfiguration({
+        mode: "local-development",
+        allowedLocalOriginAddresses: ["127.0.0.1"],
+        routes: [{
+          applicationId: application.id,
+          organizationId: organization.id,
+          hostname,
+          originProtocol: "http",
+          originHostname: "127.0.0.1",
+          originPort: originAddress.port,
+          enabled: true,
+          requestTimeoutMs: 2_000,
+          cache: {
+            enabled: true,
+            defaultTtlSeconds: 60,
+            maxTtlSeconds: 60,
+            bypassPathPrefixes: [],
+            bypassQueryKeys: [],
+          },
+        }],
+      });
+      proxyServer = await createProxyHttpServer(proxyConfiguration, {
+        analytics: writer,
+        cacheStorage,
+      });
+      proxyServer.listen(0, "127.0.0.1");
+      await once(proxyServer, "listening");
+      const proxyAddress = proxyServer.address();
+      assert.ok(proxyAddress && typeof proxyAddress !== "string");
+
+      const requestViaProxy = async (
+        method: string,
+        requestBody = "",
+      ): Promise<{ statusCode: number; body: string; cacheStatus: string | undefined }> =>
+        new Promise((resolve, reject) => {
+          const request = http.request({
+            hostname: "127.0.0.1",
+            port: proxyAddress.port,
+            path: "/analytics?secret=not-stored",
+            method,
+            headers: {
+              host: hostname,
+              ...(requestBody
+                ? { "content-length": String(Buffer.byteLength(requestBody)) }
+                : {}),
+            },
+          }, (response) => {
+            const chunks: Buffer[] = [];
+            response.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+            response.on("end", () => resolve({
+              statusCode: response.statusCode ?? 0,
+              body: Buffer.concat(chunks).toString(),
+              cacheStatus: Array.isArray(response.headers["x-cache"])
+                ? response.headers["x-cache"][0]
+                : response.headers["x-cache"],
+            }));
+          });
+          request.once("error", reject);
+          if (requestBody) request.write(requestBody);
+          request.end();
+        });
+
+      const getResponse = await requestViaProxy("GET");
+      const cachedResponse = await requestViaProxy("GET");
+      const postResponse = await requestViaProxy("POST", "data");
+      assert.equal(getResponse.statusCode, 200);
+      assert.equal(getResponse.body, "origin:");
+      assert.equal(getResponse.cacheStatus, "MISS");
+      assert.equal(cachedResponse.statusCode, 200);
+      assert.equal(cachedResponse.body, "origin:");
+      assert.equal(cachedResponse.cacheStatus, "HIT");
+      assert.equal(postResponse.statusCode, 201);
+      assert.equal(postResponse.body, "origin:data");
+      assert.equal(postResponse.cacheStatus, "BYPASS");
+      assert.equal(await writer.flush(), true);
+      await writer.close();
+      writerClosed = true;
+
+      const outsider = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/register",
+        headers: { origin },
+        payload: {
+          email: `analytics-outsider-${suffix}@example.test`,
+          password,
+        },
+      });
+      assert.equal(outsider.statusCode, 201);
+      const outsiderCookie = cookieHeader(
+        responseCookie(outsider.headers, "novaedge_access"),
+        responseCookie(outsider.headers, "novaedge_refresh"),
+      );
+      const from = new Date(Date.now() - 3 * 60_000).toISOString();
+      const to = new Date(Date.now()).toISOString();
+      const analyticsPath =
+        `/api/v1/proxy-applications/${application.id}/analytics` +
+        `?range=custom&from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`;
+
+      const anonymous = await app.inject({
+        method: "GET",
+        url: analyticsPath,
+      });
+      assert.equal(anonymous.statusCode, 401);
+      const crossTenant = await app.inject({
+        method: "GET",
+        url: analyticsPath,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(crossTenant.statusCode, 404);
+      const invalidRange = await app.inject({
+        method: "GET",
+        url: `/api/v1/proxy-applications/${application.id}/analytics?range=30d&from=${encodeURIComponent(from)}`,
+        headers: { cookie: ownerCookieForCsrf },
+      });
+      assert.equal(invalidRange.statusCode, 400);
+
+      const analyticsResponse = await app.inject({
+        method: "GET",
+        url: analyticsPath,
+        headers: { cookie: ownerCookieForCsrf },
+      });
+      assert.equal(analyticsResponse.statusCode, 200, analyticsResponse.body);
+      const result = analyticsResponse.json<{
+        overview: {
+          totalRequests: string;
+          incomingBytes: string;
+          outgoingBytes: string;
+          originResponseTimeMs: number | null;
+        };
+        series: Array<{ requests: string }>;
+        cache: { counts: Record<string, string>; hitRatio: number | null };
+        statusDistribution: Array<{ statusCode: number; requests: string }>;
+        hostnames: {
+          hasMore: boolean;
+          items: Array<{ hostname: string; requests: string }>;
+        };
+      }>();
+      assert.equal(result.overview.totalRequests, "3");
+      assert.equal(result.overview.incomingBytes, "4");
+      assert.equal(
+        result.overview.outgoingBytes,
+        String(2 * Buffer.byteLength("origin:") + Buffer.byteLength("origin:data")),
+      );
+      assert.ok((result.overview.originResponseTimeMs ?? -1) >= 0);
+      assert.equal(
+        result.series.reduce((total, point) => total + BigInt(point.requests), 0n),
+        3n,
+      );
+      assert.equal(result.cache.counts.MISS, "1");
+      assert.equal(result.cache.counts.HIT, "1");
+      assert.equal(result.cache.counts.BYPASS, "1");
+      assert.equal(result.cache.hitRatio, 1 / 3);
+      assert.deepEqual(result.statusDistribution, [
+        { statusCode: 200, requests: "2" },
+        { statusCode: 201, requests: "1" },
+      ]);
+      assert.equal(result.hostnames.items.length, 1);
+      assert.equal(result.hostnames.items[0]?.hostname, hostname);
+      assert.equal(result.hostnames.items[0]?.requests, "3");
+      assert.equal(result.hostnames.hasMore, false);
+      assert.equal(
+        JSON.stringify(result).includes("not-stored"),
+        false,
+        "analytics responses must not contain request paths or query values",
+      );
+
+      for (let attempt = 0; attempt < 29; attempt += 1) {
+        const repeated = await app.inject({
+          method: "GET",
+          url: analyticsPath,
+          headers: { cookie: ownerCookieForCsrf },
+        });
+        assert.equal(repeated.statusCode, 200, repeated.body);
+      }
+      const limited = await app.inject({
+        method: "GET",
+        url: analyticsPath,
+        headers: { cookie: ownerCookieForCsrf },
+      });
+      assert.equal(limited.statusCode, 429);
+    } finally {
+      if (proxyServer?.listening) {
+        proxyServer.closeIdleConnections();
+        await new Promise<void>((resolve, reject) => {
+          proxyServer?.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      }
+      if (!writerClosed) await writer.close();
+      if (originServer.listening) {
+        originServer.closeIdleConnections();
+        await new Promise<void>((resolve, reject) => {
+          originServer.close((error) => {
+            if (error) reject(error);
+            else resolve();
+          });
+        });
+      }
+      await rm(cacheDirectory, { recursive: true, force: true });
+    }
+  });
+
+  await suite.test("M9 TLS account and certificate authorization, lifecycle and confidentiality", async () => {
+    const suffix = Date.now().toString();
+    const owner = await prisma.user.findUniqueOrThrow({
+      where: { email: "owner@example.test" },
+      select: { id: true },
+    });
+    const organization = await prisma.organization.create({
+      data: { name: `TLS ${suffix}`, slug: `m9-tls-${suffix}` },
+    });
+    await prisma.organizationMember.create({
+      data: { organizationId: organization.id, userId: owner.id, role: "OWNER" },
+    });
+    const ownerPasswordHash = (await prisma.user.findUniqueOrThrow({
+      where: { id: owner.id },
+      select: { passwordHash: true },
+    })).passwordHash;
+    const createSession = async (email: string): Promise<{
+      readonly userId: string;
+      readonly cookie: string;
+    }> => {
+      const user = await prisma.user.create({
+        data: { email, passwordHash: ownerPasswordHash },
+        select: { id: true },
+      });
+      const familyId = randomUUID();
+      await prisma.refreshToken.create({
+        data: {
+          userId: user.id,
+          familyId,
+          tokenHash: digestToken(randomUUID()),
+          expiresAt: new Date(Date.now() + 60 * 60 * 1_000),
+        },
+      });
+      const accessToken = app.jwt.sign(
+        { sub: user.id, sid: familyId, tokenType: "access" },
+        { expiresIn: 60 * 60 },
+      );
+      return {
+        userId: user.id,
+        cookie: cookieHeader(`${ACCESS_COOKIE}=${accessToken}`),
+      };
+    };
+    const viewer = await createSession(`m9-viewer-${suffix}@example.test`);
+    await prisma.organizationMember.create({
+      data: { organizationId: organization.id, userId: viewer.userId, role: "VIEWER" },
+    });
+    const outsider = await createSession(`m9-outsider-${suffix}@example.test`);
+
+    const account = await prisma.acmeAccount.create({
+      data: {
+        organizationId: organization.id,
+        createdById: owner.id,
+        directoryUrl: "https://acme-staging-v02.api.letsencrypt.org/directory",
+        email: `m9-${suffix}@example.test`,
+        tosAccepted: true,
+        accountKeyEncrypted: Buffer.from("PRIVATE_KEY_SENTINEL"),
+        accountKeyIv: Buffer.alloc(12, 1),
+        accountKeyTag: Buffer.alloc(16, 2),
+        status: "REGISTERED",
+        accountUrl: "https://acme-staging-v02.api.letsencrypt.org/acct/1",
+      },
+    });
+    const certificate = await prisma.tlsCertificate.create({
+      data: {
+        organizationId: organization.id,
+        acmeAccountId: account.id,
+        createdById: owner.id,
+        primaryHostname: "tls.example.test",
+        status: "ISSUED",
+        certificatePemCiphertext: Buffer.from("CERTIFICATE_SENTINEL"),
+        certificatePemIv: Buffer.alloc(12, 3),
+        certificatePemTag: Buffer.alloc(16, 4),
+        privateKeyCiphertext: Buffer.from("PRIVATE_KEY_SENTINEL"),
+        privateKeyIv: Buffer.alloc(12, 5),
+        privateKeyTag: Buffer.alloc(16, 6),
+        renewalDaysBefore: 30,
+        hostnames: {
+          create: {
+            hostname: "tls.example.test",
+            verificationStatus: "VERIFIED",
+          },
+        },
+        renewalJobs: {
+          create: { createdById: owner.id },
+        },
+      },
+    });
+    const order = await prisma.tlsCertificateOrder.create({
+      data: {
+        organizationId: organization.id,
+        certificateId: certificate.id,
+        acmeOrderUrl: "https://acme-staging-v02.api.letsencrypt.org/order/1",
+        status: "PENDING",
+      },
+    });
+    const challengeToken = "A".repeat(20);
+    const httpChallengeContent = config.tlsEncryptionKeyProvider!.encrypt(
+      Buffer.from("tls-challenge-key-authorization"),
+    );
+    const httpChallenge = await prisma.tlsCertificateChallenge.create({
+      data: {
+        organizationId: organization.id,
+        certificateId: certificate.id,
+        orderId: order.id,
+        hostname: "tls.example.test",
+        challengeType: "HTTP_01",
+        status: "PENDING",
+        acmeUrl: "https://acme-staging-v02.api.letsencrypt.org/chall/1",
+        tokenHash: "a".repeat(64),
+        keyAuthorizationHash: "b".repeat(64),
+        expiresAt: new Date(Date.now() + 60_000),
+        httpPath: `/.well-known/acme-challenge/${challengeToken}`,
+        httpContentCiphertext: new Uint8Array(httpChallengeContent.ciphertext),
+        httpContentIv: new Uint8Array(httpChallengeContent.iv),
+        httpContentTag: new Uint8Array(httpChallengeContent.tag),
+        keyVersion: httpChallengeContent.keyVersion,
+      },
+    });
+    await prisma.tlsCertificateHistory.create({
+      data: {
+        organizationId: organization.id,
+        certificateId: certificate.id,
+        action: "test_issued",
+        status: "ISSUED",
+        requestId: "m9-test-history",
+      },
+    });
+
+    const accounts = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/acme/accounts?organizationId=${organization.id}`,
+      headers: { cookie: ownerCookieForCsrf },
+    });
+    assert.equal(accounts.statusCode, 200, accounts.body);
+    assert.ok(accounts.json<{ items: Array<{ id: string }> }>().items.some(
+      (entry) => entry.id === account.id,
+    ));
+    assert.equal(accounts.body.includes("PRIVATE_KEY_SENTINEL"), false);
+    const tlsOperations = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/operations?organizationId=${organization.id}`,
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(tlsOperations.statusCode, 200, tlsOperations.body);
+    assert.equal(tlsOperations.body.includes("PRIVATE_KEY_SENTINEL"), false);
+    assert.equal(
+      tlsOperations.json<{ acme: { connectionStatus: string } }>().acme.connectionStatus,
+      "NOT_VERIFIED",
+    );
+    const foreignTlsOperations = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/operations?organizationId=${organization.id}`,
+      headers: { cookie: outsider.cookie },
+    });
+    assert.equal(foreignTlsOperations.statusCode, 404);
+    const accountCreationDenied = await app.inject({
+      method: "POST",
+      url: "/api/v1/tls/acme/accounts",
+      headers: { origin, cookie: viewer.cookie },
+      payload: {
+        organizationId: organization.id,
+        email: `denied-${suffix}@example.test`,
+      },
+    });
+    assert.equal(accountCreationDenied.statusCode, 403);
+    const createdAccount = await app.inject({
+      method: "POST",
+      url: "/api/v1/tls/acme/accounts",
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        organizationId: organization.id,
+        email: `created-${suffix}@example.test`,
+      },
+    });
+    assert.equal(createdAccount.statusCode, 201, createdAccount.body);
+    assert.equal(
+      createdAccount.json<{ account: { status: string } }>().account.status,
+      "PENDING",
+    );
+    assert.equal(createdAccount.body.includes("accountKey"), false);
+    await prisma.acmeAccount.update({
+      where: { id: createdAccount.json<{ account: { id: string } }>().account.id },
+      data: { status: "FAILED" },
+    });
+    const accountStatus = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/acme/accounts/${account.id}`,
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(accountStatus.statusCode, 200, accountStatus.body);
+    const foreignAccount = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/acme/accounts/${account.id}`,
+      headers: { cookie: outsider.cookie },
+    });
+    assert.equal(foreignAccount.statusCode, 404);
+    const foreignList = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/acme/accounts?organizationId=${organization.id}`,
+      headers: { cookie: outsider.cookie },
+    });
+    assert.equal(foreignList.statusCode, 404);
+
+    const detail = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/certificates/${certificate.id}`,
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(detail.statusCode, 200, detail.body);
+    assert.equal(detail.body.includes("PRIVATE_KEY_SENTINEL"), false);
+    assert.equal(detail.body.includes("CERTIFICATE_SENTINEL"), false);
+    assert.equal(detail.json<{ certificate: { keyVersion: number } }>()
+      .certificate.keyVersion, 1);
+    assert.equal(
+      detail.json<{ certificate: { challenges: Array<{ status: string }> } }>()
+        .certificate.challenges[0]?.status,
+      "PENDING",
+    );
+    const revokeDenied = await app.inject({
+      method: "POST",
+      url: `/api/v1/tls/certificates/${certificate.id}/revoke`,
+      headers: { origin, cookie: viewer.cookie },
+      payload: {},
+    });
+    assert.equal(revokeDenied.statusCode, 403);
+    const revokeForeign = await app.inject({
+      method: "POST",
+      url: `/api/v1/tls/certificates/${certificate.id}/revoke`,
+      headers: { origin, cookie: outsider.cookie },
+      payload: {},
+    });
+    assert.equal(revokeForeign.statusCode, 404);
+    const revokeUnverified = await app.inject({
+      method: "POST",
+      url: `/api/v1/tls/certificates/${certificate.id}/revoke`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {},
+    });
+    assert.equal(revokeUnverified.statusCode, 502);
+    assert.equal(
+      (await prisma.tlsCertificate.findUniqueOrThrow({
+        where: { id: certificate.id },
+        select: { status: true },
+      })).status,
+      "ISSUED",
+      "Revocation must not be persisted without Certificate Authority confirmation",
+    );
+    const challengeResponse = await app.inject({
+      method: "GET",
+      url: `/.well-known/acme-challenge/${challengeToken}`,
+    });
+    assert.equal(challengeResponse.statusCode, 200);
+    assert.equal(challengeResponse.body, "tls-challenge-key-authorization");
+    await prisma.tlsCertificateChallenge.update({
+      where: { id: httpChallenge.id },
+      data: { expiresAt: new Date(Date.now() - 1_000) },
+    });
+    const expiredChallengeResponse = await app.inject({
+      method: "GET",
+      url: `/.well-known/acme-challenge/${challengeToken}`,
+    });
+    assert.equal(expiredChallengeResponse.statusCode, 404);
+
+    const zone = await prisma.dnsZone.create({
+      data: {
+        organizationId: organization.id,
+        domain: `m9-${suffix}.example.test`,
+        status: "ACTIVE",
+      },
+    });
+    const dnsRecord = await prisma.dnsRecord.create({
+      data: {
+        zoneId: zone.id,
+        name: "_acme-challenge",
+        type: "TXT",
+        content: "expired-challenge-value",
+        ttl: 60,
+      },
+    });
+    const expiredDnsChallenge = await prisma.tlsCertificateChallenge.create({
+      data: {
+        organizationId: organization.id,
+        certificateId: certificate.id,
+        orderId: order.id,
+        dnsRecordId: dnsRecord.id,
+        hostname: "tls.example.test",
+        challengeType: "DNS_01",
+        status: "PENDING",
+        acmeUrl: `https://acme-staging-v02.api.letsencrypt.org/chall/${suffix}`,
+        tokenHash: "c".repeat(64),
+        keyAuthorizationHash: "d".repeat(64),
+        expiresAt: new Date(Date.now() - 1_000),
+      },
+    });
+    const tlsWorker = startTlsCertificateWorker(app, 60_000);
+    try {
+      await waitForCondition(async () => {
+        const [expiredHttp, expiredDns, remainingRecord] = await Promise.all([
+          prisma.tlsCertificateChallenge.findUnique({
+            where: { id: httpChallenge.id },
+            select: { status: true },
+          }),
+          prisma.tlsCertificateChallenge.findUnique({
+            where: { id: expiredDnsChallenge.id },
+            select: { status: true },
+          }),
+          prisma.dnsRecord.findUnique({
+            where: { id: dnsRecord.id },
+            select: { id: true },
+          }),
+        ]);
+        return expiredHttp?.status === "EXPIRED" &&
+          expiredDns?.status === "EXPIRED" &&
+          remainingRecord === null;
+      }, "Expired HTTP-01/DNS-01 challenges were not cleaned up");
+    } finally {
+      await tlsWorker.stop();
+    }
+    const concurrentCertificate = await prisma.tlsCertificate.create({
+      data: {
+        organizationId: organization.id,
+        acmeAccountId: account.id,
+        createdById: owner.id,
+        primaryHostname: "concurrent.example.test",
+        status: "PENDING",
+        hostnames: {
+          create: {
+            hostname: "concurrent.example.test",
+            verificationStatus: "VERIFIED",
+          },
+        },
+        renewalJobs: { create: { createdById: owner.id, status: "PENDING" } },
+      },
+    });
+    const recoveryCertificate = await prisma.tlsCertificate.create({
+      data: {
+        organizationId: organization.id,
+        acmeAccountId: account.id,
+        createdById: owner.id,
+        primaryHostname: "recovery.example.test",
+        status: "ISSUING",
+        hostnames: {
+          create: {
+            hostname: "recovery.example.test",
+            verificationStatus: "VERIFIED",
+          },
+        },
+        renewalJobs: {
+          create: {
+            createdById: owner.id,
+            status: "RUNNING",
+            attemptCount: 1,
+            runningAt: new Date(Date.now() - 120_000),
+            leaseUntil: new Date(Date.now() - 60_000),
+            nextAttemptAt: new Date(Date.now() - 60_000),
+          },
+        },
+      },
+    });
+    const renewalSource = await prisma.tlsCertificate.create({
+      data: {
+        organizationId: organization.id,
+        acmeAccountId: account.id,
+        createdById: owner.id,
+        primaryHostname: "renewal.example.test",
+        status: "ACTIVE",
+        certificatePemCiphertext: Buffer.from("ACTIVE_CERTIFICATE_CIPHERTEXT"),
+        certificatePemIv: Buffer.alloc(12, 7),
+        certificatePemTag: Buffer.alloc(16, 8),
+        privateKeyCiphertext: Buffer.from("ACTIVE_PRIVATE_KEY_CIPHERTEXT"),
+        privateKeyIv: Buffer.alloc(12, 9),
+        privateKeyTag: Buffer.alloc(16, 10),
+        notBefore: new Date(Date.now() - 60_000),
+        notAfter: new Date(Date.now() + 30 * 24 * 60 * 60 * 1_000),
+        renewAt: new Date(Date.now() - 1_000),
+        hostnames: {
+          create: {
+            hostname: "renewal.example.test",
+            verificationStatus: "VERIFIED",
+          },
+        },
+        renewalJobs: {
+          create: {
+            createdById: owner.id,
+            status: "SUCCEEDED",
+            nextAttemptAt: new Date(Date.now() - 1_000),
+          },
+        },
+      },
+    });
+    const workerOne = startTlsCertificateWorker(app, 60_000);
+    const workerTwo = startTlsCertificateWorker(app, 60_000);
+    try {
+      await waitForCondition(async () => {
+        const [concurrentJob, recoveryJob, replacement, preservedSource] = await Promise.all([
+          prisma.tlsRenewalJob.findFirstOrThrow({
+            where: { certificateId: concurrentCertificate.id },
+          }),
+          prisma.tlsRenewalJob.findFirstOrThrow({
+            where: { certificateId: recoveryCertificate.id },
+          }),
+          prisma.tlsCertificate.findFirst({
+            where: { organizationId: organization.id, replacementOfId: renewalSource.id },
+            select: { id: true },
+          }),
+          prisma.tlsCertificate.findUnique({
+            where: { id: renewalSource.id },
+            select: { status: true, privateKeyCiphertext: true },
+          }),
+        ]);
+        return concurrentJob.status === "RETRY_SCHEDULED" &&
+          concurrentJob.attemptCount === 1 &&
+          recoveryJob.status === "RETRY_SCHEDULED" &&
+          recoveryJob.attemptCount === 2 &&
+          replacement !== null &&
+          preservedSource?.status === "ACTIVE" &&
+          Buffer.from(preservedSource.privateKeyCiphertext ?? []).toString() ===
+            "ACTIVE_PRIVATE_KEY_CIPHERTEXT";
+      }, "TLS renewal claims, restart recovery, or old-certificate preservation failed");
+    } finally {
+      await Promise.all([workerOne.stop(), workerTwo.stop()]);
+    }
+    let lastChallengeStatus = 0;
+    for (let attempt = 0; attempt < 29; attempt += 1) {
+      lastChallengeStatus = (await app.inject({
+        method: "GET",
+        url: `/.well-known/acme-challenge/${challengeToken}`,
+      })).statusCode;
+    }
+    assert.equal(lastChallengeStatus, 429);
+
+    const foreignDetail = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/certificates/${certificate.id}`,
+      headers: { cookie: outsider.cookie },
+    });
+    assert.equal(foreignDetail.statusCode, 404);
+    const history = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/certificates/${certificate.id}/history`,
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(history.statusCode, 200, history.body);
+    assert.ok(history.json<{ items: Array<{ action: string }> }>().items.some(
+      (entry) => entry.action === "test_issued",
+    ));
+
+    const unauthorizedRenewal = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/tls/certificates/${certificate.id}/renewal`,
+      headers: { origin, cookie: viewer.cookie },
+      payload: { renewalDaysBefore: 14 },
+    });
+    assert.equal(unauthorizedRenewal.statusCode, 403);
+    const invalidRenewal = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/tls/certificates/${certificate.id}/renewal`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { renewalDaysBefore: 2 },
+    });
+    assert.equal(invalidRenewal.statusCode, 400);
+    const renewal = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/tls/certificates/${certificate.id}/renewal`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: { renewalDaysBefore: 14 },
+    });
+    assert.equal(renewal.statusCode, 200, renewal.body);
+    assert.equal(
+      renewal.json<{ renewal: { renewalDaysBefore: number } }>().renewal.renewalDaysBefore,
+      14,
+    );
+    const replacementDenied = await app.inject({
+      method: "POST",
+      url: `/api/v1/tls/certificates/${certificate.id}/replace`,
+      headers: { origin, cookie: viewer.cookie },
+      payload: {},
+    });
+    assert.equal(replacementDenied.statusCode, 403);
+    const replacement = await app.inject({
+      method: "POST",
+      url: `/api/v1/tls/certificates/${certificate.id}/replace`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {},
+    });
+    assert.equal(replacement.statusCode, 202, replacement.body);
+    const replacementId = replacement.json<{ certificate: { id: string } }>()
+      .certificate.id;
+    assert.notEqual(replacementId, certificate.id);
+    const list = await app.inject({
+      method: "GET",
+      url: `/api/v1/tls/certificates?organizationId=${organization.id}`,
+      headers: { cookie: viewer.cookie },
+    });
+    assert.equal(list.statusCode, 200, list.body);
+    assert.ok(list.json<{ items: Array<{ id: string }> }>().items.some(
+      (entry) => entry.id === replacementId,
+    ));
   });
 
   await suite.test("authentication throttling, CORS/CSRF checks and OpenAPI", async () => {

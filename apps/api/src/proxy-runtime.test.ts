@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { once } from "node:events";
+import { performance } from "node:perf_hooks";
 import { readlinkSync } from "node:fs";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import http, {
@@ -22,14 +23,35 @@ import {
   startProxyRuntime,
   type ProxyRuntimeLogger,
   type ProxyLogFields,
+  type ProxyWafEventSink,
+  type ProxyRateLimitEventSink,
 } from "./proxy-runtime.js";
 import {
   parseProxyConfiguration,
   type OriginAddressResolver,
   type ProxyRouteCacheSettings,
+  type ProxyRouteRateLimit,
+  type ProxyRouteDdosProtection,
+  type ProxyRouteBotManagement,
 } from "./proxy-config.js";
+import type { RateLimitStorage } from "./rate-limit-engine.js";
+import type { DdosProtectionStorage } from "./ddos-protection.js";
+import {
+  BotManagementEngine,
+  type BotManagementStorage,
+  type BotBehaviorSample,
+} from "./bot-management.js";
 import { configurationHash } from "./canonical-json.js";
+import {
+  parseTlsCertificate,
+  validateTlsCertificateBundle,
+} from "./m9-tls.js";
 import { ProxyCacheStorage } from "./proxy-cache-store.js";
+import type {
+  ProxyAnalyticsEvent,
+  ProxyAnalyticsSink,
+} from "./proxy-analytics.js";
+import type { ProxyRouteWafSettings } from "./proxy-config.js";
 
 type OriginHandler = (request: IncomingMessage, response: ServerResponse) => void;
 
@@ -40,6 +62,73 @@ const quietLogger: ProxyRuntimeLogger = {
 const execFileAsync = promisify(execFile);
 const cacheOrganizationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
 const cacheApplicationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+class RuntimeBotStorage implements BotManagementStorage {
+  readonly events: Array<{ classification: string; action: string }> = [];
+  readonly sourceIps: string[] = [];
+
+  async observe(
+    _policy: Parameters<BotManagementStorage["observe"]>[0],
+    observation: Parameters<BotManagementStorage["observe"]>[1],
+  ): Promise<BotBehaviorSample> {
+    this.sourceIps.push(observation.sourceIp);
+    if (observation.userAgent.startsWith("curl/")) {
+      return {
+        requestCount: 120,
+        rapidRequests: 60,
+        getRequests: 120,
+        headRequests: 0,
+        postRequests: 0,
+        otherMethodRequests: 0,
+        navigationRequests: 0,
+        apiRequests: 120,
+        assetRequests: 0,
+        cookieRequests: 0,
+        refererRequests: 0,
+        clientErrorResponses: 0,
+        serverErrorResponses: 0,
+        repeatedEndpointRequests: 30,
+      };
+    }
+    return {
+      requestCount: 1,
+      rapidRequests: 0,
+      getRequests: 1,
+      headRequests: 0,
+      postRequests: 0,
+      otherMethodRequests: 0,
+      navigationRequests: 1,
+      apiRequests: 0,
+      assetRequests: 0,
+      cookieRequests: 0,
+      refererRequests: 1,
+      clientErrorResponses: 0,
+      serverErrorResponses: 0,
+      repeatedEndpointRequests: 0,
+    };
+  }
+
+  async recordResponse(): Promise<void> {}
+
+  async findMitigation(): Promise<null> {
+    return null;
+  }
+
+  async createMitigation(): Promise<void> {}
+
+  async recordEvent(
+    _policy: Parameters<BotManagementStorage["recordEvent"]>[0],
+    _observation: Parameters<BotManagementStorage["recordEvent"]>[1],
+    decision: Parameters<BotManagementStorage["recordEvent"]>[2],
+  ): Promise<void> {
+    this.events.push({
+      classification: decision.classification,
+      action: decision.action,
+    });
+  }
+
+  async maybeCleanup(): Promise<void> {}
+}
 
 function addressOf(server: Server | net.Server): AddressInfo {
   const address = server.address();
@@ -104,6 +193,16 @@ async function createTestProxy(
     readonly testOnlyCreateConnection?: () => net.Socket;
     readonly cacheSettings?: ProxyRouteCacheSettings;
     readonly cacheStorage?: ProxyCacheStorage;
+    readonly analytics?: ProxyAnalyticsSink;
+    readonly waf?: ProxyRouteWafSettings;
+    readonly wafEvents?: ProxyWafEventSink;
+    readonly rateLimits?: readonly ProxyRouteRateLimit[];
+    readonly rateLimitStorage?: RateLimitStorage;
+    readonly rateLimitEvents?: ProxyRateLimitEventSink;
+    readonly ddosProtection?: ProxyRouteDdosProtection;
+    readonly ddosProtectionStorage?: DdosProtectionStorage;
+    readonly botManagementPolicy?: ProxyRouteBotManagement;
+    readonly botManagement?: BotManagementEngine;
   } = {},
 ): Promise<TestProxy> {
   const origin = http.createServer(handler);
@@ -114,11 +213,15 @@ async function createTestProxy(
     maxRequestBodyBytes: options.maxRequestBodyBytes ?? 1024 * 1024,
     maxConcurrentRequests: options.maxConcurrentRequests ?? 100,
     routes: [{
-      ...(options.cacheSettings
+      ...(options.cacheSettings || options.analytics || options.waf || options.rateLimits || options.ddosProtection || options.botManagementPolicy
         ? {
           applicationId: cacheApplicationId,
           organizationId: cacheOrganizationId,
-          cache: options.cacheSettings,
+          ...(options.cacheSettings ? { cache: options.cacheSettings } : {}),
+          ...(options.waf ? { waf: options.waf } : {}),
+          ...(options.rateLimits ? { rateLimits: [...options.rateLimits] } : {}),
+          ...(options.ddosProtection ? { ddosProtection: options.ddosProtection } : {}),
+          ...(options.botManagementPolicy ? { botManagement: options.botManagementPolicy } : {}),
         }
         : {}),
       hostname: "app.example.test",
@@ -132,6 +235,17 @@ async function createTestProxy(
   const proxy = await createProxyHttpServer(configuration, {
     logger: options.logger ?? quietLogger,
     ...(options.cacheStorage ? { cacheStorage: options.cacheStorage } : {}),
+    ...(options.analytics ? { analytics: options.analytics } : {}),
+    ...(options.wafEvents ? { wafEvents: options.wafEvents } : {}),
+    ...(options.rateLimitStorage ? { rateLimitStorage: options.rateLimitStorage } : {}),
+    ...(options.rateLimits ? { rateLimitSecret: "test-secret-with-sufficient-length" } : {}),
+    ...(options.rateLimitEvents ? { rateLimitEvents: options.rateLimitEvents } : {}),
+    ...(options.ddosProtectionStorage
+      ? { ddosProtectionStorage: options.ddosProtectionStorage }
+      : {}),
+    ...(options.botManagement
+      ? { botManagement: options.botManagement }
+      : {}),
     ...(options.resolver ? { resolver: options.resolver } : {}),
     ...(options.testOnlyCreateConnection
       ? { testOnlyCreateConnection: options.testOnlyCreateConnection }
@@ -378,6 +492,395 @@ function fetchRoutingRuntime(
   });
 }
 
+test("proxy rate limiting blocks before origin forwarding and emits standard headers", async () => {
+  let originRequests = 0;
+  const resetAt = new Date(Date.now() + 1_500);
+  const recorded: string[] = [];
+  const rateLimits: ProxyRouteRateLimit[] = [{
+    id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: null,
+    endpointPattern: null,
+    methods: [],
+    scopeTypes: ["SOURCE_IP"],
+    algorithm: "SLIDING_WINDOW",
+    action: "BLOCK",
+    priority: 10,
+    version: 1,
+    requestLimit: 1,
+    windowMs: 60_000,
+    bucketCapacity: null,
+    refillPerSecond: null,
+  }];
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin");
+  }, {
+    rateLimits,
+    rateLimitStorage: {
+      async consume() {
+        return { allowed: false, remaining: 0, resetAt, retryAfterAt: resetAt, limit: 1 };
+      },
+    },
+    rateLimitEvents: {
+      async record(event) {
+        recorded.push(event.policyId);
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("ratelimit-limit"), "1");
+    assert.equal(response.headers.get("ratelimit-remaining"), "0");
+    assert.ok(Number(response.headers.get("ratelimit-reset")) >= 1);
+    assert.ok(Number(response.headers.get("retry-after")) >= 1);
+    assert.equal(originRequests, 0);
+    assert.deepEqual(recorded, [rateLimits[0]!.id]);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy rate limits are evaluated before cached responses are served", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-rate-limit-cache-"));
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  let originRequests = 0;
+  let attempts = 0;
+  const policyId = "d345fe8a-6c47-4ae3-93ea-c0b16397e351";
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength("cached-origin")),
+      "cache-control": "max-age=60",
+    });
+    response.end("cached-origin");
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+    rateLimits: [{
+      id: policyId,
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      endpointPattern: null,
+      methods: [],
+      scopeTypes: ["SOURCE_IP"],
+      algorithm: "SLIDING_WINDOW",
+      action: "BLOCK",
+      priority: 10,
+      version: 1,
+      requestLimit: 1,
+      windowMs: 60_000,
+      bucketCapacity: null,
+      refillPerSecond: null,
+    }],
+    rateLimitStorage: {
+      async consume() {
+        attempts += 1;
+        return {
+          allowed: attempts === 1,
+          remaining: attempts === 1 ? 0 : 0,
+          resetAt: new Date(Date.now() + 1_000),
+          retryAfterAt: new Date(Date.now() + 1_000),
+          limit: 1,
+        };
+      },
+    },
+  });
+  try {
+    const miss = await fetchRoute(proxy, "/shared");
+    assert.equal(miss.status, 200);
+    assert.equal(miss.headers.get("x-cache"), "MISS", JSON.stringify(cacheStorage.metrics({
+      organizationId: cacheOrganizationId,
+      applicationId: cacheApplicationId,
+    })));
+    await miss.text();
+    const denied = await fetchRoute(proxy, "/shared");
+    assert.equal(denied.status, 429);
+    assert.equal(await denied.text().then((text) => text.includes("rate_limited")), true);
+    assert.equal(originRequests, 1);
+    assert.equal(cacheStorage.metrics({
+      organizationId: cacheOrganizationId,
+      applicationId: cacheApplicationId,
+    }).hits, 0);
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DDoS mitigation runs before cache lookup and origin forwarding", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-ddos-cache-"));
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  let originRequests = 0;
+  let observations = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength("ddos-cache")),
+      "cache-control": "max-age=60",
+    });
+    response.end("ddos-cache");
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+    ddosProtection: {
+      id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: "app.example.test",
+      enabled: true,
+      emergencyMode: false,
+      sensitivity: "STANDARD",
+      windowMs: 10_000,
+      requestThreshold: 10,
+      expensiveRequestThreshold: 10,
+      expensiveEndpointPrefixes: [],
+      baselineMultiplier: 3,
+      mitigationAction: "BLOCK",
+      mitigationDurationSeconds: 60,
+      maxInflightOriginRequests: 10,
+      version: 1,
+    },
+    ddosProtectionStorage: {
+      async inspect() {
+        observations += 1;
+        return observations === 1
+          ? { action: "ALLOW" }
+          : { action: "BLOCK", category: "HTTP_FLOOD" };
+      },
+    },
+  });
+  try {
+    const cacheFill = await fetchRoute(proxy, "/ddos-shared");
+    assert.equal(cacheFill.status, 200);
+    await cacheFill.text();
+    const blockedCacheHit = await fetchRoute(proxy, "/ddos-shared");
+    assert.equal(blockedCacheHit.status, 403);
+    assert.equal(originRequests, 1);
+    assert.equal(observations, 2);
+    assert.equal(cacheStorage.metrics({
+      organizationId: cacheOrganizationId,
+      applicationId: cacheApplicationId,
+    }).hits, 0);
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("DDoS origin concurrency limit rejects excess in-flight work", async () => {
+  let originRequests = 0;
+  let overloadEvents = 0;
+  let markStarted!: () => void;
+  const firstOriginStarted = new Promise<void>((resolve) => {
+    markStarted = resolve;
+  });
+  let releaseFirst!: () => void;
+  const firstOriginGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    markStarted();
+    void firstOriginGate.then(() => response.end("origin"));
+  }, {
+    ddosProtection: {
+      id: "d345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: "app.example.test",
+      enabled: true,
+      emergencyMode: false,
+      sensitivity: "STANDARD",
+      windowMs: 10_000,
+      requestThreshold: 10,
+      expensiveRequestThreshold: 10,
+      expensiveEndpointPrefixes: [],
+      baselineMultiplier: 3,
+      mitigationAction: "LOG",
+      mitigationDurationSeconds: 60,
+      maxInflightOriginRequests: 1,
+      version: 1,
+    },
+    ddosProtectionStorage: {
+      async inspect() {
+        return { action: "ALLOW" };
+      },
+      async recordOriginOverload() {
+        overloadEvents += 1;
+      },
+    },
+  });
+  const firstResponsePromise = fetchRoute(proxy);
+  try {
+    await firstOriginStarted;
+    const overloaded = await fetchRoute(proxy);
+    assert.equal(overloaded.status, 503);
+    assert.equal(overloaded.headers.get("retry-after"), "1");
+    assert.equal(originRequests, 1);
+    assert.equal(overloadEvents, 1);
+    releaseFirst();
+    const firstResponse = await firstResponsePromise;
+    assert.equal(firstResponse.status, 200);
+    assert.equal(await firstResponse.text(), "origin");
+  } finally {
+    releaseFirst();
+    await proxy.close();
+  }
+});
+
+test("slow DDoS requests are measured, and LOG does not block a completed request", async () => {
+  async function sendSlowBody(
+    mitigationAction: "LOG" | "BLOCK",
+    completeRequest: boolean,
+  ): Promise<{ readonly status: number; readonly originRequests: number; readonly slowEvents: number }> {
+    let originRequests = 0;
+    let slowEvents = 0;
+    const proxy = await createTestProxy((_request, response) => {
+      originRequests += 1;
+      response.end("origin");
+    }, {
+      ddosProtection: {
+        id: "e345fe8a-6c47-4ae3-93ea-c0b16397e351",
+        organizationId: cacheOrganizationId,
+        proxyApplicationId: cacheApplicationId,
+        hostname: "app.example.test",
+        enabled: true,
+        emergencyMode: false,
+        sensitivity: "STANDARD",
+        windowMs: 10_000,
+        requestThreshold: 10_000,
+        expensiveRequestThreshold: 10_000,
+        expensiveEndpointPrefixes: [],
+        baselineMultiplier: 3,
+        slowRequestTimeoutMs: 1_000,
+        mitigationAction,
+        mitigationDurationSeconds: 30,
+        maxInflightOriginRequests: 10,
+        version: 1,
+      },
+      ddosProtectionStorage: {
+        async inspect(_policy, observation) {
+          assert.equal(observation.method, "POST");
+          assert.equal(observation.userAgent, "m12-slow-test");
+          assert.ok(observation.headerNames?.includes("x-slow-test"));
+          return { action: "ALLOW" };
+        },
+        async recordSlowRequest(_policy, observation) {
+          slowEvents += 1;
+          assert.ok(observation.durationMs >= 1_000);
+          return {
+            action: mitigationAction,
+            category: "SLOW_REQUEST",
+          };
+        },
+      },
+    });
+
+    let client: http.ClientRequest | undefined;
+    let completionTimer: NodeJS.Timeout | undefined;
+    let timeout: NodeJS.Timeout | undefined;
+    try {
+      const responsePromise = new Promise<number>((resolve, reject) => {
+        const requestClient = http.request({
+          hostname: "127.0.0.1",
+          port: proxy.proxyAddress.port,
+          path: "/slow-body",
+          method: "POST",
+          headers: {
+            host: "app.example.test",
+            "content-length": "100",
+            "user-agent": "m12-slow-test",
+            "x-slow-test": "present",
+          },
+        }, (response) => {
+          response.resume();
+          response.once("end", () => resolve(response.statusCode ?? 0));
+        });
+        client = requestClient;
+        requestClient.once("error", reject);
+        requestClient.write("x");
+        if (completeRequest) {
+          completionTimer = setTimeout(() => {
+            if (client && !client.destroyed) client.end("x".repeat(99));
+          }, 1_050);
+        }
+        timeout = setTimeout(() => {
+          client?.destroy(new Error("slow-request test timed out"));
+        }, 4_000);
+      });
+      const status = await responsePromise;
+      return { status, originRequests, slowEvents };
+    } finally {
+      if (completionTimer) clearTimeout(completionTimer);
+      if (timeout) clearTimeout(timeout);
+      client?.destroy();
+      await proxy.close();
+    }
+  }
+
+  const blocked = await sendSlowBody("BLOCK", false);
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.originRequests, 0);
+  assert.equal(blocked.slowEvents, 1);
+
+  const logged = await sendSlowBody("LOG", true);
+  assert.equal(logged.status, 200);
+  assert.equal(logged.originRequests, 1);
+  assert.equal(logged.slowEvents, 1);
+});
+
+test("WAF blocks malicious requests before origin forwarding and persists decisions", async () => {
+  let originRequests = 0;
+  const persisted: Array<{ hostname: string; action: string; category: string | null }> = [];
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("origin-reached");
+  }, {
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [{
+        id: "test-sqli",
+        version: 1,
+        category: "SQLI",
+        action: "BLOCK",
+        priority: 100,
+        literals: ["union select"],
+      }],
+    },
+    wafEvents: {
+      record: (event) => persisted.push({
+        hostname: event.hostname,
+        action: event.decision.action,
+        category: event.decision.category,
+      }),
+    },
+  });
+  try {
+    const blocked = await fetchRoute(proxy, "/search?q=union%20select%20password", {});
+    assert.equal(blocked.status, 403);
+    assert.equal(await blocked.text().then((body) => body.includes("waf_blocked")), true);
+    assert.equal(originRequests, 0);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.hostname, "app.example.test");
+    assert.equal(persisted[0]?.action, "BLOCK");
+    assert.equal(persisted[0]?.category, "SQLI");
+
+    const safe = await fetchRoute(proxy, "/search?q=green-tea", {});
+    assert.equal(safe.status, 200);
+    assert.equal(await safe.text(), "origin-reached");
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("proxy forwards each supported method and streams request bodies", async () => {
   const received: Array<{ method: string; url: string; body: string }> = [];
   const logs: Array<{ message: string; fields: ProxyLogFields }> = [];
@@ -528,6 +1031,16 @@ test("malformed and duplicate Host headers receive 400 without reaching an origi
       "GET http://attacker.example.test/ HTTP/1.1\r\nHost: app.example.test\r\nConnection: close\r\n\r\n",
     );
     assert.match(absoluteTarget, /^HTTP\/1\.1 400\b/);
+
+    const conflictingFraming = await sendRawRequest(
+      "POST / HTTP/1.1\r\nHost: app.example.test\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    );
+    assert.match(conflictingFraming, /^HTTP\/1\.1 400\b/);
+
+    const duplicateTransferEncoding = await sendRawRequest(
+      "POST / HTTP/1.1\r\nHost: app.example.test\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n",
+    );
+    assert.match(duplicateTransferEncoding, /^HTTP\/1\.1 400\b/);
 
     const oversizedHeader = await sendRawRequest(
       `GET / HTTP/1.1\r\nHost: app.example.test\r\nX-Oversized: ${"x".repeat(20_000)}\r\nConnection: close\r\n\r\n`,
@@ -1005,7 +1518,7 @@ test("proxy bounds a stalled TCP connection and classifies its timeout", async (
       return socket;
     },
   });
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   try {
     const responsePromise = fetchRoute(proxy);
     const socket = await Promise.race([
@@ -1020,7 +1533,7 @@ test("proxy bounds a stalled TCP connection and classifies its timeout", async (
     ]);
     assert.equal(socket.connecting, true);
     const response = await responsePromise;
-    const elapsedMs = Date.now() - startedAt;
+    const elapsedMs = performance.now() - startedAt;
     assert.equal(response.status, 504);
     assert.deepEqual(await response.json(), {
       error: {
@@ -1208,6 +1721,144 @@ test("standalone runtime binds configured loopback address and closes cleanly", 
   }
 });
 
+test("TLS reload validates in memory and preserves the active SNI context on replacement failure", async () => {
+  const certificates = await createTestTlsCertificates();
+  const origin = http.createServer((_request, response) => response.end("tls-ready"));
+  const originAddress = await listen(origin);
+  const httpReservation = http.createServer();
+  const httpAddress = await listen(httpReservation);
+  await closeServer(httpReservation);
+  const tlsReservation = net.createServer();
+  const tlsAddress = await listen(tlsReservation);
+  await closeServer(tlsReservation);
+  const host = "origin.example.test";
+  const leaf = parseTlsCertificate(certificates.certificate);
+  const fullchain = Buffer.concat([certificates.certificate, certificates.ca]);
+  const trustedRoots = [certificates.ca.toString("utf8")];
+  assert.throws(() => validateTlsCertificateBundle({
+    certificatePem: fullchain,
+    privateKeyPem: certificates.privateKey,
+    expectedHostnames: [host],
+    trustedRootCertificates: [],
+  }), /trusted root/);
+  assert.throws(() => validateTlsCertificateBundle({
+    certificatePem: fullchain,
+    privateKeyPem: certificates.privateKey,
+    expectedHostnames: ["wrong.example.test"],
+    trustedRootCertificates: trustedRoots,
+  }), /SANs/);
+  assert.throws(() => validateTlsCertificateBundle({
+    certificatePem: fullchain,
+    privateKeyPem: certificates.privateKey,
+    expectedHostnames: [host],
+    trustedRootCertificates: trustedRoots,
+    now: new Date("2100-01-01T00:00:00.000Z"),
+  }), /expired/);
+  const unrelatedKey = await createTestTlsCertificates();
+  assert.throws(() => validateTlsCertificateBundle({
+    certificatePem: fullchain,
+    privateKeyPem: unrelatedKey.privateKey,
+    expectedHostnames: [host],
+    trustedRootCertificates: trustedRoots,
+  }), /private key does not match/);
+  const certificateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const organizationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const applicationId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const versionId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const base = {
+    mode: "local-development" as const,
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    listen: { host: "127.0.0.1", port: httpAddress.port },
+    tlsCertificates: [{
+      certificateId,
+      organizationId,
+      primaryHostname: host,
+      hostnames: [host],
+      fingerprintSha256: leaf.fingerprintSha256,
+      notBefore: leaf.notBefore.toISOString(),
+      notAfter: leaf.notAfter.toISOString(),
+    }],
+    routes: [{
+      hostname: host,
+      originProtocol: "http" as const,
+      originHostname: "127.0.0.1",
+      originPort: originAddress.port,
+      enabled: true,
+      requestTimeoutMs: 1_000,
+    }],
+  };
+  const configuration = parseProxyConfiguration(base);
+  const loadedKeyBuffers: Buffer[] = [];
+  const runtime = await startProxyRuntime(configuration, {
+    logger: quietLogger,
+    tlsListen: { host: "127.0.0.1", port: tlsAddress.port },
+    tlsCertificateLoader: async () => {
+      const privateKeyPem = Buffer.from(certificates.privateKey);
+      loadedKeyBuffers.push(privateKeyPem);
+      return {
+        certificatePem: Buffer.from(fullchain),
+        privateKeyPem,
+      };
+    },
+      testOnlyTlsTrustRoots: trustedRoots,
+  });
+  const snapshot = {
+    applicationId,
+    organizationId,
+    versionId,
+    version: 1,
+    hash: configurationHash(configuration),
+    configuration,
+  } as const;
+  try {
+    assert.ok(runtime.tlsAddress);
+    const loadedPrivateKey = loadedKeyBuffers.at(0);
+    assert.ok(loadedPrivateKey);
+    assert.equal(loadedPrivateKey.every((byte) => byte === 0), true);
+
+    const invalidConfiguration = parseProxyConfiguration({
+      ...base,
+      tlsCertificates: [{
+        ...base.tlsCertificates[0],
+        certificateId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+        fingerprintSha256: "f".repeat(64),
+      }],
+    });
+    const invalidSnapshot = {
+      ...snapshot,
+      hash: configurationHash(invalidConfiguration),
+      configuration: invalidConfiguration,
+    } as const;
+    await assert.rejects(
+      runtime.reload(
+        invalidConfiguration,
+        1,
+        "1".repeat(64),
+        [invalidSnapshot],
+      ),
+      /TLS certificate validation failed/,
+    );
+    assert.equal(runtime.status().generation, 0);
+    assert.equal(runtime.status().tlsCertificates[0]?.certificateId, certificateId);
+
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const request = https.get({
+        hostname: "127.0.0.1",
+        port: runtime.tlsAddress!.port,
+        servername: host,
+        ca: certificates.ca,
+        headers: { host },
+      }, resolve);
+      request.once("error", reject);
+    });
+    assert.equal(await incomingBody(response), "tls-ready");
+  } finally {
+    await runtime.close();
+    await closeServer(origin);
+    await certificates.cleanup();
+  }
+});
+
 test("runtime reload swaps complete route snapshots without changing in-flight requests", async () => {
   let markOldRequestStarted: () => void = () => undefined;
   const oldRequestStarted = new Promise<void>((resolve) => {
@@ -1283,6 +1934,7 @@ test("runtime reload swaps complete route snapshots without changing in-flight r
         version: 1,
         hash: configurationHash(replacement),
       }],
+      tlsCertificates: [],
       cacheMetrics: [],
     });
 
@@ -1663,9 +2315,9 @@ test("failover respects its total DNS and request time budget", async () => {
     },
   );
   try {
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const response = await fetchRoutingRuntime(runtime, secondOrigin, secondAddress.port);
-    const elapsedMs = Date.now() - startedAt;
+    const elapsedMs = performance.now() - startedAt;
     assert.equal(response.status, 504);
     assert.equal(resolverCalls, 2);
     assert.equal(secondOriginRequests, 0);
@@ -1832,6 +2484,76 @@ test("proxy request logs contain safe metadata but never credential values", asy
     ));
   } finally {
     await proxy.close();
+  }
+});
+
+test("runtime reload updates listener request timeout for active slow-request policy", async () => {
+  const origin = http.createServer((_request, response) => response.end("ok"));
+  const originAddress = await listen(origin);
+  const organizationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const applicationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const versionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const hostname = "slow-timeout.example.test";
+  const listenPort = await reservePort();
+  const route = {
+    applicationId,
+    organizationId,
+    hostname,
+    originProtocol: "http" as const,
+    originHostname: "127.0.0.1",
+    originPort: originAddress.port,
+    enabled: true,
+    requestTimeoutMs: 2_000,
+  };
+  const initial = parseProxyConfiguration({
+    mode: "local-development",
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    listen: { host: "127.0.0.1", port: listenPort },
+    routes: [route],
+  });
+  const replacement = parseProxyConfiguration({
+    ...initial,
+    routes: [{
+      ...route,
+      ddosProtection: {
+        id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+        organizationId,
+        proxyApplicationId: applicationId,
+        hostname,
+        enabled: true,
+        emergencyMode: false,
+        sensitivity: "STANDARD" as const,
+        windowMs: 10_000,
+        requestThreshold: 100,
+        expensiveRequestThreshold: 20,
+        expensiveEndpointPrefixes: [],
+        baselineMultiplier: 3,
+        mitigationAction: "LOG" as const,
+        mitigationDurationSeconds: 60,
+        maxInflightOriginRequests: 10,
+        version: 1,
+        slowRequestTimeoutMs: 120_000,
+      },
+    }],
+  });
+  const runtime = await startProxyRuntime(initial, { logger: quietLogger });
+  const application = (configuration: typeof initial | typeof replacement) => ({
+    applicationId,
+    organizationId,
+    versionId,
+    version: 1,
+    hash: configurationHash(configuration),
+    configuration,
+  });
+  try {
+    assert.equal(runtime.server.requestTimeout, 30_000);
+    await runtime.reload(replacement, 1, "a".repeat(64), [application(replacement)]);
+    assert.equal(runtime.server.requestTimeout, 130_000);
+    await runtime.reload(initial, 2, "b".repeat(64), [application(initial)]);
+    assert.equal(runtime.server.requestTimeout, 30_000);
+  } finally {
+    await runtime.close();
+    await closeServer(origin);
   }
 });
 
@@ -2172,5 +2894,280 @@ test("cache object-limit rejection serves the origin response without storing it
   } finally {
     await proxy.close();
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("proxy emits privacy-safe analytics for a real request and response", async () => {
+  const events: ProxyAnalyticsEvent[] = [];
+  const analytics: ProxyAnalyticsSink = {
+    record: (event) => events.push(event),
+  };
+  const proxy = await createTestProxy((request, response) => {
+    const chunks: Buffer[] = [];
+    request.on("data", (chunk: Buffer) => chunks.push(Buffer.from(chunk)));
+    request.on("end", () => {
+      const requestBody = Buffer.concat(chunks).toString();
+      response.writeHead(201);
+      response.end(`received:${requestBody}`);
+    });
+  }, { analytics });
+
+  try {
+    const response = await fetchRoute(proxy, "/submit?secret=query-value", {
+      method: "POST",
+      headers: {
+        authorization: "Bearer header-secret",
+        cookie: "session=cookie-secret",
+        "content-length": "4",
+      },
+      body: "data",
+    });
+    assert.equal(response.status, 201);
+    assert.equal(await response.text(), "received:data");
+    assert.equal(events.length, 1);
+    assert.deepEqual(events[0], {
+      organizationId: cacheOrganizationId,
+      applicationId: cacheApplicationId,
+      hostname: "app.example.test",
+      method: "POST",
+      statusCode: 201,
+      cacheStatus: "BYPASS",
+      timestampMs: events[0]?.timestampMs,
+      incomingBytes: 4,
+      outgoingBytes: Buffer.byteLength("received:data"),
+      originLatencyMs: events[0]?.originLatencyMs,
+      processingLatencyMs: events[0]?.processingLatencyMs,
+    });
+    const serialized = JSON.stringify(events[0]);
+    assert.equal(serialized.includes("secret"), false);
+    assert.equal(serialized.includes("query-value"), false);
+    assert.equal(serialized.includes("header-secret"), false);
+    assert.equal(serialized.includes("cookie-secret"), false);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy analytics records actual cache MISS, HIT, EXPIRED, and BYPASS results", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-proxy-analytics-cache-"));
+  const cacheStorage = new ProxyCacheStorage({
+    directory: join(directory, "cache"),
+  });
+  const events: ProxyAnalyticsEvent[] = [];
+  const proxy = await createTestProxy((_request, response) => {
+    response.writeHead(200, {
+      "cache-control": "public, max-age=60",
+      "content-length": String(Buffer.byteLength("cached response")),
+    });
+    response.end("cached response");
+  }, {
+    cacheSettings: cacheSettings({ defaultTtlSeconds: 1, maxTtlSeconds: 1 }),
+    cacheStorage,
+    analytics: { record: (event) => events.push(event) },
+  });
+
+  try {
+    const miss = await fetchRoute(proxy, "/item");
+    assert.equal(miss.headers.get("x-cache"), "MISS");
+    assert.equal(await miss.text(), "cached response");
+
+    const hit = await fetchRoute(proxy, "/item");
+    assert.equal(hit.headers.get("x-cache"), "HIT");
+    assert.equal(await hit.text(), "cached response");
+
+    const bypass = await fetchRoute(proxy, "/item", {
+      headers: { authorization: "Bearer not-stored" },
+    });
+    assert.equal(bypass.headers.get("x-cache"), "BYPASS");
+    assert.equal(await bypass.text(), "cached response");
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+    const expired = await fetchRoute(proxy, "/item");
+    assert.equal(expired.headers.get("x-cache"), "EXPIRED");
+    assert.equal(await expired.text(), "cached response");
+
+    assert.deepEqual(
+      events.map((event) => event.cacheStatus),
+      ["MISS", "HIT", "BYPASS", "EXPIRED"],
+    );
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("bot blocking runs before cache lookup and prevents origin forwarding", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-bot-proxy-"));
+  const botStorage = new RuntimeBotStorage();
+  const botManagement = new BotManagementEngine(botStorage, "bot-runtime-test-secret-0123456789");
+  let originRequests = 0;
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "cache-control": "public, max-age=60",
+      "content-length": String(Buffer.byteLength("cached page")),
+      "content-type": "text/html",
+    });
+    response.end("cached page");
+  }, {
+    cacheSettings: {
+      enabled: true,
+      defaultTtlSeconds: 60,
+      maxTtlSeconds: 120,
+      bypassPathPrefixes: [],
+      bypassQueryKeys: [],
+    },
+    cacheStorage,
+    botManagement,
+    botManagementPolicy: {
+      id: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      enabled: true,
+      defaultAction: "LOG",
+      rules: [{
+        id: "block-suspicious",
+        priority: 10,
+        classification: "SUSPICIOUS_AUTOMATION",
+        action: "BLOCK",
+      }],
+      frequencyLimit: 120,
+      burstIntervalMs: 100,
+      mitigationSeconds: 30,
+      version: 1,
+    },
+  });
+
+  try {
+    const humanLike = await fetchRoute(proxy, "/cached", {
+      headers: {
+        accept: "text/html",
+        "user-agent": "Mozilla/5.0 Chrome/120.0.0.0",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    assert.equal(humanLike.status, 200);
+    assert.equal(humanLike.headers.get("x-cache"), "MISS");
+    assert.equal(await humanLike.text(), "cached page");
+
+    const automated = await fetchRoute(proxy, "/cached", {
+      headers: {
+        accept: "application/json",
+        "user-agent": "curl/8.1.0",
+        "x-forwarded-for": "203.0.113.8",
+      },
+    });
+    assert.equal(automated.status, 403);
+    assert.notEqual(automated.headers.get("x-cache"), "HIT");
+    assert.equal(originRequests, 1);
+    assert.equal(botStorage.sourceIps.at(-1), "127.0.0.1");
+    assert.deepEqual(botStorage.events.map((event) => event.classification), [
+      "HUMAN_LIKE",
+      "SUSPICIOUS_AUTOMATION",
+    ]);
+  } finally {
+    await proxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("bot RATE_LIMIT actions reuse M11 source-IP enforcement before origin forwarding", async () => {
+  const consumedPolicyIds: string[] = [];
+  const enforcementSources: string[] = [];
+  const policyId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const resetAt = new Date(Date.now() + 10_000);
+  let originRequests = 0;
+  const botManagement = new BotManagementEngine(
+    new RuntimeBotStorage(),
+    "bot-rate-limit-test-secret-0123456789",
+  );
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin");
+  }, {
+    rateLimits: [{
+      id: policyId,
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      endpointPattern: null,
+      methods: [],
+      scopeTypes: ["SOURCE_IP"],
+      algorithm: "SLIDING_WINDOW",
+      action: "BLOCK",
+      priority: 10,
+      version: 1,
+      requestLimit: 10,
+      windowMs: 60_000,
+      bucketCapacity: null,
+      refillPerSecond: null,
+    }],
+    rateLimitStorage: {
+      async consume(policy) {
+        consumedPolicyIds.push(policy.id);
+        const allowed = consumedPolicyIds.length === 1;
+        return {
+          allowed,
+          remaining: allowed ? 9 : 0,
+          resetAt,
+          retryAfterAt: resetAt,
+          limit: 10,
+        };
+      },
+    },
+    rateLimitEvents: {
+      async record(event) {
+        enforcementSources.push(event.enforcementSource);
+      },
+    },
+    botManagement,
+    botManagementPolicy: {
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      enabled: true,
+      defaultAction: "LOG",
+      rules: [{
+        id: "suspicious-rate-limit",
+        priority: 10,
+        classification: "SUSPICIOUS_AUTOMATION",
+        action: "RATE_LIMIT",
+        rateLimitPolicyId: policyId,
+      }],
+      frequencyLimit: 120,
+      burstIntervalMs: 100,
+      mitigationSeconds: 30,
+      version: 1,
+    },
+  });
+
+  try {
+    const humanLike = await fetchRoute(proxy, "/", {
+      headers: {
+        accept: "text/html",
+        "user-agent": "Mozilla/5.0 Chrome/120.0.0.0",
+        "sec-fetch-dest": "document",
+        "sec-fetch-mode": "navigate",
+        "sec-fetch-site": "same-origin",
+      },
+    });
+    assert.equal(humanLike.status, 200);
+    const automated = await fetchRoute(proxy, "/", {
+      headers: {
+        accept: "application/json",
+        "user-agent": "curl/8.1.0",
+      },
+    });
+    assert.equal(automated.status, 429);
+    assert.deepEqual(consumedPolicyIds, [policyId, policyId]);
+    assert.deepEqual(enforcementSources, ["BOT_MANAGEMENT"]);
+    assert.equal(originRequests, 1);
+  } finally {
+    await proxy.close();
   }
 });

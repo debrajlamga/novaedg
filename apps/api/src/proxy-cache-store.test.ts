@@ -6,6 +6,7 @@ import { once } from "node:events";
 import test from "node:test";
 import type { IncomingHttpHeaders } from "node:http";
 import {
+  normalizeCacheRequestTarget,
   ProxyCacheStorage,
   type ProxyCacheScope,
 } from "./proxy-cache-store.js";
@@ -22,6 +23,25 @@ function scope(
 ): ProxyCacheScope {
   return { organizationId, applicationId, hostname };
 }
+
+test("cache request targets normalize dot segments and query parameter order", () => {
+  assert.equal(
+    normalizeCacheRequestTarget("/assets/./item?b=2&a=1"),
+    "/assets/item?a=1&b=2",
+  );
+  assert.equal(
+    normalizeCacheRequestTarget("/assets/a/../item?a=1&b=2"),
+    "/assets/item?a=1&b=2",
+  );
+  assert.throws(
+    () => normalizeCacheRequestTarget("/%2e%2e/admin"),
+    /Unsafe cache path encoding/,
+  );
+  assert.throws(
+    () => normalizeCacheRequestTarget("/safe%2fprivate"),
+    /Unsafe cache path encoding/,
+  );
+});
 
 async function temporaryStorage(
   options: { readonly maximumBytes?: number; readonly maximumObjectBytes?: number } = {},

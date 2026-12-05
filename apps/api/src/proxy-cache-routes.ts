@@ -15,6 +15,7 @@ import {
   parseProxyRuntimeAcknowledgement,
   readProxySyncFile,
 } from "./proxy-sync-protocol.js";
+import { normalizeCacheRequestTarget } from "./proxy-cache-store.js";
 
 const appParamsSchema = z.object({ id: z.uuid() });
 const purgeParamsSchema = z.object({ id: z.uuid(), purgeId: z.uuid() });
@@ -249,7 +250,7 @@ export async function registerProxyCacheRoutes(
         if (request.body.scope === "URL") {
           const parsed = parsePurgeUrl(request.body.url);
           hostname = parsed.hostname;
-          requestTarget = parsed.requestTarget;
+          requestTarget = normalizeCacheRequestTarget(parsed.requestTarget);
         } else if (request.body.scope === "HOSTNAME") {
           hostname = normalizeProxyHostname(request.body.hostname);
         }

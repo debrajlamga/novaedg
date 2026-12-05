@@ -121,16 +121,18 @@ async function validateOrigin(origin: {
   tlsVerification: boolean;
   requestTimeoutMs: number;
   originBasePath: string;
-}): Promise<string> {
+}, localDevelopmentOriginAddresses: readonly string[]): Promise<string> {
   const originHostname = normalizeOriginHostname(origin.originHostname);
   if (origin.protocol === "HTTPS" && !origin.tlsVerification) {
     throw new ProxyConfigurationError("HTTPS origins require TLS verification");
   }
   const configuration = parseProxyConfiguration({
-    mode: "production",
+    mode: localDevelopmentOriginAddresses.length > 0
+      ? "local-development"
+      : "production",
     listen: { host: "127.0.0.1", port: 3080 },
     allowNonLoopbackBind: false,
-    allowedLocalOriginAddresses: [],
+    allowedLocalOriginAddresses: localDevelopmentOriginAddresses,
     maxRequestBodyBytes: 1024 * 1024,
     maxHeaderSizeBytes: 16 * 1024,
     maxConcurrentRequests: 100,
@@ -848,7 +850,10 @@ export async function registerProxyManagementRoutes(
       }
       let originHostname: string;
       try {
-        originHostname = await validateOrigin({ ...request.body, originBasePath: request.body.originBasePath ?? "" });
+        originHostname = await validateOrigin(
+          { ...request.body, originBasePath: request.body.originBasePath ?? "" },
+          server.appConfig.proxyLocalDevelopmentOriginAddresses,
+        );
       } catch (error) {
         return sendApiError(reply, request.id, 400, "invalid_origin",
           error instanceof Error ? error.message : "Origin is invalid");
@@ -940,7 +945,10 @@ export async function registerProxyManagementRoutes(
       }
       let originHostname: string;
       try {
-        originHostname = await validateOrigin(merged);
+        originHostname = await validateOrigin(
+          merged,
+          server.appConfig.proxyLocalDevelopmentOriginAddresses,
+        );
       } catch (error) {
         return sendApiError(reply, request.id, 400, "invalid_origin", error instanceof Error ? error.message : "Origin is invalid");
       }

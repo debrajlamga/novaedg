@@ -30,12 +30,28 @@ import { registerProxyControlRoutes } from "./proxy-control-routes.js";
 import { registerProxyManagementRoutes } from "./proxy-management-routes.js";
 import { registerProxyCacheRoutes } from "./proxy-cache-routes.js";
 import { registerProxyOriginHealthRoutes } from "./proxy-origin-health-routes.js";
+import { registerProxyAnalyticsRoutes } from "./proxy-analytics-routes.js";
+import { registerTlsCertificateRoutes } from "./tls-certificate-routes.js";
+import { registerWafRoutes } from "./waf-routes.js";
+import { registerRateLimitRoutes } from "./rate-limit-routes.js";
+import { registerDdosRoutes } from "./ddos-routes.js";
+import { registerBotManagementRoutes } from "./bot-management-routes.js";
+import { resolveAuthentication } from "./auth.js";
+import { evaluateRateLimit, PostgresRateLimitStorage, type RateLimitPolicyConfig } from "./rate-limit-engine.js";
 
 export function createAppServer(
   config: AppConfig,
   prisma: PrismaClient,
 ): FastifyInstance {
   const server = Fastify({
+    trustProxy: false,
+    bodyLimit: 1 * 1024 * 1024,
+    routerOptions: {
+      maxParamLength: 1_024,
+    },
+    connectionTimeout: 10_000,
+    keepAliveTimeout: 5_000,
+    requestTimeout: 30_000,
     logger: {
       level: config.nodeEnv === "test" ? "error" : config.logLevel,
       redact: {
@@ -76,10 +92,139 @@ export function createAppServer(
   server.register(cors, {
     origin: [...config.allowedOrigins],
     credentials: true,
-    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   });
   server.register(helmet);
   server.register(jwt, { secret: config.jwtSecret });
+  const rateLimitStorage = new PostgresRateLimitStorage(prisma);
+  server.addHook("onRequest", async (request, reply) => {
+    if (!request.url.startsWith("/api/v1/") || request.method === "OPTIONS") return;
+    const auth = await resolveAuthentication(server, request);
+    if (auth) request.auth = auth;
+    const params = request.params as Record<string, unknown>;
+    const query = request.query as Record<string, unknown>;
+    if (!auth) return;
+    const explicitOrganizationId = [params.organizationId, params.orgId, query.organizationId]
+      .find((value): value is string => typeof value === "string");
+    let organizationIds: string[];
+    if (auth.kind === "api-key") {
+      organizationIds = [auth.organizationId];
+    } else {
+      let organizationId = explicitOrganizationId;
+      if (!organizationId && typeof params.applicationId === "string") {
+        organizationId = (await prisma.proxyApplication.findFirst({
+          where: { id: params.applicationId, archivedAt: null },
+          select: { organizationId: true },
+        }))?.organizationId;
+      }
+      if (organizationId) {
+        const membership = await prisma.organizationMember.findFirst({
+          where: { organizationId, userId: auth.userId },
+          select: { organizationId: true },
+        });
+        if (!membership) return;
+        organizationIds = [organizationId];
+      } else {
+        const memberships = await prisma.organizationMember.findMany({
+          where: { userId: auth.userId },
+          select: { organizationId: true },
+          orderBy: { organizationId: "asc" },
+          take: 501,
+        });
+        if (memberships.length > 500) {
+          return sendApiError(reply, request.id, 503, "rate_limit_configuration_exceeded", "Request protection is temporarily unavailable");
+        }
+        organizationIds = memberships.map((membership) => membership.organizationId);
+      }
+    }
+    if (organizationIds.length === 0) return;
+    const endpoint = request.routeOptions.url ?? request.url.split("?", 1)[0]!;
+    const policies = await prisma.rateLimitPolicy.findMany({
+      where: {
+        organizationId: { in: organizationIds },
+        proxyApplicationId: null,
+        enabled: true,
+        activationStatus: "ACTIVE",
+        activeVersion: { not: null },
+        OR: [{ endpointPattern: null }, { endpointPattern: endpoint }],
+      },
+      orderBy: [{ priority: "asc" }, { id: "asc" }],
+      take: 501,
+    });
+    if (policies.length > 500) {
+      return sendApiError(reply, request.id, 503, "rate_limit_configuration_exceeded", "Request protection is temporarily unavailable");
+    }
+    const identity = {
+      ...(auth?.kind === "session" ? { userId: auth.userId } : {}),
+      ...(auth?.kind === "api-key" ? { userId: auth.userId, apiKeyId: auth.apiKeyId } : {}),
+      sourceIp: request.ip,
+      organizationId: organizationIds[0]!,
+      endpoint,
+    };
+    for (const policy of policies) {
+      if (policy.methods.length > 0 && !policy.methods.includes(request.method)) continue;
+      const policyConfig: RateLimitPolicyConfig = {
+        id: policy.id,
+        organizationId: policy.organizationId,
+        proxyApplicationId: policy.proxyApplicationId,
+        hostname: policy.hostname,
+        endpointPattern: policy.endpointPattern,
+        methods: policy.methods,
+        scopeTypes: policy.scopeTypes,
+        algorithm: policy.algorithm,
+        action: policy.action,
+        priority: policy.priority,
+        version: policy.activeVersion ?? policy.version,
+        requestLimit: policy.requestLimit,
+        windowMs: policy.windowMs,
+        bucketCapacity: policy.bucketCapacity,
+        refillPerSecond: policy.refillPerSecond === null ? null : Number(policy.refillPerSecond),
+      };
+      const scopedIdentity = {
+        ...identity,
+        organizationId: policy.organizationId,
+      };
+      try {
+        const decision = await evaluateRateLimit(
+          policyConfig,
+          scopedIdentity,
+          config.jwtSecret,
+          rateLimitStorage,
+        );
+        if (!decision) continue;
+        const resetSeconds = Math.max(0, Math.ceil((decision.resetAt.getTime() - Date.now()) / 1000));
+        reply.header("RateLimit-Limit", String(decision.limit));
+        reply.header("RateLimit-Remaining", String(decision.remaining));
+        reply.header("RateLimit-Reset", String(resetSeconds));
+        await rateLimitStorage.maybeCleanup(new Date(), 86_400_000);
+        if (!decision.allowed) {
+          await prisma.rateLimitEvent.create({
+            data: {
+              organizationId: policy.organizationId,
+              policyId: policy.id,
+              policyVersion: policy.version,
+              scopeType: decision.scopeType,
+              action: policy.action,
+              exceeded: true,
+              endpoint: endpoint.slice(0, 512),
+              method: request.method.slice(0, 16),
+              correlationId: request.id.slice(0, 100),
+              limitValue: decision.limit,
+              remaining: decision.remaining,
+            },
+          });
+          if (policy.action === "BLOCK") {
+            const retryAfterSeconds = Math.max(1, Math.ceil((decision.retryAfterAt.getTime() - Date.now()) / 1000));
+            reply.header("Retry-After", String(retryAfterSeconds));
+            return sendApiError(reply, request.id, 429, "rate_limited", "Too many requests");
+          }
+        }
+      } catch (error) {
+        logSafeError(server, request.id, error);
+        return sendApiError(reply, request.id, 503, "rate_limit_unavailable", "Request protection is temporarily unavailable");
+      }
+    }
+  });
   server.register(swagger, {
     openapi: {
       info: {
@@ -222,6 +367,12 @@ export function createAppServer(
   server.register(registerProxyManagementRoutes, { prefix: "/api/v1" });
   server.register(registerProxyCacheRoutes, { prefix: "/api/v1" });
   server.register(registerProxyOriginHealthRoutes, { prefix: "/api/v1" });
+  server.register(registerProxyAnalyticsRoutes, { prefix: "/api/v1" });
+  server.register(registerWafRoutes, { prefix: "/api/v1" });
+  server.register(registerRateLimitRoutes, { prefix: "/api/v1" });
+  server.register(registerDdosRoutes, { prefix: "/api/v1" });
+  server.register(registerBotManagementRoutes, { prefix: "/api/v1" });
+  server.register(registerTlsCertificateRoutes);
 
   server.addHook("onReady", async () => {
     if (!config.authoritativeDnsEnabled) return;

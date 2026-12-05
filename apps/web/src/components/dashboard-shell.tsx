@@ -101,6 +101,12 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
           <Link href="/dashboard/infrastructure" aria-current={pathname.startsWith("/dashboard/infrastructure") ? "page" : undefined}>Infrastructure</Link>
           <Link href="/dashboard/dns" aria-current={pathname.startsWith("/dashboard/dns") ? "page" : undefined}>DNS</Link>
           <Link href="/dashboard/proxy" aria-current={pathname.startsWith("/dashboard/proxy") ? "page" : undefined}>Proxy</Link>
+          <Link href="/dashboard/tls" aria-current={pathname.startsWith("/dashboard/tls") ? "page" : undefined}>TLS / SSL</Link>
+          <Link href="/dashboard/waf" aria-current={pathname.startsWith("/dashboard/waf") ? "page" : undefined}>WAF</Link>
+          <Link href="/dashboard/rate-limits" aria-current={pathname.startsWith("/dashboard/rate-limits") ? "page" : undefined}>Rate limiting</Link>
+          <Link href="/dashboard/ddos" aria-current={pathname.startsWith("/dashboard/ddos") ? "page" : undefined}>DDoS protection</Link>
+          <Link href="/dashboard/bot-management" aria-current={pathname.startsWith("/dashboard/bot-management") ? "page" : undefined}>Bot management</Link>
+          <Link href="/dashboard/analytics" aria-current={pathname.startsWith("/dashboard/analytics") ? "page" : undefined}>Analytics</Link>
           <Link href="/dashboard/api-keys" aria-current={pathname === "/dashboard/api-keys" ? "page" : undefined}>API keys</Link>
           <Link href="/dashboard/settings" aria-current={pathname === "/dashboard/settings" ? "page" : undefined}>Account settings</Link>
           <Link href="/" className="dashboard-nav__public">Public website</Link>

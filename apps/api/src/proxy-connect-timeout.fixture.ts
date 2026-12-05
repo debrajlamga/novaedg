@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync, readlinkSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { once } from "node:events";
 import http, { type IncomingMessage, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -63,8 +64,8 @@ async function waitForPendingTcpConnect(): Promise<{
   readonly droppedPackets: number;
   readonly pendingSockets: number;
 }> {
-  const deadline = Date.now() + 1_000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 1_000;
+  while (performance.now() < deadline) {
     const droppedPackets = droppedSynPackets();
     const pendingSockets = tcpConnectionsToTarget()
       .filter((columns) => columns[3] === "02")
@@ -78,8 +79,8 @@ async function waitForPendingTcpConnect(): Promise<{
 }
 
 async function waitForSocketCleanup(): Promise<void> {
-  const deadline = Date.now() + 1_000;
-  while (Date.now() < deadline) {
+  const deadline = performance.now() + 1_000;
+  while (performance.now() < deadline) {
     if (tcpConnectionsToTarget().length === 0) return;
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
@@ -219,14 +220,14 @@ async function run(): Promise<void> {
     });
     const proxyAddress = await listen(proxy);
 
-    const startedAt = Date.now();
+    const startedAt = performance.now();
     const stalledResponsePromise = requestProxy(
       proxyAddress.port,
       "stall.example.test",
     );
     const tcpEvidence = await waitForPendingTcpConnect();
     const stalledResponse = await stalledResponsePromise;
-    const elapsedMs = Date.now() - startedAt;
+    const elapsedMs = performance.now() - startedAt;
 
     assert.ok(tcpEvidence.droppedPackets > 0);
     assert.ok(tcpEvidence.pendingSockets > 0);

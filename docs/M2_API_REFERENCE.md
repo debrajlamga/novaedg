@@ -56,3 +56,27 @@ document. API keys currently support only the `projects:read` scope and are
 accepted only by project-read operations within their own organization.
 Email verification and password-reset endpoints are intentionally absent
 because delivery is not configured.
+
+## TLS and ACME (M9 — local implementation, external verification incomplete)
+
+TLS routes require an authenticated organization member; mutating operations
+also enforce organization roles. Reads never include certificate/private-key
+PEM or stored ciphertext. Certificate activation is reported only after
+matching runtime acknowledgement, not from issuance state alone. See
+[M9_TLS_SSL_ACME.md](M9_TLS_SSL_ACME.md) for role details, security boundaries
+and external limitations.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/v1/tls/acme/accounts` | Queue ACME account registration (Owner/Admin). |
+| GET | `/api/v1/tls/acme/accounts?organizationId=...` | List safe account status and certificate counts. |
+| GET | `/api/v1/tls/acme/accounts/:id` | Read tenant-authorized ACME account status. |
+| POST | `/api/v1/tls/certificates` | Request issuance for verified organization hostnames. |
+| GET | `/api/v1/tls/certificates?organizationId=...` | List certificates with lifecycle and activation fields. |
+| GET | `/api/v1/tls/certificates/:id` | Get certificate, challenge, order and renewal status. |
+| GET | `/api/v1/tls/certificates/:id/history` | Get bounded certificate history. |
+| POST | `/api/v1/tls/certificates/:id/renew` | Queue renewal. |
+| PATCH | `/api/v1/tls/certificates/:id/renewal` | Set renewal lead time from 7 to 60 days. |
+| POST | `/api/v1/tls/certificates/:id/replace` | Queue a separate successor certificate. |
+| POST | `/api/v1/tls/certificates/:id/revoke` | Request CA revocation; state changes only after confirmation (Owner/Admin). |
+| DELETE | `/api/v1/tls/certificates/:id` | Soft-delete and clear encrypted material (Owner/Admin). |

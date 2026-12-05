@@ -56,6 +56,7 @@ test("configured infrastructure values become CONFIGURED but never imply live re
     TLS_ENABLED: "true",
     TLS_MODE: "acme",
     TLS_CERTIFICATE_EMAIL: "ops@example.test",
+    CERTIFICATE_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     GITHUB_REPOSITORY: "example/novaedge",
     PRODUCTION_DATABASE_ENABLED: "true",
     BACKUP_ENABLED: "true",

@@ -14,10 +14,11 @@
 | M7 | DNSSEC authoritative integration, DNSKEY/RRSIG/NSEC responses and independent local verification | independent validator over loopback UDP/TCP, atomic activation and truthful operational status |
 | M8 | Local CDN and reverse-proxy foundation: HTTP proxy, hostname routes, origins, health, balancing, bounded cache/purge, local analytics/dashboard | streaming proxy integration, tenant/RBAC tests, SSRF/DNS-rebinding safety, bounded resource/retry behavior, cache isolation/purge and truthful local metrics |
 | M9 | TLS/ACME automation, certificate status/renewals and origin TLS | staged issuance/renewal tests and safe key handling; public deployment remains separately gated |
+| M10 | Web Application Firewall | real proxy-integrated request detection, tenant policies, redacted events, dashboard and atomic runtime acknowledgement |
 | M10 | CDN caching, cache rules/key, purge, compression, cache metrics | HIT/MISS/BYPASS, purge and origin fallback tested |
-| M11 | Firewall/rate limits/WAF baseline/security events; provider integrations as needed | security tests, rule evaluation and false-positive controls |
-| M12 | Analytics, logs, uptime, alerts, observability | verified data pipeline; retention/privacy/cost controls |
-| M13 | Plans, billing integration, entitlements, usage meters | sandbox payment and entitlement enforcement tests |
+| M11 | Advanced rate limiting across API and reverse proxy | atomic sliding-window/token-bucket enforcement, tenant isolation, response semantics, runtime acknowledgement and real persisted events |
+| M12 | Application-layer DDoS detection and mitigation | real proxy enforcement, tenant isolation, bounded traffic/event storage, runtime acknowledgement and explicit L3/L4 infrastructure limits |
+| M13 | Advanced Bot Management: bounded classification, verified crawlers, tenant policies, proxy enforcement, analytics and dashboard | crawler spoof/DNS failure, policy/RBAC, rate-limit integration, block-before-origin, runtime acknowledgement and responsive browser tests |
 | M14 | API, tokens, webhooks, admin, support, developer docs | RBAC/audit/abuse checks and operational workflows |
 | M15 | Production hardening, backup/restore, load/security tests, DR, release | readiness checklist signed off; no unverified claims |
 | Expansion A | Load balancing, advanced WAF/bots, waiting room, tunnel, Zero Trust | module-specific design/security/infra gate |
@@ -103,7 +104,7 @@
   [acceptance report](docs/M8.1_ACCEPTANCE_REPORT.md),
   [M8.1.2 report](docs/M8.1.2_IMPLEMENTATION_REPORT.md) and
   [runtime guide](docs/M8.1_PROXY_RUNTIME_GUIDE.md). M8.2 is tracked in the
-  entries below; M9 is not started.
+  entries below; M9 status is recorded separately.
 - **M8.2.0 — Architecture Audit PASS.** The hostname-routing and origin
   management control-plane architecture was audited and documented. No
   models, migrations, API routes, UI, runtime reload, workers or deployment
@@ -132,7 +133,7 @@
   the UI. Secret-safe origin DTOs, pending hostname verification, runtime
   mismatch/retry and bounded browser polling are implemented. Two full gates
   passed (API 105/105, proxy 33/33, Web 8/8; no skips). Real-browser navigation
-  and 360–1920px overflow checks passed. No M8.2.5 or M9 work started. See
+  and 360–1920px overflow checks passed. See
   [M8.2.4 report](docs/M8.2.4_IMPLEMENTATION_REPORT.md).
 - **M8.2.5 — Proxy Integration & Security Acceptance PASS (local).** The
   control plane, runtime, synchronization, dashboard and security boundaries
@@ -166,22 +167,135 @@
   migrations applied and up to date; the development database was not
   contacted. Real runtime acknowledgement matched desired/actual versions and
   hashes, the dashboard reported `SYNCHRONIZED`, and authenticated responsive
-  browser checks passed at 360/390/768/1024/1440/1920 px. The historical
-  intermittent prerender error remains unexplained but did not recur in
-  targeted builds or either gate. M8.5 was subsequently started and remains
-  incomplete pending isolated database/browser acceptance and full gates. See
+  browser checks passed at 360/390/768/1024/1440/1920 px. The earlier M8.4
+  prerender symptom remains unverified; a similar `/_global-error` failure
+  during M8.5 Gate #1 was traced to the gate wrapper leaking
+  `apps/api/.env`'s `NODE_ENV=development` into the root production build.
+  With the wrapper corrected, both M8.5 gates generated all routes. M8.5 was
+  subsequently started and is now locally accepted. See
   [M8.4 report](docs/M8.4_LOAD_BALANCING_FAILOVER.md),
   [remediation report](docs/M8.4_ACCEPTANCE_REMEDIATION.md), and
   [runtime/build closure report](docs/M8.4_RUNTIME_BUILD_CLOSURE.md).
-- **M8.5 — INCOMPLETE (local implementation; acceptance blocked).** Added
-  persistent application cache settings, bounded filesystem storage, safe
-  GET/HEAD caching, tenant-separated keys, acknowledged URL/hostname/application
-  purges, runtime metrics and dashboard controls. Focused proxy/cache/runtime
-  tests pass 74/74; Web tests 10/10, types, lint, production builds (76 routes)
-  and Prisma validation pass. Database-backed API/migration and authenticated
-  browser acceptance were not run because the configured test DB points to the
-  development DB and the local role cannot create a separate `_test` database.
-  No full workspace gate has been claimed. The implementation is single-runtime
-  local storage, not a distributed CDN. See
+- **M8.5 — PASS (local acceptance).** Persistent cache settings, bounded
+  filesystem storage, safe tenant-scoped GET/HEAD caching, runtime-acknowledged
+  URL/hostname/application purges, metrics and dashboard controls are verified.
+  Focused proxy/cache/runtime tests passed 74/74, API 148/148, Web 10/10, no
+  skips. Two consecutive complete workspace gates passed: TypeScript, ESLint,
+  production builds with all 76 Web routes and one worker, Prisma validation,
+  disposable DB migration status (16/16 up to date), Compose validation and
+  npm audit (0 vulnerabilities). Real runtime acknowledgements matched enabled
+  v1 and disabled v2 desired/actual hashes; authenticated browser verified
+  MISS/HIT/EXPIRED/BYPASS, HEAD, all purge scopes and 360–1920px responsive
+  widths. The local hostname's verification state was seeded directly in the
+  disposable DB, so public ownership proof is not claimed. The development DB
+  was not modified; cache storage is single-runtime local filesystem, not a
+  distributed CDN. See
   [M8.5 report](docs/M8.5_CACHE_ENGINE_PURGE.md) and
   [runtime guide](docs/M8.1_PROXY_RUNTIME_GUIDE.md).
+- **M8.6 — PASS (local acceptance).** Real proxy traffic is aggregated into
+  bounded, PostgreSQL-persisted minute buckets and served by tenant-protected,
+  date-filtered analytics APIs and a real-data dashboard. Focused proxy tests
+  passed 80/80; two consecutive complete `npm run check` gates each passed API
+  156/156 and Web 10/10 with no skips. Both production builds generated all 77
+  routes with one worker. Prisma validation, 17-migration status, Compose and
+  audit passed. Authenticated browser traffic matched stored totals and
+  cache/status breakdowns; values survived API restart, runtime generation/hash
+  matched, and six viewport widths had no horizontal overflow. A local
+  disposable-DB hostname fixture was used only to activate the route; public
+  DNS ownership and deployment are not claimed. The in-memory batch queue may
+  lose unflushed aggregates on abrupt termination. See
+  [M8.6 acceptance report](docs/M8.6_ACCEPTANCE_REPORT.md). Stop at M8.6.
+- **M8.7 — PASS (local acceptance).** Proxy framing, cache-target
+  canonicalization, tenant-aware sensitive endpoint rate limits, API body
+  limits and existing SSRF/TLS protections passed focused adversarial and
+  regression coverage. Browser cache/bypass/purge and six-width responsive
+  acceptance passed against a fresh loopback PostgreSQL 17 disposable instance;
+  all 17 migrations were applied and the development DB was untouched.
+  This is not an external security certification or public-deployment claim.
+  See [M8.7 security report](docs/M8.7_SECURITY_HARDENING.md). Stop at M8.7.
+- **M9 — INCOMPLETE (M9B local security acceptance passed; M9A external verification blocked).**
+  Tenant-authorized ACME/certificate lifecycle APIs, versioned AES-GCM key
+  storage/rotation, HTTP-01/DNS-01 handling and cleanup, trusted-chain checks,
+  separate linked renewal replacements, runtime-only decryption, atomic SNI
+  context swap/rollback, acknowledgement-based activation, SMTP lifecycle
+  hooks and the API-backed TLS dashboard are implemented. The latest focused
+  TLS/proxy suite passed 92/92; API 170/170 and Web 10/10 passed with no skips.
+  Two consecutive complete gates passed with no code changes between them:
+  each API 170/170, Web 10/10 and focused Proxy/TLS/ACME 92/92 with no skips;
+  each built all 78 Web routes and passed typecheck, lint, Prisma/migration,
+  Compose and audit checks (zero vulnerabilities). Both isolated PostgreSQL
+  databases applied all 23 migrations and reported current. Authenticated
+  dashboard checks loaded persisted account state and passed at
+  360/390/768/1024/1440/1920 px with no horizontal overflow. M9A remains blocked
+  by lack of a controlled public
+  domain/DNS ownership and public challenge infrastructure; no real staging
+  account/order, challenge, certificate, public activation or handshake is
+  claimed. See [M9B security report](docs/M9B_TLS_PRODUCTION_SECURITY.md),
+  [M9 TLS report](docs/M9_TLS_SSL_ACME.md) and
+  [M9A external verification](docs/M9A_EXTERNAL_ACME_VERIFICATION.md). M9A
+  remains externally blocked and M9 status is unchanged.
+- **M10 — PASS (local WAF acceptance).**
+  A real proxy-integrated WAF evaluates normalized request targets, headers,
+  bounded bodies and methods before cache lookup/origin forwarding. Managed
+  and organization literal rules support deterministic BLOCK/ALLOW/LOG behavior;
+  CHALLENGE is explicitly unsupported. Tenant-safe policies, custom rules,
+  redacted event persistence, analytics, activation acknowledgements and the
+  authenticated dashboard are implemented. Browser acceptance passed at
+  360/390/768/1024/1440/1920 px. Both complete gates passed consecutively with
+  no source changes: API 176/176, Web 10/10, proxy/WAF 98/98, 79 routes,
+  Prisma/Compose/audit pass. Public deployment, Internet attack evidence and
+  independent WAF certification remain out of scope. See
+  [M10 WAF report](docs/M10_WAF.md).
+- **M11 — PASS (local rate limiting acceptance).**
+  PostgreSQL-backed sliding-window/token-bucket policies, tenant-protected APIs,
+  API/proxy enforcement, pre-cache blocks, policy/event analytics and an
+  authenticated dashboard are implemented. The fresh disposable PostgreSQL
+  database identity was verified and all 25 migrations applied; real
+  cross-process concurrency/cardinality tests passed. The DNS/worker and
+  origin-health assertions that previously failed passed together on the fresh
+  database and in the complete API suite. Runtime/browser recovery passed:
+  proxy activation reached `ACTIVE v1`, 429 plus standard rate-limit headers
+  were returned, block-before-origin evidence was observed, an actual event
+  appeared in the dashboard, and six responsive widths had no horizontal
+  overflow. Gate #1 and consecutive Gate #2 passed with no source changes:
+  API 185/185, Web 10/10, proxy/WAF/rate-limit 105/105, database integration
+  1/1, typecheck/lint/builds/migrations/Compose/audit. `novaedge_m2_dev` was
+  not contacted or modified. No distributed/global or public enforcement claim
+  is made. See
+  [M11 report](docs/M11_ADVANCED_RATE_LIMITING.md). M9A external ACME
+  verification remains pending and unchanged.
+- **M12 — INCOMPLETE (local HTTP detection acceptance).**
+  PostgreSQL-backed bounded HTTP detection covers floods/bursts, expensive
+  endpoints, slow request bodies, configured User-Agent/header patterns,
+  baseline-gated method deviation and source concentration. Source identity is
+  HMAC-derived; concentration is LOG-only except in emergency mode. Two
+  consecutive full gates passed without source changes: API 197/197, Web 10/10,
+  zero skipped, focused proxy/WAF/rate-limit/DDoS 114/114, typecheck/lint/builds,
+  27 migrations current on both isolated databases, Compose validation and
+  zero-vulnerability audit. Authenticated browser checks covered policy
+  editing, event filtering, emergency mode on/off, viewer write denial and six
+  responsive widths. Policy activation correctly remained PENDING because no
+  eligible verified hostname was available; no browser-observed DDoS policy
+  acknowledgement or ACTIVE state is claimed. Origin concurrency is
+  process-local. No L3/L4 telemetry/filtering, upstream provider, representative
+  customer-traffic validation or production capacity is claimed. M9A external
+  ACME remains pending and unchanged. See
+  [M12 DDoS report](docs/M12_DDOS_PROTECTION.md).
+- **M12.1 — INCOMPLETE (HTTP-layer detection only).** No global L3/L4
+  protection or upstream scrubbing is active; origin concurrency is
+  process-local; representative customer traffic is unvalidated; DDoS policy
+  activation remains PENDING without a verified eligible hostname. These
+  boundaries are unchanged by M13.
+- **M13 — PASS (local Bot Management acceptance).** The Bot Management engine
+  uses bounded request signals and forward-confirmed crawler identity,
+  tenant-scoped policies and persisted redacted events. It enforces
+  M12 → M13 → M11 → M10 → cache → origin and requires matching runtime
+  acknowledgement for activation. Two consecutive identical full gates passed
+  with no code changes between them: each API 210/210, Web 10/10, focused
+  proxy/security 125/125, Bot PostgreSQL integration 1/1, typecheck/lint,
+  production builds (82 routes), Prisma, both 29-migration statuses,
+  development/production Compose and audit (0 vulnerabilities). Authenticated
+  browser workflows and six responsive widths passed; policy activation
+  correctly remained PENDING without an eligible hostname. M12.1 external
+  limits remain; M9A external ACME remains pending; M14 was not started. See
+  [M13 Bot Management report](docs/M13_BOT_MANAGEMENT.md).

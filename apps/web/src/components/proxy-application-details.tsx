@@ -1485,7 +1485,7 @@ export function ProxyApplicationDetails({
 
         <section className="dashboard-card">
           <div className="dashboard-card__heading"><h2>Origins</h2></div>
-          <p className="dashboard-note">Traffic eligibility reflects the acknowledged runtime configuration and current monitoring state. Request-level exclusions are temporary and process-local; this milestone does not persist traffic statistics.</p>
+          <p className="dashboard-note">Traffic eligibility reflects the acknowledged runtime configuration and current monitoring state. Request-level exclusions are temporary and process-local; persisted request analytics are available on the Analytics dashboard.</p>
           {canManage && (
             <form className="dashboard-form" onSubmit={submitOrigin}>
               <label>

@@ -14,6 +14,7 @@ export type AuthContext =
     }
   | {
       readonly kind: "api-key";
+      readonly apiKeyId: string;
       readonly userId: string;
       readonly organizationId: string;
       readonly scopes: readonly string[];

@@ -22,6 +22,11 @@ export class ProxyControlError extends Error {
 
 export { canonicalJson, configurationHash } from "./canonical-json.js";
 
+export interface ProxyControlOptions {
+  readonly resolver?: OriginAddressResolver;
+  readonly localDevelopmentOriginAddresses?: readonly string[];
+}
+
 function secretReferenceIsValid(value: string | null): boolean {
   if (value === null) return true;
   return /^(vault|secret|env):\/\/[A-Za-z0-9._:/-]+$/.test(value);
@@ -31,7 +36,7 @@ export async function generateProxyApplicationConfiguration(
   database: Prisma.TransactionClient,
   organizationId: string,
   proxyApplicationId: string,
-  resolver: OriginAddressResolver = systemOriginAddressResolver,
+  options: ProxyControlOptions = {},
 ): Promise<{ readonly configuration: ProxyConfiguration; readonly canonical: string }> {
   const application = await database.proxyApplication.findFirst({
     where: {
@@ -83,6 +88,34 @@ export async function generateProxyApplicationConfiguration(
       "A proxy application cannot configure more than 50 enabled origins",
     );
   }
+  const wafPolicies = await database.wafPolicy.findMany({
+    where: {
+      organizationId,
+      proxyApplicationId,
+    },
+    include: {
+      customRules: {
+        where: { deletedAt: null, enabled: true },
+        orderBy: [{ priority: "asc" }, { name: "asc" }],
+      },
+    },
+  });
+  const rateLimitPolicies = await database.rateLimitPolicy.findMany({
+    where: { organizationId, proxyApplicationId, enabled: true },
+    orderBy: [{ priority: "asc" }, { id: "asc" }],
+  });
+  const ddosPolicies = await database.ddosProtectionPolicy.findMany({
+    where: { organizationId, proxyApplicationId },
+    orderBy: [{ hostname: "asc" }, { id: "asc" }],
+  });
+  const botPolicies = await database.botManagementPolicy.findMany({
+    where: { organizationId, proxyApplicationId },
+    orderBy: [{ hostname: "asc" }, { id: "asc" }],
+  });
+  const managedRules = await database.wafManagedRule.findMany({
+    where: { enabled: true, deletedAt: null },
+    orderBy: [{ priority: "asc" }, { id: "asc" }],
+  });
   for (const origin of origins) {
     if (!secretReferenceIsValid(origin.secretReference)) {
       throw new ProxyControlError("invalid_secret_reference", "Origin secret reference is invalid");
@@ -92,13 +125,60 @@ export async function generateProxyApplicationConfiguration(
     }
   }
 
+  const localDevelopmentOriginAddresses =
+    options.localDevelopmentOriginAddresses ?? [];
+  const appPolicy = wafPolicies.find((policy) =>
+    policy.hostname === null,
+  );
+  const policyForHostname = (hostname: string) =>
+    wafPolicies.find((policy) => policy.hostname === hostname) ?? appPolicy;
+  const runtimeRulesForPolicy = (policy: typeof appPolicy) => {
+    if (!policy) return [];
+    const rules: Array<{
+      readonly id: string;
+      readonly version: number;
+      readonly category: "SQLI" | "XSS" | "PATH_TRAVERSAL" | "COMMAND_INJECTION" | "LFI" | "RFI" | "MALICIOUS_HEADER" | "PROTOCOL_ANOMALY" | "SUSPICIOUS_METHOD" | "MALFORMED_ENCODING";
+      readonly action: "BLOCK" | "ALLOW" | "LOG";
+      readonly priority: number;
+      readonly literals: readonly string[];
+    }> = [];
+    for (const rule of managedRules) {
+      if (rule.action === "CHALLENGE") continue;
+      if (
+        (policy.managedSensitivity === "LOW" && rule.priority > 120) ||
+        (policy.managedSensitivity === "STANDARD" && rule.priority > 150)
+      ) continue;
+      rules.push({
+        id: rule.id,
+        version: rule.version,
+        category: rule.category,
+        action: rule.action as "BLOCK" | "ALLOW" | "LOG",
+        priority: rule.priority,
+        literals: rule.literals,
+      });
+    }
+    for (const rule of policy.customRules) {
+      if (rule.action === "CHALLENGE") continue;
+      rules.push({
+        id: rule.id,
+        version: rule.version,
+        category: rule.category,
+        action: rule.action as "BLOCK" | "ALLOW" | "LOG",
+        priority: rule.priority,
+        literals: [rule.literal],
+      });
+    }
+    return rules;
+  };
   let configuration: ProxyConfiguration;
   try {
     configuration = parseProxyConfiguration({
-      mode: "production",
+      mode: localDevelopmentOriginAddresses.length > 0
+        ? "local-development"
+        : "production",
       listen: { host: "127.0.0.1", port: 3080 },
       allowNonLoopbackBind: false,
-      allowedLocalOriginAddresses: [],
+      allowedLocalOriginAddresses: localDevelopmentOriginAddresses,
       maxRequestBodyBytes: 1 * 1024 * 1024,
       maxHeaderSizeBytes: 16 * 1024,
       maxConcurrentRequests: 100,
@@ -108,6 +188,89 @@ export async function generateProxyApplicationConfiguration(
         organizationId: application.organizationId,
         hostname: hostname.hostname,
         enabled: true,
+        waf: (() => {
+          const policy = policyForHostname(hostname.hostname);
+          return {
+            enabled: policy?.enabled ?? false,
+            maxInspectionBodyBytes: policy?.maxInspectionBodyBytes ?? 65_536,
+            rules: runtimeRulesForPolicy(policy),
+          };
+        })(),
+        rateLimits: rateLimitPolicies
+          .filter((policy) => policy.hostname === null || policy.hostname === hostname.hostname)
+          .map((policy) => ({
+            id: policy.id,
+            organizationId: policy.organizationId,
+            proxyApplicationId: policy.proxyApplicationId!,
+            hostname: policy.hostname,
+            endpointPattern: policy.endpointPattern,
+            methods: policy.methods,
+            scopeTypes: policy.scopeTypes,
+            algorithm: policy.algorithm,
+            action: policy.action,
+            priority: policy.priority,
+            version: policy.version,
+            requestLimit: policy.requestLimit,
+            windowMs: policy.windowMs,
+            bucketCapacity: policy.bucketCapacity,
+            refillPerSecond: policy.refillPerSecond === null ? null : Number(policy.refillPerSecond),
+          })),
+        ...(() => {
+          const policy = ddosPolicies.find((item) => item.hostname === hostname.hostname);
+          if (!policy) return {};
+          return {
+            ddosProtection: {
+              id: policy.id,
+              organizationId: policy.organizationId,
+              proxyApplicationId: policy.proxyApplicationId,
+              hostname: policy.hostname,
+              enabled: policy.enabled,
+              emergencyMode: policy.emergencyMode,
+              sensitivity: policy.sensitivity,
+              windowMs: policy.windowMs,
+              requestThreshold: policy.requestThreshold,
+              expensiveRequestThreshold: policy.expensiveRequestThreshold,
+              expensiveEndpointPrefixes: policy.expensiveEndpointPrefixes,
+              baselineMultiplier: Number(policy.baselineMultiplier),
+              baselineLearningWindows: policy.baselineLearningWindows,
+              baselineMinimumRequests: policy.baselineMinimumRequests,
+              methodDeviationPercent: policy.methodDeviationPercent,
+              sourceConcentrationPercent: policy.sourceConcentrationPercent,
+              sourceConcentrationDeviationPercent:
+                policy.sourceConcentrationDeviationPercent,
+              sourceConcentrationMinimumRequests:
+                policy.sourceConcentrationMinimumRequests,
+              slowRequestTimeoutMs: policy.slowRequestTimeoutMs,
+              suspiciousUserAgentPatterns:
+                policy.suspiciousUserAgentPatterns,
+              suspiciousHeaderNames: policy.suspiciousHeaderNames,
+              mitigationAction: policy.mitigationAction,
+              mitigationDurationSeconds: policy.mitigationDurationSeconds,
+              maxInflightOriginRequests: policy.maxInflightOriginRequests,
+              version: policy.version,
+            },
+          };
+        })(),
+        ...(() => {
+          const policy = botPolicies.find((item) => item.hostname === hostname.hostname) ??
+            botPolicies.find((item) => item.hostname === null);
+          if (!policy) return {};
+          return {
+            botManagement: {
+              id: policy.id,
+              organizationId: policy.organizationId,
+              proxyApplicationId: policy.proxyApplicationId,
+              hostname: policy.hostname,
+              enabled: policy.enabled,
+              defaultAction: policy.defaultAction,
+              rules: policy.rules,
+              frequencyLimit: policy.frequencyLimit,
+              burstIntervalMs: policy.burstIntervalMs,
+              mitigationSeconds: policy.mitigationSeconds,
+              version: policy.version,
+            },
+          };
+        })(),
         routing: {
           loadBalancingPolicy: application.loadBalancingPolicy,
           healthAwareRouting: application.healthAwareRouting,
@@ -150,7 +313,12 @@ export async function generateProxyApplicationConfiguration(
   for (const route of configuration.routes) {
     for (const origin of getProxyRouteOrigins(route)) {
       try {
-        await validateResolvedOriginAddresses(configuration, route, resolver, origin);
+        await validateResolvedOriginAddresses(
+          configuration,
+          route,
+          options.resolver ?? systemOriginAddressResolver,
+          origin,
+        );
       } catch (error) {
         const message = error instanceof ProxyConfigurationError
           ? error.message
@@ -177,6 +345,7 @@ export async function createProxyConfigurationVersion(
   organizationId: string,
   proxyApplicationId: string,
   createdById: string,
+  options: ProxyControlOptions = {},
 ): Promise<CreatedProxyConfigurationVersion> {
   await database.$queryRaw`
     SELECT "id"
@@ -196,6 +365,7 @@ export async function createProxyConfigurationVersion(
     database,
     organizationId,
     proxyApplicationId,
+    options,
   );
   const snapshotHash = configurationHash(generated.configuration);
 

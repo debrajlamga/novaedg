@@ -11,7 +11,9 @@ import {
   parseProxyConfiguration,
   parseProxyRuntimeConfiguration,
   type ProxyConfiguration,
+  type ProxyTlsCertificateMetadata,
 } from "./proxy-config.js";
+import { dispatchTlsLifecycleNotification } from "./m9-notifications.js";
 import {
   parseProxyCachePurgeAcknowledgementBatch,
   createProxyRuntimeManifest,
@@ -56,7 +58,92 @@ function defaultRuntimeConfiguration(): ProxyConfiguration {
 function snapshotGlobalConfiguration(
   configuration: ProxyConfiguration,
 ): string {
-  return canonicalJson({ ...configuration, routes: [] });
+  return canonicalJson({ ...configuration, routes: [], tlsCertificates: [] });
+}
+
+async function loadActiveTlsCertificates(
+  transaction: Prisma.TransactionClient,
+  applications: readonly ProxyRuntimeApplicationSnapshot[],
+): Promise<readonly ProxyTlsCertificateMetadata[]> {
+  if (applications.length === 0) return [];
+  const now = new Date();
+  const routeLookup = new Map<string, { readonly organizationId: string; readonly applicationId: string }>();
+  const organizationIds = new Set<string>();
+  for (const application of applications) {
+    organizationIds.add(application.organizationId);
+    const eligible = new Set(application.routingState?.eligibleHostnames ?? []);
+    for (const route of application.configuration.routes) {
+      if (eligible.has(route.hostname)) {
+        routeLookup.set(route.hostname, {
+          organizationId: application.organizationId,
+          applicationId: application.applicationId,
+        });
+      }
+    }
+  }
+  if (routeLookup.size === 0) return [];
+
+  const certificates = await transaction.tlsCertificate.findMany({
+    where: {
+      organizationId: { in: [...organizationIds] },
+      deletedAt: null,
+      revokedAt: null,
+      status: { in: ["ISSUED", "ACTIVE", "REPLACEMENT_PENDING"] },
+      activationStatus: { not: "FAILED" },
+      notAfter: { gt: now },
+      notBefore: { lte: now },
+      fingerprintSha256: { not: null },
+      certificatePemCiphertext: { not: null },
+      privateKeyCiphertext: { not: null },
+    },
+    include: {
+      hostnames: { select: { hostname: true, verificationStatus: true } },
+    },
+    orderBy: [{ createdAt: "desc" }],
+  });
+
+  const claimedHostnames = new Set<string>();
+  const selected: ProxyTlsCertificateMetadata[] = [];
+  for (const certificate of certificates) {
+    if (
+      !certificate.fingerprintSha256 ||
+      !certificate.notBefore ||
+      !certificate.notAfter ||
+      certificate.hostnames.length === 0
+    ) {
+      continue;
+    }
+    const hostnames = certificate.hostnames.map((entry) => entry.hostname.toLowerCase());
+    const allHostnamesEligible = certificate.hostnames.every((entry) => {
+      if (entry.verificationStatus !== "VERIFIED") return false;
+      const routeOwner = routeLookup.get(entry.hostname.toLowerCase());
+      if (!routeOwner || routeOwner.organizationId !== certificate.organizationId) {
+        return false;
+      }
+      if (certificate.proxyApplicationId && routeOwner.applicationId !== certificate.proxyApplicationId) {
+        return false;
+      }
+      return true;
+    });
+    if (!allHostnamesEligible) continue;
+    if (hostnames.some((hostname) => claimedHostnames.has(hostname))) {
+      continue;
+    }
+    for (const hostname of hostnames) claimedHostnames.add(hostname);
+    selected.push({
+      certificateId: certificate.id,
+      organizationId: certificate.organizationId,
+      primaryHostname: certificate.primaryHostname.toLowerCase(),
+      hostnames,
+      fingerprintSha256: certificate.fingerprintSha256,
+      notBefore: certificate.notBefore.toISOString(),
+      notAfter: certificate.notAfter.toISOString(),
+      keyVersion: certificate.keyVersion,
+    });
+  }
+  return selected.sort((left, right) =>
+    left.certificateId.localeCompare(right.certificateId),
+  );
 }
 
 async function loadActiveSnapshots(
@@ -187,6 +274,7 @@ async function loadActiveSnapshots(
 
 function aggregateConfiguration(
   applications: readonly ProxyRuntimeApplicationSnapshot[],
+  tlsCertificates: readonly ProxyTlsCertificateMetadata[] = [],
 ): ProxyConfiguration {
   const base = applications[0]?.configuration ?? defaultRuntimeConfiguration();
   const baseGlobal = snapshotGlobalConfiguration(base);
@@ -198,7 +286,11 @@ function aggregateConfiguration(
   const routes = applications
     .flatMap((application) => application.configuration.routes)
     .sort((left, right) => left.hostname.localeCompare(right.hostname));
-  return parseProxyRuntimeConfiguration({ ...base, routes });
+  return parseProxyRuntimeConfiguration({
+    ...base,
+    routes,
+    tlsCertificates,
+  });
 }
 
 function runtimeHasDesiredManifest(
@@ -446,6 +538,232 @@ async function updatePerApplicationState(
   }
 }
 
+interface ActivationFailureNotification {
+  readonly organizationId: string;
+  readonly certificateId: string;
+  readonly primaryHostname: string;
+  readonly status: string;
+  readonly failureCode: string;
+  readonly fingerprintSha256: string | null;
+  readonly notAfter: Date | null;
+}
+
+async function updateTlsCertificateStates(
+  transaction: Prisma.TransactionClient,
+  desiredCertificates: readonly ProxyTlsCertificateMetadata[],
+  acknowledgement: ProxyRuntimeAcknowledgement | null,
+  generation: number,
+  manifestHash: string,
+  globalStatus: "SYNCHRONIZED" | "PENDING" | "SYNCHRONIZING" | "FAILED" | "RETRY_SCHEDULED" | "RUNTIME_UNAVAILABLE",
+  errorCode: string | null,
+): Promise<readonly ActivationFailureNotification[]> {
+  const now = new Date();
+  await transaction.tlsCertificate.updateMany({
+    where: {
+      deletedAt: null,
+      revokedAt: null,
+      status: { in: ["ISSUED", "ACTIVE"] },
+      notAfter: { lte: now },
+    },
+    data: {
+      status: "EXPIRED",
+      activationStatus: "FAILED",
+      failureCode: "certificate_expired",
+      failureMessageRedacted: "Certificate validity period has expired",
+    },
+  });
+
+  const notifications: ActivationFailureNotification[] = [];
+  const runtimeActiveById = new Map(
+    (acknowledgement?.tlsCertificates ?? []).map((entry) => [
+      entry.certificateId,
+      entry,
+    ] as const),
+  );
+  const desiredById = new Map(
+    desiredCertificates.map((entry) => [entry.certificateId, entry] as const),
+  );
+
+  if (globalStatus === "SYNCHRONIZED" && acknowledgement) {
+    for (const desired of desiredCertificates) {
+      const ackEntry = runtimeActiveById.get(desired.certificateId);
+      if (
+        !ackEntry ||
+        ackEntry.organizationId !== desired.organizationId ||
+        ackEntry.fingerprintSha256 !== desired.fingerprintSha256 ||
+        ackEntry.status !== "ACTIVE"
+      ) {
+        continue;
+      }
+      const existing = await transaction.tlsCertificate.findUnique({
+        where: { id: desired.certificateId },
+        select: {
+          id: true,
+          organizationId: true,
+          status: true,
+          activationStatus: true,
+          activeRuntimeHash: true,
+        },
+      });
+      if (!existing || existing.organizationId !== desired.organizationId) continue;
+      const alreadyActiveAtHash =
+        existing.status === "ACTIVE" &&
+        existing.activationStatus === "ACTIVE" &&
+        existing.activeRuntimeHash === manifestHash;
+      await transaction.tlsCertificate.update({
+        where: { id: desired.certificateId },
+        data: {
+          status: "ACTIVE",
+          activationStatus: "ACTIVE",
+          activeConfigurationVersion: generation,
+          activeRuntimeHash: manifestHash,
+          failureCode: null,
+          failureMessageRedacted: null,
+        },
+      });
+      if (!alreadyActiveAtHash) {
+        await transaction.tlsCertificateHistory.create({
+          data: {
+            organizationId: desired.organizationId,
+            certificateId: desired.certificateId,
+            action: "runtime_activated",
+            status: "ACTIVE",
+            requestId: `proxy-sync:${generation}`,
+            fingerprintSha256: desired.fingerprintSha256,
+            metadata: {
+              generation,
+              runtimeHash: manifestHash,
+            },
+          },
+        });
+      }
+    }
+
+    const activeIds = new Set(
+      desiredCertificates
+        .filter((desired) => {
+          const ackEntry = runtimeActiveById.get(desired.certificateId);
+          return (
+            ackEntry !== undefined &&
+            ackEntry.organizationId === desired.organizationId &&
+            ackEntry.fingerprintSha256 === desired.fingerprintSha256
+          );
+        })
+        .map((desired) => desired.certificateId),
+    );
+    const previouslyActive = await transaction.tlsCertificate.findMany({
+      where: {
+        deletedAt: null,
+        activationStatus: { in: ["ACTIVE", "SYNCHRONIZING"] },
+        ...(activeIds.size > 0 ? { id: { notIn: [...activeIds] } } : {}),
+      },
+      select: {
+        id: true,
+        organizationId: true,
+        status: true,
+        fingerprintSha256: true,
+      },
+    });
+    for (const previous of previouslyActive) {
+      await transaction.tlsCertificate.update({
+        where: { id: previous.id },
+        data: {
+          activationStatus: "ROLLED_BACK",
+          ...(previous.status === "ACTIVE" ? { status: "ISSUED" } : {}),
+        },
+      });
+      await transaction.tlsCertificateHistory.create({
+        data: {
+          organizationId: previous.organizationId,
+          certificateId: previous.id,
+          action: "runtime_superseded",
+          status: "ROLLED_BACK",
+          requestId: `proxy-sync:${generation}`,
+          fingerprintSha256: previous.fingerprintSha256,
+          metadata: { generation },
+        },
+      });
+    }
+    return notifications;
+  }
+
+  for (const desired of desiredCertificates) {
+    const existing = await transaction.tlsCertificate.findUnique({
+      where: { id: desired.certificateId },
+      select: {
+        id: true,
+        organizationId: true,
+        primaryHostname: true,
+        status: true,
+        activationStatus: true,
+        fingerprintSha256: true,
+        notAfter: true,
+      },
+    });
+    if (!existing || existing.organizationId !== desired.organizationId) continue;
+    const ackEntry = runtimeActiveById.get(desired.certificateId);
+    const stillActiveInRuntime =
+      ackEntry !== undefined &&
+      ackEntry.organizationId === desired.organizationId &&
+      ackEntry.fingerprintSha256 === desired.fingerprintSha256;
+    if (stillActiveInRuntime) continue;
+
+    if (globalStatus === "FAILED") {
+      const nextError = errorCode ?? "runtime_activation_failed";
+      const newlyFailed = existing.activationStatus !== "FAILED";
+      await transaction.tlsCertificate.update({
+        where: { id: existing.id },
+        data: {
+          activationStatus: "FAILED",
+          failureCode: nextError,
+          failureMessageRedacted:
+            "Proxy runtime did not activate the certificate; currently active certificates remain unchanged",
+        },
+      });
+      if (newlyFailed) {
+        await transaction.tlsCertificateHistory.create({
+          data: {
+            organizationId: existing.organizationId,
+            certificateId: existing.id,
+            action: "runtime_activation_failed",
+            status: "FAILED",
+            requestId: `proxy-sync:${generation}`,
+            fingerprintSha256: existing.fingerprintSha256,
+            errorCode: nextError,
+            metadata: { generation },
+          },
+        });
+        notifications.push({
+          organizationId: existing.organizationId,
+          certificateId: existing.id,
+          primaryHostname: existing.primaryHostname,
+          status: existing.status,
+          failureCode: nextError,
+          fingerprintSha256: existing.fingerprintSha256,
+          notAfter: existing.notAfter,
+        });
+      }
+    } else if (
+      globalStatus === "SYNCHRONIZING" &&
+      existing.activationStatus !== "SYNCHRONIZING"
+    ) {
+      await transaction.tlsCertificate.update({
+        where: { id: existing.id },
+        data: {
+          activationStatus: "SYNCHRONIZING",
+        },
+      });
+    }
+  }
+
+  // Ensure stale or missing runtime acknowledgement never leaves untracked certs falsely ACTIVE
+  if (acknowledgement === null) {
+    // Do not change status to ACTIVE; preserve existing database state until fresh runtime heartbeat returns.
+    void desiredById;
+  }
+  return notifications;
+}
+
 async function runSweep(
   server: FastifyInstance,
   directory: string,
@@ -487,6 +805,9 @@ async function runSweep(
       errorType: error instanceof Error ? error.name : "UnknownError",
     });
   }
+
+  const pendingNotifications: ActivationFailureNotification[] = [];
+  let generationForNotification = 0;
 
   await server.prisma.$transaction(async (transaction) => {
     const locks = await transaction.$queryRaw<readonly { locked: boolean }[]>`
@@ -634,10 +955,12 @@ async function runSweep(
       update: {},
     });
     let applications: readonly ProxyRuntimeApplicationSnapshot[];
+    let tlsCertificates: readonly ProxyTlsCertificateMetadata[];
     let configuration: ProxyConfiguration;
     try {
       applications = await loadActiveSnapshots(transaction);
-      configuration = aggregateConfiguration(applications);
+      tlsCertificates = await loadActiveTlsCertificates(transaction, applications);
+      configuration = aggregateConfiguration(applications, tlsCertificates);
     } catch (error) {
       const errorCode = error instanceof Error &&
           /^[a-z0-9_]{1,80}$/.test(error.message)
@@ -697,6 +1020,37 @@ async function runSweep(
       return;
     }
 
+    for (const application of applications) {
+      const eligibleHostnames = application.routingState?.eligibleHostnames ?? [];
+      await transaction.ddosProtectionPolicy.updateMany({
+        where: {
+          organizationId: application.organizationId,
+          proxyApplicationId: application.applicationId,
+          hostname: { notIn: [...eligibleHostnames] },
+          status: "ACTIVE",
+        },
+        data: {
+          status: "FAILED",
+          failureCode: "hostname_ineligible",
+        },
+      });
+      await transaction.botManagementPolicy.updateMany({
+        where: {
+          organizationId: application.organizationId,
+          proxyApplicationId: application.applicationId,
+          status: "ACTIVE",
+          OR: [
+            { hostname: { notIn: [...eligibleHostnames] } },
+            ...(eligibleHostnames.length === 0 ? [{ hostname: null }] : []),
+          ],
+        },
+        data: {
+          status: "FAILED",
+          failureCode: "hostname_ineligible",
+        },
+      });
+    }
+
     await ensureSynchronizationRows(transaction, applications);
     const manifestHash = proxyRuntimeManifestHash(applications, configuration);
     const generation = state.desiredManifestHash === manifestHash
@@ -715,6 +1069,84 @@ async function runSweep(
     );
 
     if (acknowledged) {
+      await transaction.wafPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+        },
+        data: {
+          status: "ACTIVE",
+          runtimeHash: manifestHash,
+          runtimeGeneration: generation,
+          activatedAt: new Date(),
+          failureCode: null,
+        },
+      });
+      await transaction.$executeRaw`
+        UPDATE "RateLimitPolicy"
+        SET "activationStatus" = 'ACTIVE',
+            "activeVersion" = "version",
+            "activationError" = NULL
+        WHERE "organizationId" = ANY(${applications.map((application) => application.organizationId)}::uuid[])
+          AND "proxyApplicationId" = ANY(${applications.map((application) => application.applicationId)}::uuid[])
+      `;
+      for (const application of applications) {
+        const runtimeApplication = acknowledgement?.applications.find(
+          (item) =>
+            item.applicationId === application.applicationId &&
+            item.versionId === application.versionId &&
+            item.version === application.version &&
+            item.hash === application.hash,
+        );
+        if (!runtimeApplication) continue;
+        const eligibleHostnames = application.routingState?.eligibleHostnames ?? [];
+        if (eligibleHostnames.length === 0) continue;
+        const policies = await transaction.ddosProtectionPolicy.findMany({
+          where: {
+            organizationId: application.organizationId,
+            proxyApplicationId: application.applicationId,
+            desiredHash: application.hash,
+            hostname: { in: [...eligibleHostnames] },
+          },
+          select: { id: true, enabled: true },
+        });
+        for (const policy of policies) {
+          await transaction.ddosProtectionPolicy.update({
+            where: { id: policy.id },
+            data: {
+              status: policy.enabled ? "ACTIVE" : "DISABLED",
+              runtimeHash: application.hash,
+              runtimeGeneration: generation,
+              activatedAt: new Date(),
+              failureCode: null,
+            },
+          });
+        }
+        const botPolicies = await transaction.botManagementPolicy.findMany({
+          where: {
+            organizationId: application.organizationId,
+            proxyApplicationId: application.applicationId,
+            desiredHash: application.hash,
+            OR: [
+              { hostname: null },
+              { hostname: { in: [...eligibleHostnames] } },
+            ],
+          },
+          select: { id: true, enabled: true },
+        });
+        for (const policy of botPolicies) {
+          await transaction.botManagementPolicy.update({
+            where: { id: policy.id },
+            data: {
+              status: policy.enabled ? "ACTIVE" : "DISABLED",
+              runtimeHash: application.hash,
+              runtimeGeneration: generation,
+              activatedAt: new Date(),
+              failureCode: null,
+            },
+          });
+        }
+      }
       await updatePerApplicationState(
         transaction,
         acknowledgement,
@@ -726,6 +1158,15 @@ async function runSweep(
         null,
         null,
       );
+      await updateTlsCertificateStates(
+        transaction,
+        tlsCertificates,
+        acknowledgement,
+        generation,
+        manifestHash,
+        "SYNCHRONIZED",
+        null,
+      );
       return;
     }
 
@@ -735,6 +1176,51 @@ async function runSweep(
       acknowledgement.observedGeneration === generation &&
       acknowledgement.observedHash === manifestHash
     ) {
+      await transaction.wafPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
+      await transaction.ddosProtectionPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
+      await transaction.botManagementPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
+      await transaction.rateLimitPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+        },
+        data: {
+          activationStatus: "FAILED",
+          activationError: acknowledgement.errorCode.slice(0, 300),
+          activeVersion: null,
+        },
+      });
       await updatePerApplicationState(
         transaction,
         acknowledgement,
@@ -745,6 +1231,18 @@ async function runSweep(
         null,
         null,
         null,
+      );
+      generationForNotification = generation;
+      pendingNotifications.push(
+        ...(await updateTlsCertificateStates(
+          transaction,
+          tlsCertificates,
+          acknowledgement,
+          generation,
+          manifestHash,
+          "FAILED",
+          acknowledgement.errorCode,
+        )),
       );
       return;
     }
@@ -763,6 +1261,15 @@ async function runSweep(
         state.nextRetryAt,
         null,
       );
+      await updateTlsCertificateStates(
+        transaction,
+        tlsCertificates,
+        acknowledgement,
+        generation,
+        manifestHash,
+        nextStatus,
+        acknowledgement?.errorCode ?? null,
+      );
       return;
     }
     if (!changed && state.attemptCount >= maxRetries) {
@@ -776,6 +1283,18 @@ async function runSweep(
         null,
         null,
         null,
+      );
+      generationForNotification = generation;
+      pendingNotifications.push(
+        ...(await updateTlsCertificateStates(
+          transaction,
+          tlsCertificates,
+          acknowledgement,
+          generation,
+          manifestHash,
+          "FAILED",
+          acknowledgement?.errorCode ?? "synchronization_retries_exhausted",
+        )),
       );
       return;
     }
@@ -799,6 +1318,15 @@ async function runSweep(
         retryAt,
         attemptNumber,
       );
+      await updateTlsCertificateStates(
+        transaction,
+        tlsCertificates,
+        acknowledgement,
+        generation,
+        manifestHash,
+        "RUNTIME_UNAVAILABLE",
+        errorCode,
+      );
       log("error", "Proxy runtime manifest could not be published", {
         errorType: error instanceof Error ? error.name : "UnknownError",
       });
@@ -816,7 +1344,33 @@ async function runSweep(
       retryAt,
       attemptNumber,
     );
+    await updateTlsCertificateStates(
+      transaction,
+      tlsCertificates,
+      acknowledgement,
+      generation,
+      manifestHash,
+      "SYNCHRONIZING",
+      null,
+    );
   });
+
+  for (const notification of pendingNotifications) {
+    await dispatchTlsLifecycleNotification(server, {
+      organizationId: notification.organizationId,
+      certificateId: notification.certificateId,
+      primaryHostname: notification.primaryHostname,
+      event: "certificate_activation_failed",
+      status: notification.status,
+      activationStatus: "FAILED",
+      failureCode: notification.failureCode,
+      failureMessageRedacted:
+        "Proxy runtime did not activate the certificate; currently active certificates remain unchanged",
+      fingerprintSha256: notification.fingerprintSha256,
+      notAfter: notification.notAfter,
+      requestId: `proxy-sync:${generationForNotification}`,
+    });
+  }
 }
 
 export function startProxySynchronizationWorker(

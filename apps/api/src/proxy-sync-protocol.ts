@@ -50,6 +50,14 @@ export interface ProxyRuntimeManifest {
   readonly configuration: ProxyConfiguration;
 }
 
+export interface ProxyRuntimeTlsCertificate {
+  readonly certificateId: string;
+  readonly organizationId: string;
+  readonly primaryHostname: string;
+  readonly fingerprintSha256: string;
+  readonly status: "ACTIVE";
+}
+
 export interface ProxyRuntimeAcknowledgement {
   readonly schemaVersion: 1;
   readonly observedGeneration: number | null;
@@ -57,6 +65,7 @@ export interface ProxyRuntimeAcknowledgement {
   readonly activeGeneration: number;
   readonly activeHash: string | null;
   readonly applications: readonly ProxyRuntimeApplication[];
+  readonly tlsCertificates?: readonly ProxyRuntimeTlsCertificate[] | undefined;
   readonly cacheMetrics?: readonly ProxyRuntimeCacheMetrics[] | undefined;
   readonly errorCode: string | null;
   readonly updatedAt: string;
@@ -143,6 +152,13 @@ const acknowledgementSchema = z.object({
   activeGeneration: z.number().int().nonnegative(),
   activeHash: z.string().regex(/^[a-f0-9]{64}$/).nullable(),
   applications: z.array(applicationMetadataSchema).max(1_000),
+  tlsCertificates: z.array(z.object({
+    certificateId: z.string().uuid(),
+    organizationId: z.string().uuid(),
+    primaryHostname: z.string().min(1).max(253),
+    fingerprintSha256: z.string().regex(/^[a-f0-9]{64}$/),
+    status: z.literal("ACTIVE"),
+  }).strict()).max(1_000).optional(),
   cacheMetrics: z.array(z.object({
     organizationId: z.string().uuid(),
     applicationId: z.string().uuid(),
@@ -436,11 +452,28 @@ export function parseProxyRuntimeManifest(input: unknown): ProxyRuntimeManifest 
   if (
     canonicalJson(routes) !== canonicalJson(configuration.routes) ||
     orderedApplications.some((application) =>
-      canonicalJson({ ...application.configuration, routes: [] }) !==
-      canonicalJson({ ...configuration, routes: [] }),
+      canonicalJson({ ...application.configuration, routes: [], tlsCertificates: [] }) !==
+      canonicalJson({ ...configuration, routes: [], tlsCertificates: [] }),
     )
   ) {
     throw new Error("Runtime manifest configuration does not match its applications");
+  }
+  const routeOrganizationsByHostname = new Map<string, string>();
+  for (const application of orderedApplications) {
+    for (const route of application.configuration.routes) {
+      routeOrganizationsByHostname.set(
+        route.hostname,
+        route.organizationId ?? application.organizationId,
+      );
+    }
+  }
+  for (const certificate of configuration.tlsCertificates) {
+    for (const hostname of certificate.hostnames) {
+      const routeOrgId = routeOrganizationsByHostname.get(hostname);
+      if (routeOrgId !== certificate.organizationId) {
+        throw new Error("Runtime TLS certificate does not belong to an active tenant route");
+      }
+    }
   }
   const computedHash = proxyRuntimeManifestHash(
     orderedApplications,

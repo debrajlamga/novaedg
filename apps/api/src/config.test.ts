@@ -34,6 +34,15 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     tlsEnabled: false,
     tlsMode: "disabled",
     tlsCertificateEmail: null,
+    acmeDirectoryUrl: null,
+    acmeStagingDirectoryUrl: null,
+    tlsEncryptionKeyProvider: null,
+    smtpHost: null,
+    smtpPort: null,
+    smtpSecure: false,
+    smtpUser: null,
+    smtpPass: null,
+    smtpFrom: null,
     githubRepository: null,
     githubDeploymentEnabled: false,
     productionDatabaseEnabled: false,
@@ -53,6 +62,7 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     workerPollInterval: 30_000,
     workerMaxRetries: 8,
     proxySyncDirectory: null,
+    proxyLocalDevelopmentOriginAddresses: [],
     logLevel: "info",
     databaseUrl,
     jwtSecret,
@@ -107,6 +117,15 @@ test("readConfig accepts configured values and explicit production origins", () 
       tlsEnabled: false,
       tlsMode: "disabled",
       tlsCertificateEmail: null,
+      acmeDirectoryUrl: null,
+      acmeStagingDirectoryUrl: null,
+      tlsEncryptionKeyProvider: null,
+      smtpHost: null,
+      smtpPort: null,
+      smtpSecure: false,
+      smtpUser: null,
+      smtpPass: null,
+      smtpFrom: null,
       githubRepository: null,
       githubDeploymentEnabled: false,
       productionDatabaseEnabled: false,
@@ -126,6 +145,7 @@ test("readConfig accepts configured values and explicit production origins", () 
       workerPollInterval: 30_000,
       workerMaxRetries: 8,
       proxySyncDirectory: null,
+      proxyLocalDevelopmentOriginAddresses: [],
       logLevel: "info",
       databaseUrl,
       jwtSecret,
@@ -151,6 +171,42 @@ test("proxy synchronization directory must be an absolute shared path", () => {
     () => readConfig({ ...baseEnvironment, PROXY_SYNC_DIR: "relative/proxy-sync" }),
     /PROXY_SYNC_DIR/,
   );
+});
+
+test("local proxy origins require explicit exact IP allowlist and are unavailable in production", () => {
+  assert.deepEqual(
+    readConfig({
+      ...baseEnvironment,
+      PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: "127.0.0.1,::1",
+    }).proxyLocalDevelopmentOriginAddresses,
+    ["127.0.0.1", "::1"],
+  );
+  assert.throws(
+    () => readConfig({
+      ...baseEnvironment,
+      NODE_ENV: "production",
+      DEPLOYMENT_ENVIRONMENT: "production",
+      WEB_URL: "https://console.example.com",
+      API_PUBLIC_URL: "https://api.example.com",
+      CORS_ORIGINS: "https://console.example.com",
+      PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: "127.0.0.1",
+    }),
+    /disabled in production/,
+  );
+  for (const value of [
+    "localhost",
+    "127.0.0.1,127.0.0.1",
+    "127.0.0.0/8",
+    "192.168.1.1",
+  ]) {
+    assert.throws(
+      () => readConfig({
+        ...baseEnvironment,
+        PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: value,
+      }),
+      /must contain unique IP addresses/,
+    );
+  }
 });
 
 test("readConfig rejects hostnames and invalid timeouts for DNS resolvers", () => {

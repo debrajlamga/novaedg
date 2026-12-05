@@ -1,6 +1,10 @@
 import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
 import { z } from "zod";
+import {
+  createTlsEncryptionKeyProvider,
+  type TlsEncryptionKeyProvider,
+} from "./m9-tls.js";
 
 const environmentSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
@@ -24,6 +28,17 @@ const environmentSchema = z.object({
   TLS_ENABLED: z.enum(["true","false"]).default("false"),
   TLS_MODE: z.enum(["disabled","acme","manual","provider"]).default("disabled"),
   TLS_CERTIFICATE_EMAIL: z.string().trim().optional(),
+  ACME_DIRECTORY_URL: z.url().optional(),
+  ACME_STAGING_DIRECTORY_URL: z.url().optional(),
+  CERTIFICATE_MASTER_KEY: z.string().trim().optional(),
+  CERTIFICATE_KEYRING_JSON: z.string().trim().optional(),
+  CERTIFICATE_ACTIVE_KEY_VERSION: z.coerce.number().int().positive().default(1),
+  SMTP_HOST: z.string().trim().optional(),
+  SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+  SMTP_SECURE: z.enum(["true", "false"]).default("false"),
+  SMTP_USER: z.string().trim().optional(),
+  SMTP_PASS: z.string().optional(),
+  SMTP_FROM: z.string().trim().email().optional(),
   GITHUB_REPOSITORY: z.string().trim().optional(),
   GITHUB_DEPLOYMENT_ENABLED: z.enum(["true","false"]).default("false"),
   PRODUCTION_DATABASE_ENABLED: z.enum(["true","false"]).default("false"),
@@ -52,6 +67,7 @@ const environmentSchema = z.object({
       .refine(isAbsolute, "PROXY_SYNC_DIR must be an absolute path")
       .optional(),
   ),
+  PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: z.string().optional(),
   LOG_LEVEL: z.enum(["fatal","error","warn","info","debug","trace"]).default("info"),
   DATABASE_URL: z
     .url()
@@ -110,6 +126,7 @@ export interface AppConfig {
   readonly workerPollInterval: number;
   readonly workerMaxRetries: number;
   readonly proxySyncDirectory: string | null;
+  readonly proxyLocalDevelopmentOriginAddresses: readonly string[];
   readonly logLevel: "fatal"|"error"|"warn"|"info"|"debug"|"trace";
   readonly databaseUrl: string;
   readonly jwtSecret: string;
@@ -121,6 +138,15 @@ export interface AppConfig {
   readonly domainVerificationTimeoutMs: number;
   readonly domainMonitorIntervalMs: number;
   readonly dnssecMasterKey: string | null;
+  readonly acmeDirectoryUrl: string | null;
+  readonly acmeStagingDirectoryUrl: string | null;
+  readonly tlsEncryptionKeyProvider: TlsEncryptionKeyProvider | null;
+  readonly smtpHost: string | null;
+  readonly smtpPort: number | null;
+  readonly smtpSecure: boolean;
+  readonly smtpUser: string | null;
+  readonly smtpPass: string | null;
+  readonly smtpFrom: string | null;
 }
 
 export function readConfig(
@@ -330,11 +356,47 @@ export function readConfig(
   ) {
     throw new Error("Authoritative nameserver IP addresses are invalid");
   }
+  const proxyLocalDevelopmentOriginAddresses = (
+    parsed.data.PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES ?? ""
+  )
+    .split(",")
+    .map((address) => address.trim())
+    .filter(Boolean);
+  const isLoopbackAddress = (address: string): boolean =>
+    address === "::1" ||
+    (isIP(address) === 4 && address.startsWith("127."));
+  if (
+    (nodeEnv === "production" &&
+      proxyLocalDevelopmentOriginAddresses.length > 0) ||
+    proxyLocalDevelopmentOriginAddresses.some(
+      (address) => !isLoopbackAddress(address),
+    ) ||
+    new Set(proxyLocalDevelopmentOriginAddresses).size !==
+      proxyLocalDevelopmentOriginAddresses.length
+  ) {
+    throw new Error(
+      "PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES must contain unique IP addresses and is disabled in production",
+    );
+  }
   if (
     parsed.data.TLS_ENABLED === "true" &&
     parsed.data.TLS_MODE === "disabled"
   ) {
     throw new Error("TLS_ENABLED requires a non-disabled TLS_MODE");
+  }
+  const tlsEncryptionKeyProvider = createTlsEncryptionKeyProvider({
+    legacyMasterKey: parsed.data.CERTIFICATE_MASTER_KEY ?? null,
+    keyringJson: parsed.data.CERTIFICATE_KEYRING_JSON ?? null,
+    activeKeyVersion: parsed.data.CERTIFICATE_ACTIVE_KEY_VERSION,
+  });
+  if (
+    parsed.data.TLS_ENABLED === "true" &&
+    parsed.data.TLS_MODE === "acme" &&
+    !tlsEncryptionKeyProvider
+  ) {
+    throw new Error(
+      "ACME TLS requires a configured certificate encryption key at startup",
+    );
   }
   if (
     parsed.data.GITHUB_DEPLOYMENT_ENABLED === "true" &&
@@ -369,6 +431,15 @@ export function readConfig(
     tlsEnabled: parsed.data.TLS_ENABLED === "true",
     tlsMode: parsed.data.TLS_MODE,
     tlsCertificateEmail: parsed.data.TLS_CERTIFICATE_EMAIL ?? null,
+    acmeDirectoryUrl: parsed.data.ACME_DIRECTORY_URL ?? null,
+    acmeStagingDirectoryUrl: parsed.data.ACME_STAGING_DIRECTORY_URL ?? null,
+    tlsEncryptionKeyProvider,
+    smtpHost: parsed.data.SMTP_HOST || null,
+    smtpPort: parsed.data.SMTP_PORT ?? (parsed.data.SMTP_HOST ? 587 : null),
+    smtpSecure: parsed.data.SMTP_SECURE === "true",
+    smtpUser: parsed.data.SMTP_USER || null,
+    smtpPass: parsed.data.SMTP_PASS || null,
+    smtpFrom: parsed.data.SMTP_FROM || null,
     githubRepository: parsed.data.GITHUB_REPOSITORY ?? null,
     githubDeploymentEnabled: parsed.data.GITHUB_DEPLOYMENT_ENABLED === "true",
     productionDatabaseEnabled: parsed.data.PRODUCTION_DATABASE_ENABLED === "true",
@@ -388,6 +459,7 @@ export function readConfig(
     workerPollInterval: parsed.data.WORKER_POLL_INTERVAL,
     workerMaxRetries: parsed.data.WORKER_MAX_RETRIES,
     proxySyncDirectory: parsed.data.PROXY_SYNC_DIR ?? null,
+    proxyLocalDevelopmentOriginAddresses,
     logLevel: parsed.data.LOG_LEVEL,
     databaseUrl,
     jwtSecret,
