@@ -1049,6 +1049,21 @@ async function runSweep(
           failureCode: "hostname_ineligible",
         },
       });
+      await transaction.firewallPolicy.updateMany({
+        where: {
+          organizationId: application.organizationId,
+          proxyApplicationId: application.applicationId,
+          status: "ACTIVE",
+          OR: [
+            { hostname: { notIn: [...eligibleHostnames] } },
+            ...(eligibleHostnames.length === 0 ? [{ hostname: "" }] : []),
+          ],
+        },
+        data: {
+          status: "FAILED",
+          failureCode: "hostname_ineligible",
+        },
+      });
     }
 
     await ensureSynchronizationRows(transaction, applications);
@@ -1146,6 +1161,30 @@ async function runSweep(
             },
           });
         }
+        const firewallPolicies = await transaction.firewallPolicy.findMany({
+          where: {
+            organizationId: application.organizationId,
+            proxyApplicationId: application.applicationId,
+            desiredHash: application.hash,
+            OR: [
+              { hostname: "" },
+              { hostname: { in: [...eligibleHostnames] } },
+            ],
+          },
+          select: { id: true, enabled: true },
+        });
+        for (const policy of firewallPolicies) {
+          await transaction.firewallPolicy.update({
+            where: { id: policy.id },
+            data: {
+              status: policy.enabled ? "ACTIVE" : "DISABLED",
+              runtimeHash: application.hash,
+              runtimeGeneration: generation,
+              activatedAt: new Date(),
+              failureCode: null,
+            },
+          });
+        }
       }
       await updatePerApplicationState(
         transaction,
@@ -1199,6 +1238,18 @@ async function runSweep(
         },
       });
       await transaction.botManagementPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
+      await transaction.firewallPolicy.updateMany({
         where: {
           organizationId: { in: applications.map((application) => application.organizationId) },
           proxyApplicationId: { in: applications.map((application) => application.applicationId) },

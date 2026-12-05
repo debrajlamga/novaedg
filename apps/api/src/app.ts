@@ -36,6 +36,7 @@ import { registerWafRoutes } from "./waf-routes.js";
 import { registerRateLimitRoutes } from "./rate-limit-routes.js";
 import { registerDdosRoutes } from "./ddos-routes.js";
 import { registerBotManagementRoutes } from "./bot-management-routes.js";
+import { registerFirewallRoutes } from "./firewall-routes.js";
 import { resolveAuthentication } from "./auth.js";
 import { evaluateRateLimit, PostgresRateLimitStorage, type RateLimitPolicyConfig } from "./rate-limit-engine.js";
 
@@ -372,6 +373,7 @@ export function createAppServer(
   server.register(registerRateLimitRoutes, { prefix: "/api/v1" });
   server.register(registerDdosRoutes, { prefix: "/api/v1" });
   server.register(registerBotManagementRoutes, { prefix: "/api/v1" });
+  server.register(registerFirewallRoutes, { prefix: "/api/v1" });
   server.register(registerTlsCertificateRoutes);
 
   server.addHook("onReady", async () => {

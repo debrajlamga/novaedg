@@ -3,6 +3,7 @@ import { isIP } from "node:net";
 import { domainToASCII } from "node:url";
 import ipaddr from "ipaddr.js";
 import { z } from "zod";
+import { normalizeFirewallNetwork } from "./firewall-ip.js";
 
 const maximumHostnameLength = 253;
 const maximumLabelLength = 63;
@@ -333,6 +334,82 @@ const botManagementRuntimeSchema = z.object({
   }
 });
 
+const firewallNetworkSchema = z.string().trim().min(1).max(64)
+  .transform((value, context) => {
+    try {
+      return normalizeFirewallNetwork(value).value;
+    } catch {
+      context.addIssue({
+        code: "custom",
+        message: "Firewall network must be a valid IPv4/IPv6 address or CIDR",
+      });
+      return z.NEVER;
+    }
+  });
+
+const firewallRuleRuntimeSchema = z.object({
+  id: z.uuid(),
+  policyId: z.uuid(),
+  policyHostname: z.string().min(1).max(maximumHostnameLength).nullable(),
+  policyVersion: z.number().int().positive(),
+  priority: z.number().int().min(0).max(100_000),
+  network: firewallNetworkSchema,
+  action: z.enum(["ALLOW", "BLOCK", "LOG"]),
+  startsAt: z.iso.datetime().nullable(),
+  expiresAt: z.iso.datetime().nullable(),
+}).strict();
+
+const firewallSettingsSchema = z.object({
+  enabled: z.boolean(),
+  organizationId: z.uuid(),
+  proxyApplicationId: z.uuid(),
+  hostname: z.string().min(1).max(maximumHostnameLength),
+  defaultAction: z.enum(["ALLOW", "BLOCK", "LOG"]),
+  defaultPolicyId: z.uuid(),
+  defaultPolicyVersion: z.number().int().positive(),
+  rules: z.array(firewallRuleRuntimeSchema).max(200),
+}).strict().superRefine((settings, context) => {
+  const seenRules = new Set<string>();
+  const seenNetworks = new Set<string>();
+  for (const [index, rule] of settings.rules.entries()) {
+    if (seenRules.has(rule.id)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "id"],
+        message: "Firewall rule IDs must be unique within a route",
+      });
+    }
+    seenRules.add(rule.id);
+    if (rule.policyHostname !== null && rule.policyHostname !== settings.hostname) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "policyHostname"],
+        message: "Firewall policy hostname does not match the route",
+      });
+    }
+    const networkKey = `${rule.policyId}:${rule.network}`;
+    if (seenNetworks.has(networkKey)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "network"],
+        message: "A firewall policy cannot configure the same network more than once",
+      });
+    }
+    seenNetworks.add(networkKey);
+    if (
+      rule.startsAt !== null &&
+      rule.expiresAt !== null &&
+      Date.parse(rule.startsAt) >= Date.parse(rule.expiresAt)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "expiresAt"],
+        message: "Firewall rule expiry must be later than its start time",
+      });
+    }
+  }
+});
+
 function validateRateLimitRouteIdentity(
   route: {
     readonly applicationId?: string | undefined;
@@ -341,6 +418,7 @@ function validateRateLimitRouteIdentity(
     readonly rateLimits?: readonly z.infer<typeof rateLimitRuleRuntimeSchema>[] | undefined;
     readonly ddosProtection?: z.infer<typeof ddosProtectionRuntimeSchema> | undefined;
     readonly botManagement?: z.infer<typeof botManagementRuntimeSchema> | undefined;
+    readonly firewall?: z.infer<typeof firewallSettingsSchema> | undefined;
   },
   context: z.RefinementCtx,
 ): void {
@@ -398,6 +476,34 @@ function validateRateLimitRouteIdentity(
       message: "Bot policy tenant, application, or hostname does not match the route",
     });
   }
+  const firewall = route.firewall;
+  if (
+    firewall &&
+    (!route.applicationId ||
+      !route.organizationId ||
+      firewall.proxyApplicationId !== route.applicationId ||
+      firewall.organizationId !== route.organizationId ||
+      firewall.hostname !== route.hostname)
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["firewall"],
+      message: "Firewall policy tenant, application, or hostname does not match the route",
+    });
+  }
+  for (const [index, rule] of (firewall?.rules ?? []).entries()) {
+    if (
+      !route.applicationId ||
+      !route.organizationId ||
+      (rule.policyHostname !== null && rule.policyHostname !== route.hostname)
+    ) {
+      context.addIssue({
+        code: "custom",
+        path: ["firewall", "rules", index],
+        message: "Firewall rule scope does not match the route",
+      });
+    }
+  }
   for (const [index, rule] of (botPolicy?.rules ?? []).entries()) {
     if (!rule.rateLimitPolicyId) continue;
     const linkedPolicy = (route.rateLimits ?? []).find(
@@ -441,6 +547,7 @@ const legacyRouteSchema = z.object({
   rateLimits: rateLimitSettingsSchema.optional(),
   ddosProtection: ddosProtectionRuntimeSchema.optional(),
   botManagement: botManagementRuntimeSchema.optional(),
+  firewall: firewallSettingsSchema.optional(),
 }).strict().superRefine(validateRateLimitRouteIdentity);
 
 const multiOriginRouteSchema = z.object({
@@ -456,6 +563,7 @@ const multiOriginRouteSchema = z.object({
   rateLimits: rateLimitSettingsSchema.optional(),
   ddosProtection: ddosProtectionRuntimeSchema.optional(),
   botManagement: botManagementRuntimeSchema.optional(),
+  firewall: firewallSettingsSchema.optional(),
 }).strict().superRefine((route, context) => {
   validateRateLimitRouteIdentity(route, context);
   const originIds = new Set<string>();
@@ -719,6 +827,7 @@ export type ProxyRouteWafSettings = z.infer<typeof wafSettingsSchema>;
 export type ProxyRouteRateLimit = z.infer<typeof rateLimitRuleRuntimeSchema>;
 export type ProxyRouteDdosProtection = z.infer<typeof ddosProtectionRuntimeSchema>;
 export type ProxyRouteBotManagement = z.infer<typeof botManagementRuntimeSchema>;
+export type ProxyRouteFirewall = z.infer<typeof firewallSettingsSchema>;
 
 export function getProxyRouteRateLimits(
   route: ProxyRouteConfiguration,
@@ -736,6 +845,12 @@ export function getProxyRouteBotManagement(
   route: ProxyRouteConfiguration,
 ): ProxyRouteBotManagement | undefined {
   return route.botManagement;
+}
+
+export function getProxyRouteFirewall(
+  route: ProxyRouteConfiguration,
+): ProxyRouteFirewall | undefined {
+  return route.firewall;
 }
 
 export function getProxyRouteWafSettings(

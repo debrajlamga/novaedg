@@ -27,7 +27,7 @@ npm run lint
 npm test
 npm run build
 npm run db:deploy --workspace @novaedge/api
-npm exec --workspace @novaedge/api -- prisma migrate status
+npm run db:status --workspace @novaedge/api
 docker compose --env-file .env.example config --quiet
 ```
 
@@ -53,7 +53,7 @@ zones or DNS answers as evidence.
   including `/dashboard/dns` and `/dashboard/dns/zones/[zoneId]`.
 - `npm audit --audit-level=low` reported 0 known vulnerabilities.
 - `npm run db:deploy --workspace @novaedge/api` reported no pending migrations;
-  `npm exec --workspace @novaedge/api -- prisma migrate status` reported the
+  `npm run db:status --workspace @novaedge/api` reported the
   database schema up to date with both migrations applied.
 - `docker compose --env-file .env.example config --quiet` passed. This checks
   configuration only; the Docker daemon/container runtime was not run.

@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createPrismaClient } from "./database.js";
 import {
+  getTestDatabaseUrl,
+  verifyTestDatabaseIdentity,
+} from "./test-database-safety.js";
+import {
   deriveRateLimitKey,
   evaluateRateLimit,
   PostgresRateLimitStorage,
@@ -13,7 +17,6 @@ import {
 } from "./rate-limit-engine.js";
 
 interface WorkerInput {
-  readonly databaseUrl: string;
   readonly policy: RateLimitPolicyConfig;
   readonly identity: RateLimitIdentity;
   readonly secret: string;
@@ -21,28 +24,16 @@ interface WorkerInput {
 }
 
 function testDatabaseUrl(): string {
-  const value = process.env.TEST_DATABASE_URL;
-  if (!value) throw new Error("TEST_DATABASE_URL must point to a dedicated local test database");
-  const url = new URL(value);
-  const database = decodeURIComponent(url.pathname.slice(1));
-  if (
-    !["localhost", "127.0.0.1"].includes(url.hostname) ||
-    !/_test$/.test(database) ||
-    database === "novaedge_m2_dev"
-  ) {
-    throw new Error("Rate-limit integration tests require a local _test database");
-  }
-  const applicationUrl = process.env.DATABASE_URL;
-  if (applicationUrl && decodeURIComponent(new URL(applicationUrl).pathname.slice(1)) === database) {
-    throw new Error("TEST_DATABASE_URL must be separate from DATABASE_URL");
-  }
-  return value;
+  return getTestDatabaseUrl();
 }
 
 async function workerMain(): Promise<void> {
   const input = JSON.parse(process.argv[2] ?? "") as WorkerInput;
-  const database = createPrismaClient(input.databaseUrl);
+  const databaseUrl = getTestDatabaseUrl();
+  const database = createPrismaClient(databaseUrl);
   try {
+    await database.$connect();
+    await verifyTestDatabaseIdentity(database, databaseUrl);
     const storage = new PostgresRateLimitStorage(database);
     const results: boolean[] = [];
     for (let index = 0; index < input.calls; index += 1) {
@@ -111,6 +102,7 @@ if (process.env.RATE_LIMIT_STORAGE_WORKER === "1") {
 
     try {
       await prisma.$connect();
+      await verifyTestDatabaseIdentity(prisma, databaseUrl);
       const databaseIdentity = await prisma.$queryRaw<Array<{
         databaseName: string;
         serverVersion: string;
@@ -121,8 +113,11 @@ if (process.env.RATE_LIMIT_STORAGE_WORKER === "1") {
           (SELECT system_identifier::text FROM pg_control_system()) AS "systemIdentifier"
       `;
       assert.equal(databaseIdentity[0]?.databaseName, databaseName);
-      assert.notEqual(databaseIdentity[0]?.databaseName, "novaedge_m2_dev");
-      assert.ok(databaseIdentity[0]?.systemIdentifier);
+      assert.equal(databaseIdentity[0]?.databaseName, process.env.TEST_DATABASE_NAME);
+      assert.equal(
+        databaseIdentity[0]?.systemIdentifier,
+        process.env.TEST_DATABASE_SYSTEM_IDENTIFIER,
+      );
       console.log(
         `Verified disposable PostgreSQL ${parsedUrl.hostname}:${parsedUrl.port}/${databaseName}; version=${databaseIdentity[0]?.serverVersion}; system_identifier=${databaseIdentity[0]?.systemIdentifier}`,
       );
@@ -214,7 +209,6 @@ if (process.env.RATE_LIMIT_STORAGE_WORKER === "1") {
       storageKeys.push(slidingKey);
       const slidingWorkers = await Promise.all(
         [1, 2].map(() => runWorker({
-          databaseUrl,
           policy: slidingPolicy,
           identity: requestIdentity,
           secret,
@@ -251,7 +245,6 @@ if (process.env.RATE_LIMIT_STORAGE_WORKER === "1") {
       storageKeys.push(bucketKey);
       const bucketWorkers = await Promise.all(
         [1, 2].map(() => runWorker({
-          databaseUrl,
           policy: bucketPolicy,
           identity: requestIdentity,
           secret,
@@ -297,14 +290,20 @@ if (process.env.RATE_LIMIT_STORAGE_WORKER === "1") {
         /rate_limit_identity_capacity_exceeded/,
       );
     } finally {
-      if (storageKeys.length > 0) {
-        await prisma.rateLimitHit.deleteMany({ where: { key: { in: storageKeys } } });
-        await prisma.rateLimitTokenBucket.deleteMany({ where: { key: { in: storageKeys } } });
+      try {
+        if (storageKeys.length > 0 || organizationCreated) {
+          await verifyTestDatabaseIdentity(prisma, databaseUrl);
+          if (storageKeys.length > 0) {
+            await prisma.rateLimitHit.deleteMany({ where: { key: { in: storageKeys } } });
+            await prisma.rateLimitTokenBucket.deleteMany({ where: { key: { in: storageKeys } } });
+          }
+          if (organizationCreated) {
+            await prisma.organization.delete({ where: { id: organizationId } });
+          }
+        }
+      } finally {
+        await prisma.$disconnect();
       }
-      if (organizationCreated) {
-        await prisma.organization.delete({ where: { id: organizationId } });
-      }
-      await prisma.$disconnect();
     }
   });
 }

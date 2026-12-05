@@ -137,6 +137,64 @@ test("bot runtime snapshots restrict RATE_LIMIT to a compatible M11 source-IP po
   );
 });
 
+test("firewall runtime snapshots normalize networks and reject mismatched or duplicate policy scope", () => {
+  const organizationId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const proxyApplicationId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const policyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const firewall = {
+    enabled: true,
+    organizationId,
+    proxyApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: policyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+      policyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 10,
+      network: "192.0.2.129/24",
+      action: "BLOCK",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  const scopedRoute = {
+    ...route,
+    applicationId: proxyApplicationId,
+    organizationId,
+    firewall,
+  };
+  const parsed = configuration({ routes: [scopedRoute] });
+  assert.equal(parsed.routes[0]?.firewall?.rules[0]?.network, "192.0.2.0/24");
+  assert.throws(
+    () => configuration({
+      routes: [{
+        ...scopedRoute,
+        firewall: { ...firewall, organizationId: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee" },
+      }],
+    }),
+    ProxyConfigurationError,
+  );
+  assert.throws(
+    () => configuration({
+      routes: [{
+        ...scopedRoute,
+        firewall: {
+          ...firewall,
+          rules: [
+            firewall.rules[0],
+            { ...firewall.rules[0], id: "ffffffff-ffff-4fff-8fff-ffffffffffff" },
+          ],
+        },
+      }],
+    }),
+    ProxyConfigurationError,
+  );
+});
+
 test("proxy DDoS snapshots validate tenant scope and bounded endpoint settings", () => {
   const ddosProtection = {
     id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",

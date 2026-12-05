@@ -3,33 +3,17 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { createPrismaClient } from "./database.js";
 import {
+  getTestDatabaseUrl,
+  verifyTestDatabaseIdentity,
+} from "./test-database-safety.js";
+import {
   BotManagementEngine,
   PostgresBotManagementStorage,
   type BotManagementPolicyRuntime,
 } from "./bot-management.js";
 
 function testDatabaseUrl(): string {
-  const value = process.env.TEST_DATABASE_URL;
-  if (!value) {
-    throw new Error("TEST_DATABASE_URL must point to a dedicated local test database");
-  }
-  const url = new URL(value);
-  const database = decodeURIComponent(url.pathname.slice(1));
-  if (
-    !["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) ||
-    !/_test$/.test(database) ||
-    database === "novaedge_m2_dev"
-  ) {
-    throw new Error("Bot integration tests require a local _test database");
-  }
-  const applicationUrl = process.env.DATABASE_URL;
-  if (
-    applicationUrl &&
-    decodeURIComponent(new URL(applicationUrl).pathname.slice(1)) === database
-  ) {
-    throw new Error("TEST_DATABASE_URL must be separate from DATABASE_URL");
-  }
-  return value;
+  return getTestDatabaseUrl();
 }
 
 test("PostgreSQL bot behavior, events and mitigations are bounded and privacy-safe", async () => {
@@ -43,6 +27,7 @@ test("PostgreSQL bot behavior, events and mitigations are bounded and privacy-sa
   let organizationCreated = false;
   try {
     await prisma.$connect();
+    await verifyTestDatabaseIdentity(prisma, databaseUrl);
     const identity = await prisma.$queryRaw<Array<{
       databaseName: string;
       serverVersion: string;
@@ -53,8 +38,8 @@ test("PostgreSQL bot behavior, events and mitigations are bounded and privacy-sa
         (SELECT system_identifier::text FROM pg_control_system()) AS "systemIdentifier"
     `;
     assert.equal(identity[0]?.databaseName, databaseName);
-    assert.notEqual(identity[0]?.databaseName, "novaedge_m2_dev");
-    assert.ok(identity[0]?.systemIdentifier);
+    assert.equal(identity[0]?.databaseName, process.env.TEST_DATABASE_NAME);
+    assert.equal(identity[0]?.systemIdentifier, process.env.TEST_DATABASE_SYSTEM_IDENTIFIER);
     console.log(
       `Verified disposable PostgreSQL ${parsedUrl.hostname}:${parsedUrl.port}/${databaseName}; version=${identity[0]?.serverVersion}; system_identifier=${identity[0]?.systemIdentifier}`,
     );
@@ -202,15 +187,19 @@ test("PostgreSQL bot behavior, events and mitigations are bounded and privacy-sa
       null,
     );
   } finally {
-    if (organizationCreated) {
-      await prisma.botManagementEvent.deleteMany({ where: { policyId } });
-      await prisma.botMitigation.deleteMany({ where: { policyId } });
-      await prisma.botBehaviorBucket.deleteMany({ where: { policyId } });
-      await prisma.botManagementPolicyVersion.deleteMany({ where: { policyId } });
-      await prisma.botManagementPolicy.deleteMany({ where: { id: policyId } });
-      await prisma.proxyApplication.deleteMany({ where: { id: applicationId } });
-      await prisma.organization.deleteMany({ where: { id: organizationId } });
+    try {
+      if (organizationCreated) {
+        await verifyTestDatabaseIdentity(prisma, databaseUrl);
+        await prisma.botManagementEvent.deleteMany({ where: { policyId } });
+        await prisma.botMitigation.deleteMany({ where: { policyId } });
+        await prisma.botBehaviorBucket.deleteMany({ where: { policyId } });
+        await prisma.botManagementPolicyVersion.deleteMany({ where: { policyId } });
+        await prisma.botManagementPolicy.deleteMany({ where: { id: policyId } });
+        await prisma.proxyApplication.deleteMany({ where: { id: applicationId } });
+        await prisma.organization.deleteMany({ where: { id: organizationId } });
+      }
+    } finally {
+      await prisma.$disconnect();
     }
-    await prisma.$disconnect();
   }
 });

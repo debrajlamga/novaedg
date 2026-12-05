@@ -30,13 +30,13 @@ behavior.
 npm run check
 npm audit
 npm exec --workspace @novaedge/api -- prisma validate
-npm exec --workspace @novaedge/api -- prisma migrate status
+npm run db:status --workspace @novaedge/api
 docker compose --env-file .env.example -f compose.yaml config --quiet
 ```
 
 These are local code/schema/configuration checks. A successful Compose config
 parse does not mean Docker containers were built or started. Migration status
-depends on the local database configured for the API.
+uses the explicitly verified disposable target, not the API's `.env` database.
 
 The local Compose definition has a dedicated `worker` service which polls for
 DNSSEC signing work as well as domain verification/monitoring. The API service

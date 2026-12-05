@@ -16,7 +16,11 @@ import {
 } from "./proxy-cache-store.js";
 import { decryptTlsSecretWithProvider } from "./m9-tls.js";
 import type { ProxyTlsCertificateMetadata } from "./proxy-config.js";
-import type { ProxyRateLimitEventSink, ProxyWafEventSink } from "./proxy-runtime.js";
+import type {
+  ProxyFirewallEventSink,
+  ProxyRateLimitEventSink,
+  ProxyWafEventSink,
+} from "./proxy-runtime.js";
 import { PostgresRateLimitStorage } from "./rate-limit-engine.js";
 import { PostgresDdosProtectionStorage } from "./ddos-protection.js";
 import { BotManagementEngine, PostgresBotManagementStorage } from "./bot-management.js";
@@ -45,6 +49,109 @@ function createPrismaWafEventSink(
           errorType: error instanceof Error ? error.name : "UnknownError",
         });
       });
+    },
+  };
+}
+
+function createPrismaFirewallEventSink(
+  prisma: ReturnType<typeof createPrismaClient>,
+): ProxyFirewallEventSink {
+  let cleanupCalls = 0;
+  return {
+    record: (event) => {
+      const now = new Date();
+      const bucketAt = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+      const ruleId = event.ruleId ?? "";
+      void prisma.$transaction(async (transaction) => {
+        await transaction.$queryRaw<Array<{ locked: string }>>`
+          SELECT pg_advisory_xact_lock(
+            hashtextextended(${`firewall-events:${event.policyId}`}, 0)
+          )::text AS "locked"
+        `;
+        const key = {
+          policyId_hostname_ruleId_policyVersion_action_sourceIdentityHash_bucketAt: {
+            policyId: event.policyId,
+            hostname: event.hostname,
+            ruleId,
+            policyVersion: event.policyVersion,
+            action: event.action,
+            sourceIdentityHash: event.sourceIdentityHash,
+            bucketAt,
+          },
+        };
+        const existing = await transaction.firewallSecurityEvent.findUnique({
+          where: key,
+          select: { id: true },
+        });
+        if (existing) {
+          await transaction.firewallSecurityEvent.update({
+            where: { id: existing.id },
+            data: {
+              requestCount: { increment: 1n },
+              lastSeenAt: now,
+              correlationId: event.correlationId,
+            },
+          });
+        } else {
+          const count = await transaction.firewallSecurityEvent.count({
+            where: { policyId: event.policyId },
+          });
+          if (count >= 5_000) {
+            const oldest = await transaction.firewallSecurityEvent.findMany({
+              where: { policyId: event.policyId },
+              orderBy: [{ createdAt: "asc" }, { id: "asc" }],
+              take: 100,
+              select: { id: true },
+            });
+            if (oldest.length > 0) {
+              await transaction.firewallSecurityEvent.deleteMany({
+                where: { id: { in: oldest.map((row) => row.id) } },
+              });
+            }
+          }
+          await transaction.firewallSecurityEvent.create({
+            data: {
+              organizationId: event.organizationId,
+              proxyApplicationId: event.applicationId,
+              policyId: event.policyId,
+              hostname: event.hostname,
+              ruleId,
+              policyVersion: event.policyVersion,
+              action: event.action,
+              sourceIdentityHash: event.sourceIdentityHash,
+              ipFamily: event.ipFamily,
+              matchedNetwork: event.matchedNetwork,
+              method: event.method,
+              normalizedPath: event.normalizedPath,
+              correlationId: event.correlationId,
+              requestCount: 1n,
+              bucketAt,
+              lastSeenAt: now,
+            },
+          });
+        }
+      }).catch((error: unknown) => {
+        log("error", "Proxy firewall event persistence failed safely", {
+          errorType: error instanceof Error ? error.name : "UnknownError",
+        });
+      });
+      cleanupCalls += 1;
+      if (cleanupCalls % 1_000 === 0) {
+        const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1_000);
+        void prisma.$executeRaw`
+          WITH expired AS (
+            SELECT "id" FROM "FirewallSecurityEvent"
+            WHERE "createdAt" < ${cutoff}
+            ORDER BY "createdAt" ASC LIMIT 5000
+          )
+          DELETE FROM "FirewallSecurityEvent" AS event
+          USING expired WHERE event."id" = expired."id"
+        `.catch((error: unknown) => {
+          log("error", "Firewall event retention cleanup failed safely", {
+            errorType: error instanceof Error ? error.name : "UnknownError",
+          });
+        });
+      }
     },
   };
 }
@@ -184,6 +291,8 @@ async function runProxyProcess(): Promise<void> {
         new PostgresBotManagementStorage(prisma),
         appConfig.jwtSecret,
       ),
+      firewallSecret: appConfig.jwtSecret,
+      firewallEvents: createPrismaFirewallEventSink(prisma),
       ...(tlsListen ? { tlsListen } : {}),
       tlsCertificateLoader: createDatabaseTlsCertificateLoader(
         prisma,

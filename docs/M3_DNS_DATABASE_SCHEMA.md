@@ -38,12 +38,14 @@ trusted operators and can alter database contents.
 
 ## Migration verification
 
-Use the isolated development/test PostgreSQL database only:
+For an isolated test database, use:
 
 ```sh
 npm run db:deploy --workspace @novaedge/api
-npm exec --workspace @novaedge/api -- prisma migrate status
+npm run db:status --workspace @novaedge/api
 ```
 
-The M3 migration was applied to the configured local database during
-development. Re-run deployment/status verification as part of release checks.
+Development migrations require the separate explicitly authorized
+`db:dev-deploy` wrapper. Raw Prisma migration commands are blocked. The M3
+migration was historically applied to the configured local database during
+development.

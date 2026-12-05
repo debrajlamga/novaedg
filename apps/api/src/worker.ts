@@ -6,6 +6,10 @@ import { log } from "./logger.js";
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
 import { startProxyOriginHealthWorker } from "./proxy-origin-health-worker.js";
 import { startTlsCertificateWorker } from "./tls-certificate-worker.js";
+import {
+  getTestDatabaseUrl,
+  verifyTestDatabaseIdentity,
+} from "./test-database-safety.js";
 
 async function main(): Promise<void> {
   const config = readConfig();
@@ -13,6 +17,9 @@ async function main(): Promise<void> {
     log("info", "Domain verification worker disabled", {});
     return;
   }
+  const testDatabaseUrl = config.nodeEnv === "test"
+    ? getTestDatabaseUrl()
+    : undefined;
   const prisma = createPrismaClient(config.databaseUrl);
   let connected = false;
   for (let attempt = 1; attempt <= 5 && !connected; attempt += 1) {
@@ -23,6 +30,9 @@ async function main(): Promise<void> {
       if (attempt === 5) throw error;
       await new Promise((resolve) => setTimeout(resolve, 1_000 * (2 ** (attempt - 1))));
     }
+  }
+  if (testDatabaseUrl) {
+    await verifyTestDatabaseIdentity(prisma, testDatabaseUrl);
   }
   const server = createAppServer(
     { ...config, workerEnabled: true },

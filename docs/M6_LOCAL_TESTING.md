@@ -8,9 +8,10 @@ Run:
 npm test --workspace @novaedge/api
 npm run test --workspace @novaedge/web
 npm run check
-npm exec --workspace @novaedge/api -- prisma migrate status
+npm run db:status --workspace @novaedge/api
 docker compose --env-file .env.example config --quiet
 ```
 
 DNSSEC unit tests use real P-256 keys and signatures. They do not require a
-public domain or external resolver.
+public domain or external resolver. The database status command requires the
+verified disposable test-target contract; it does not fall back to `.env`.

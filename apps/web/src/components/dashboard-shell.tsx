@@ -106,6 +106,7 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
           <Link href="/dashboard/rate-limits" aria-current={pathname.startsWith("/dashboard/rate-limits") ? "page" : undefined}>Rate limiting</Link>
           <Link href="/dashboard/ddos" aria-current={pathname.startsWith("/dashboard/ddos") ? "page" : undefined}>DDoS protection</Link>
           <Link href="/dashboard/bot-management" aria-current={pathname.startsWith("/dashboard/bot-management") ? "page" : undefined}>Bot management</Link>
+          <Link href="/dashboard/firewall" aria-current={pathname.startsWith("/dashboard/firewall") ? "page" : undefined}>Advanced firewall</Link>
           <Link href="/dashboard/analytics" aria-current={pathname.startsWith("/dashboard/analytics") ? "page" : undefined}>Analytics</Link>
           <Link href="/dashboard/api-keys" aria-current={pathname === "/dashboard/api-keys" ? "page" : undefined}>API keys</Link>
           <Link href="/dashboard/settings" aria-current={pathname === "/dashboard/settings" ? "page" : undefined}>Account settings</Link>

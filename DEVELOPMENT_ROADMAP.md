@@ -19,7 +19,7 @@
 | M11 | Advanced rate limiting across API and reverse proxy | atomic sliding-window/token-bucket enforcement, tenant isolation, response semantics, runtime acknowledgement and real persisted events |
 | M12 | Application-layer DDoS detection and mitigation | real proxy enforcement, tenant isolation, bounded traffic/event storage, runtime acknowledgement and explicit L3/L4 infrastructure limits |
 | M13 | Advanced Bot Management: bounded classification, verified crawlers, tenant policies, proxy enforcement, analytics and dashboard | crawler spoof/DNS failure, policy/RBAC, rate-limit integration, block-before-origin, runtime acknowledgement and responsive browser tests |
-| M14 | API, tokens, webhooks, admin, support, developer docs | RBAC/audit/abuse checks and operational workflows |
+| M14 | Advanced Firewall & Access Control: IP/CIDR, policy, runtime, events and dashboard; ASN/GeoIP only with genuine intelligence | IP/IPv6/CIDR tests, RBAC/tenant isolation, runtime acknowledgement, block-before-cache/origin, ASN/GeoIP source status and dashboard |
 | M15 | Production hardening, backup/restore, load/security tests, DR, release | readiness checklist signed off; no unverified claims |
 | Expansion A | Load balancing, advanced WAF/bots, waiting room, tunnel, Zero Trust | module-specific design/security/infra gate |
 | Expansion B | Workers, workflows, containers/sandboxes, Pages/hosting | secure multi-tenant runtime and isolation gate |
@@ -299,3 +299,33 @@
   correctly remained PENDING without an eligible hostname. M12.1 external
   limits remain; M9A external ACME remains pending; M14 was not started. See
   [M13 Bot Management report](docs/M13_BOT_MANAGEMENT.md).
+- **M14 — INCOMPLETE (incident recovery and full gates outstanding).** The
+  M14.1 read-only investigation confirmed the earlier Prisma command selected
+  `.env` `DATABASE_URL` and targeted `127.0.0.1:5432/novaedge_m2_dev`. Twenty
+  incident-window migrations, including M14, are recorded successful; M10
+  inserted six managed-WAF rows. Pre-existing application-data impact remains
+  **UNKNOWN / INSUFFICIENT EVIDENCE**. M14.3 found both Coolify backup volumes
+  empty; M14.4 found no verified accessible backup. Authenticated external
+  Coolify settings remain inaccessible, so recovery is unavailable only from
+  inspected/accessed sources, not absolutely impossible. M14.5 removed Prisma
+  dotenv target selection, requires unique explicit disposable test database
+  metadata and read-only identity checks, pins child targets, blocks unwrapped
+  Prisma database commands, separates explicitly authorized development and
+  production migration wrappers, and verifies API test workers/cleanup and TLS
+  key-rotation targets. Focused database-safety tests passed 12/12; API
+  target-selection test passed 1/1; typecheck, lint, Prisma validation, Compose
+  configuration and CSV parsing passed. M14.5.1 verified a fresh PostgreSQL
+  17.12 instance with unique run ID `m1451_dd8cbcc270b962b3`, dedicated primary
+  and shadow databases, loopback-only host binding and system identifier
+  `7715654985174331426`. The guarded wrapper applied all 30 migrations and
+  status reported current; API tests passed 218/218 with no skips, including a
+  cleanup identity-mismatch regression; database-safety tests passed 12/12.
+  Guarded Prisma diff exposed schema/migration drift, so Gate #1 failed.
+  Workspace `npm run check`, Prisma validation, Compose checks and guarded
+  deploy/status passed; Docker builds and npm audit were blocked by external
+  registry DNS/connection failures. Gate #2 was withheld. Run-labeled
+  disposable resources were removed after identity verification.
+  `novaedge_m2_dev` was not contacted or modified during M14.5.1. The M14
+  historical incident remains **UNKNOWN / INSUFFICIENT EVIDENCE**; no data
+  loss, preservation or recovery is claimed. M15 was not started. See
+  [the M14 report](docs/M14_ADVANCED_FIREWALL.md).

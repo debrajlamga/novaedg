@@ -307,6 +307,19 @@ enum BotPolicyStatus {
   FAILED
 }
 
+enum FirewallAction {
+  ALLOW
+  BLOCK
+  LOG
+}
+
+enum FirewallPolicyStatus {
+  DISABLED
+  PENDING
+  ACTIVE
+  FAILED
+}
+
 enum ProxyCachePurgeStatus {
   PENDING
   SUCCEEDED
@@ -375,6 +388,7 @@ model User {
   tlsCertificateHistory          TlsCertificateHistory[]
   tlsRenewalJobs                 TlsRenewalJob[]
   createdBotPolicyVersions       BotManagementPolicyVersion[]
+  createdFirewallPolicyVersions  FirewallPolicyVersion[]
 }
 
 model Organization {
@@ -416,6 +430,9 @@ model Organization {
   botManagementEvents        BotManagementEvent[]
   botMitigations             BotMitigation[]
   botPolicyVersions          BotManagementPolicyVersion[]
+  firewallPolicies             FirewallPolicy[]
+  firewallPolicyVersions       FirewallPolicyVersion[]
+  firewallSecurityEvents       FirewallSecurityEvent[]
 }
 
 model OrganizationMember {
@@ -501,6 +518,8 @@ model ProxyApplication {
   botManagementPolicies        BotManagementPolicy[]
   botManagementEvents          BotManagementEvent[]
   botMitigations               BotMitigation[]
+  firewallPolicies             FirewallPolicy[]
+  firewallSecurityEvents       FirewallSecurityEvent[]
 
   @@unique([organizationId, slug])
   @@unique([organizationId, id])
@@ -1825,6 +1844,81 @@ model BotMitigation {
   @@unique([policyId, hostname, sourceKey], map: "BotMitigation_policy_host_source_key")
   @@index([policyId, expiresAt])
   @@index([organizationId, proxyApplicationId, expiresAt])
+}
+
+model FirewallPolicy {
+  id                 String               @id @default(uuid()) @db.Uuid
+  organizationId     String               @db.Uuid
+  proxyApplicationId String               @db.Uuid
+  hostname           String               @default("") @db.VarChar(253)
+  enabled            Boolean              @default(false)
+  defaultAction      FirewallAction       @default(ALLOW)
+  rules              Json                 @default("[]") @db.JsonB
+  version            Int                  @default(1)
+  status             FirewallPolicyStatus @default(PENDING)
+  desiredHash        String?              @db.Char(64)
+  runtimeHash        String?              @db.Char(64)
+  runtimeGeneration  Int?
+  failureCode        String?              @db.VarChar(80)
+  activatedAt        DateTime?            @db.Timestamptz(6)
+  createdAt          DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime             @updatedAt @db.Timestamptz(6)
+  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  versions           FirewallPolicyVersion[]
+  events             FirewallSecurityEvent[]
+
+  @@unique([organizationId, proxyApplicationId, hostname])
+  @@unique([organizationId, id])
+  @@index([organizationId, proxyApplicationId, status])
+  @@index([organizationId, hostname])
+}
+
+model FirewallPolicyVersion {
+  id             String         @id @default(uuid()) @db.Uuid
+  organizationId String         @db.Uuid
+  policyId       String         @db.Uuid
+  version        Int
+  snapshot       Json           @db.JsonB
+  createdById    String?        @db.Uuid
+  createdAt      DateTime       @default(now()) @db.Timestamptz(6)
+  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  policy         FirewallPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  createdBy      User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([policyId, version], map: "FirewallPolicyVersion_policy_version_key")
+  @@index([organizationId, policyId, createdAt])
+}
+
+model FirewallSecurityEvent {
+  id                  String           @id @default(uuid()) @db.Uuid
+  organizationId      String           @db.Uuid
+  proxyApplicationId  String           @db.Uuid
+  policyId            String           @db.Uuid
+  hostname            String           @db.VarChar(253)
+  ruleId              String           @default("") @db.VarChar(36)
+  policyVersion       Int
+  action              FirewallAction
+  sourceIdentityHash  String           @db.Char(64)
+  ipFamily            Int
+  matchedNetwork      String?          @db.VarChar(64)
+  method              String           @db.VarChar(10)
+  normalizedPath      String           @db.VarChar(512)
+  correlationId       String           @db.VarChar(100)
+  requestCount        BigInt           @default(1)
+  bucketAt            DateTime         @db.Timestamptz(6)
+  lastSeenAt          DateTime         @default(now()) @db.Timestamptz(6)
+  createdAt           DateTime         @default(now()) @db.Timestamptz(6)
+  organization        Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application         ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  policy              FirewallPolicy  @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([policyId, hostname, ruleId, policyVersion, action, sourceIdentityHash, bucketAt], map: "FirewallSecurityEvent_bucket_key")
+  @@index([organizationId, proxyApplicationId, createdAt])
+  @@index([organizationId, hostname, createdAt])
+  @@index([organizationId, action, createdAt])
+  @@index([policyId, createdAt])
+  @@index([createdAt])
 }
 
 model RateLimitIdentityKey {

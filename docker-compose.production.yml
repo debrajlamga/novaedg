@@ -28,11 +28,20 @@ services:
     command:
       - npm
       - run
-      - db:deploy
+      - db:production-deploy
       - --workspace
       - "@novaedge/api"
     environment:
+      NODE_ENV: production
+      DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-production}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      PRODUCTION_DATABASE_URL: ${PRODUCTION_DATABASE_URL:-}
+      PRODUCTION_DATABASE_NAME: ${PRODUCTION_DATABASE_NAME:-}
+      PRODUCTION_DATABASE_HOST: ${PRODUCTION_DATABASE_HOST:-}
+      PRODUCTION_DATABASE_PORT: ${PRODUCTION_DATABASE_PORT:-}
+      PRODUCTION_DATABASE_SYSTEM_IDENTIFIER: ${PRODUCTION_DATABASE_SYSTEM_IDENTIFIER:-}
+      PRODUCTION_DATABASE_ENVIRONMENT: ${PRODUCTION_DATABASE_ENVIRONMENT:-production}
+      PRODUCTION_MIGRATIONS_AUTHORIZED: ${PRODUCTION_MIGRATIONS_AUTHORIZED:-false}
     depends_on:
       postgres:
         condition: service_healthy

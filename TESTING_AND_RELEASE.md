@@ -32,12 +32,14 @@ Before milestone completion:
 
 `apps/api/src/server.test.ts` clears application tables before and after its
 suite. Never run it against the normal development or production database.
-The test guard requires a local PostgreSQL database ending in `_test` and
-rejects a name matching the application `DATABASE_URL`. Use a disposable
-test-only database/container, apply migrations to that target, and pass it
-through `TEST_DATABASE_URL`; keep the application `DATABASE_URL` separate.
-Confirm the live database identity before running tests and remove only the
-named disposable container afterward. `NODE_ENV=test` alone is not isolation.
+Run it only through the guarded API test scripts. The preflight requires a
+unique local disposable database name ending in `_test`, matching explicit
+URL/name/host/port/system-identifier metadata, `TEST_DATABASE_ENVIRONMENT=test`,
+`TEST_DATABASE_DISPOSABLE=true` and a unique `TEST_DATABASE_RUN_ID`. Any
+nonmatching `DATABASE_URL` is rejected; the validated target is pinned into
+the test child environment so `.env` cannot replace it. Test workers repeat
+identity checks before writes, and cleanup verifies identity before deleting
+or truncating fixtures. `NODE_ENV=test` alone is not isolation.
 
 ## Release
 - Create tagged release/commit

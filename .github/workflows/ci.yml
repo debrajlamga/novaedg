@@ -11,14 +11,28 @@ jobs:
   validate:
     runs-on: ubuntu-latest
     env:
-      DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_test?schema=public
-      TEST_DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_test?schema=public
+      TEST_DATABASE_RUN_ID: ${{ github.run_id }}_${{ github.run_attempt }}
+      DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test?schema=public
+      TEST_DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5432/novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test?schema=public
+      TEST_DATABASE_NAME: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test
+      TEST_DATABASE_HOST: localhost
+      TEST_DATABASE_PORT: "5432"
+      TEST_DATABASE_SYSTEM_IDENTIFIER: "0000000000"
+      TEST_DATABASE_ENVIRONMENT: test
+      TEST_DATABASE_DISPOSABLE: "true"
+      TEST_SHADOW_DATABASE_URL: postgresql://novaedge:novaedge_test@localhost:5433/novaedge_${{ github.run_id }}_${{ github.run_attempt }}_shadow_test?schema=public
+      TEST_SHADOW_DATABASE_NAME: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_shadow_test
+      TEST_SHADOW_DATABASE_HOST: localhost
+      TEST_SHADOW_DATABASE_PORT: "5433"
+      TEST_SHADOW_DATABASE_SYSTEM_IDENTIFIER: "0000000000"
+      TEST_SHADOW_DATABASE_ENVIRONMENT: test
+      TEST_SHADOW_DATABASE_DISPOSABLE: "true"
       JWT_SECRET: test-only-secret-that-is-at-least-32-bytes
       CORS_ORIGINS: http://localhost:3000
       POSTGRES_USER: novaedge
       POSTGRES_PASSWORD: novaedge_test
-      POSTGRES_DB: novaedge_test
-      COMPOSE_DATABASE_URL: postgresql://novaedge:novaedge_test@postgres:5432/novaedge_test?schema=public
+      POSTGRES_DB: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test
+      COMPOSE_DATABASE_URL: postgresql://novaedge:novaedge_test@postgres:5432/novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test?schema=public
       API_PORT: "3001"
       WEB_URL: http://localhost:3000
       API_PUBLIC_URL: http://localhost:3001
@@ -29,11 +43,24 @@ jobs:
         env:
           POSTGRES_USER: novaedge
           POSTGRES_PASSWORD: novaedge_test
-          POSTGRES_DB: novaedge_test
+          POSTGRES_DB: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U novaedge -d novaedge_test"
+          --health-cmd "pg_isready -U novaedge -d novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
+      postgres-shadow:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: novaedge
+          POSTGRES_PASSWORD: novaedge_test
+          POSTGRES_DB: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_shadow_test
+        ports:
+          - 5433:5432
+        options: >-
+          --health-cmd "pg_isready -U novaedge -d novaedge_${{ github.run_id }}_${{ github.run_attempt }}_shadow_test"
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
@@ -44,8 +71,41 @@ jobs:
           node-version: 22
           cache: npm
       - run: npm ci
+      - name: Verify disposable PostgreSQL identity
+        run: |
+          node --input-type=module <<'NODE'
+          import { appendFile } from "node:fs/promises";
+          import {
+            assertDatabaseIdentity,
+            getDisposableDatabaseTarget,
+            getDisposableShadowDatabaseTarget,
+            inspectDatabaseIdentity,
+          } from "./apps/api/scripts/database-safety.mjs";
+
+          const targets = [
+            getDisposableDatabaseTarget(process.env),
+          ];
+          targets.push(getDisposableShadowDatabaseTarget(process.env, targets[0]));
+          const identifiers = [];
+          for (const target of targets) {
+            const identity = await inspectDatabaseIdentity(target);
+            assertDatabaseIdentity({ ...target, systemIdentifier: identity.systemIdentifier }, identity);
+            if (!/^[0-9]{10,20}$/.test(identity.systemIdentifier ?? "")) {
+              throw new Error("CI PostgreSQL system identifier is invalid");
+            }
+            identifiers.push(identity.systemIdentifier);
+            process.stdout.write(
+              `Verified disposable PostgreSQL ${target.host}:${target.port}/${target.databaseName}; system_identifier=${identity.systemIdentifier}\n`,
+            );
+          }
+          await appendFile(
+            process.env.GITHUB_ENV,
+            `TEST_DATABASE_SYSTEM_IDENTIFIER=${identifiers[0]}\nTEST_SHADOW_DATABASE_SYSTEM_IDENTIFIER=${identifiers[1]}\n`,
+          );
+          NODE
+      - run: npm run test:database-safety --workspace @novaedge/api
       - run: npm exec --workspace @novaedge/api -- prisma validate
-      - run: npm exec --workspace @novaedge/api -- prisma migrate diff --from-migrations prisma/migrations --to-schema prisma/schema.prisma --exit-code
+      - run: npm run db:diff --workspace @novaedge/api
       - run: docker compose --env-file .env.example config --quiet
       - run: docker compose -f docker-compose.production.yml config --quiet
       - run: npm run db:deploy --workspace @novaedge/api

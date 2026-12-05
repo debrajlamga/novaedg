@@ -21,6 +21,10 @@ import {
 } from "./m9-tls.js";
 import { rotateStoredTlsKeys } from "./tls-key-rotation.js";
 import { createPrismaClient } from "./database.js";
+import {
+  getTestDatabaseUrl as getVerifiedTestDatabaseUrl,
+  verifyTestDatabaseIdentity as verifyVerifiedTestDatabaseIdentity,
+} from "./test-database-safety.js";
 import { dnskeyDsDigest } from "./dnssec.js";
 import { ACCESS_COOKIE, digestToken } from "./security.js";
 import {
@@ -588,95 +592,79 @@ async function waitForCondition(
 }
 
 function getTestDatabaseUrl(): string {
-  const databaseUrl = process.env.TEST_DATABASE_URL;
-  if (!databaseUrl) {
-    throw new Error("TEST_DATABASE_URL must point to a dedicated local test database");
-  }
-  const parsedUrl = new URL(databaseUrl);
-  if (!["localhost", "127.0.0.1", "postgres"].includes(parsedUrl.hostname)) {
-    throw new Error("TEST_DATABASE_URL must use a local PostgreSQL host");
-  }
-  const databaseName = decodeURIComponent(parsedUrl.pathname.slice(1));
-  if (databaseName === "novaedge_m2_dev") {
-    throw new Error("TEST_DATABASE_URL must never target novaedge_m2_dev");
-  }
-  if (!/_test$/.test(databaseName)) {
-    throw new Error("TEST_DATABASE_URL database name must end in _test");
-  }
-  const applicationDatabaseUrl = process.env.DATABASE_URL;
-  if (applicationDatabaseUrl) {
-    const applicationDatabaseName = decodeURIComponent(
-      new URL(applicationDatabaseUrl).pathname.slice(1),
-    );
-    if (databaseName === applicationDatabaseName) {
-      throw new Error(
-        "TEST_DATABASE_URL must be separate from the DATABASE_URL database",
-      );
-    }
-  }
-  return databaseUrl;
+  return getVerifiedTestDatabaseUrl();
 }
 
 async function verifyTestDatabaseIdentity(
   prisma: PrismaClient,
   databaseUrl: string,
 ): Promise<void> {
-  const expectedDatabase = decodeURIComponent(new URL(databaseUrl).pathname.slice(1));
-  const rows = await prisma.$queryRaw<readonly { databaseName: string }[]>`
-    SELECT current_database() AS "databaseName"
-  `;
-  if (rows[0]?.databaseName !== expectedDatabase ||
-    rows[0].databaseName === "novaedge_m2_dev") {
-    throw new Error("Connected PostgreSQL identity does not match the isolated test database URL");
-  }
+  await verifyVerifiedTestDatabaseIdentity(prisma, databaseUrl);
 }
 
 test("integration tests refuse non-local or non-dedicated databases", () => {
-  const originalDatabaseUrl = process.env.TEST_DATABASE_URL;
-  const originalApplicationDatabaseUrl = process.env.DATABASE_URL;
+  const keys = [
+    "DATABASE_URL",
+    "TEST_DATABASE_URL",
+    "TEST_DATABASE_NAME",
+    "TEST_DATABASE_HOST",
+    "TEST_DATABASE_PORT",
+    "TEST_DATABASE_SYSTEM_IDENTIFIER",
+    "TEST_DATABASE_ENVIRONMENT",
+    "TEST_DATABASE_DISPOSABLE",
+    "TEST_DATABASE_RUN_ID",
+  ] as const;
+  const originalValues = new Map(keys.map((key) => [key, process.env[key]]));
+  const runId = "m14_5_run_001";
+  const databaseName = `novaedge_${runId}_test`;
   try {
-    process.env.DATABASE_URL =
-      "postgresql://app:app@127.0.0.1:5432/novaedge_dev";
-    process.env.TEST_DATABASE_URL =
-      "postgresql://test:test@127.0.0.1:5432/novaedge_test?schema=public";
+    process.env.DATABASE_URL = `postgresql://app:app@127.0.0.1:5432/${databaseName}`;
+    process.env.TEST_DATABASE_URL = `postgresql://test:test@127.0.0.1:5432/${databaseName}?schema=public`;
+    process.env.TEST_DATABASE_NAME = databaseName;
+    process.env.TEST_DATABASE_HOST = "127.0.0.1";
+    process.env.TEST_DATABASE_PORT = "5432";
+    process.env.TEST_DATABASE_SYSTEM_IDENTIFIER = "1234567890";
+    process.env.TEST_DATABASE_ENVIRONMENT = "test";
+    process.env.TEST_DATABASE_DISPOSABLE = "true";
+    process.env.TEST_DATABASE_RUN_ID = runId;
     assert.equal(getTestDatabaseUrl(), process.env.TEST_DATABASE_URL);
 
     process.env.TEST_DATABASE_URL =
       "postgresql://test:test@database.example:5432/novaedge_test?schema=public";
-    assert.throws(getTestDatabaseUrl, /local PostgreSQL host/);
+    assert.throws(getTestDatabaseUrl, /approved local PostgreSQL host/);
 
+    process.env.TEST_DATABASE_HOST = "localhost";
     process.env.TEST_DATABASE_URL =
       "postgresql://test:test@localhost:5432/novaedge?schema=public";
-    assert.throws(getTestDatabaseUrl, /end in _test/);
+    assert.throws(getTestDatabaseUrl, /uniquely named disposable _test database/);
 
+    process.env.TEST_DATABASE_HOST = "127.0.0.1";
     process.env.TEST_DATABASE_URL =
       "postgresql://test:test@127.0.0.1:5432/novaedge_dev";
-    assert.throws(getTestDatabaseUrl, /end in _test/);
+    process.env.TEST_DATABASE_NAME = "novaedge_dev";
+    assert.throws(getTestDatabaseUrl, /uniquely named disposable _test database/);
 
     process.env.TEST_DATABASE_URL =
       "postgresql://test:test@127.0.0.1:5432/novaedge_m2_dev";
-    assert.throws(getTestDatabaseUrl, /novaedge_m2_dev/);
+    process.env.TEST_DATABASE_NAME = "novaedge_m2_dev";
+    assert.throws(getTestDatabaseUrl, /uniquely named disposable _test database/);
 
     process.env.DATABASE_URL =
-      "postgresql://app:app@127.0.0.1:5432/novaedge_test";
+      "postgresql://app:app@127.0.0.1:5432/novaedge_m2_dev";
     process.env.TEST_DATABASE_URL =
-      "postgresql://test:test@localhost:5432/novaedge_test?schema=public";
-    assert.throws(getTestDatabaseUrl, /separate from the DATABASE_URL database/);
+      `postgresql://test:test@127.0.0.1:5432/${databaseName}?schema=public`;
+    process.env.TEST_DATABASE_NAME = databaseName;
+    assert.throws(getTestDatabaseUrl, /DATABASE_URL conflicts/);
   } finally {
-    if (originalDatabaseUrl === undefined) {
-      delete process.env.TEST_DATABASE_URL;
-    } else {
-      process.env.TEST_DATABASE_URL = originalDatabaseUrl;
-    }
-    if (originalApplicationDatabaseUrl === undefined) {
-      delete process.env.DATABASE_URL;
-    } else {
-      process.env.DATABASE_URL = originalApplicationDatabaseUrl;
+    for (const [key, value] of originalValues) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
     }
   }
 });
 
 async function clearTestData(prisma: PrismaClient): Promise<void> {
+  await verifyTestDatabaseIdentity(prisma, getTestDatabaseUrl());
   await prisma.$executeRaw`
     TRUNCATE TABLE "ProxyCachePurgeRequest",
       "ProxyTrafficMinute",
@@ -742,8 +730,12 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   const app = createAppServer(config, prisma);
   await app.ready();
   suite.after(async () => {
-    await clearTestData(prisma);
-    await app.close();
+    try {
+      await clearTestData(prisma);
+    } finally {
+      await app.close();
+      await prisma.$disconnect();
+    }
   });
 
   await suite.test("allows browser preflight for DDoS policy updates", async () => {
@@ -759,6 +751,29 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     assert.equal(preflight.statusCode, 204);
     assert.match(preflight.headers["access-control-allow-methods"] ?? "", /\bPUT\b/);
     assert.equal(preflight.headers["access-control-allow-origin"], origin);
+  });
+
+  await suite.test("refuses destructive test cleanup when PostgreSQL identity mismatches", async () => {
+    const organization = await prisma.organization.create({
+      data: { name: "Cleanup guard test", slug: `cleanup-guard-${randomUUID().slice(0, 8)}` },
+    });
+    const originalSystemIdentifier = process.env.TEST_DATABASE_SYSTEM_IDENTIFIER;
+    try {
+      process.env.TEST_DATABASE_SYSTEM_IDENTIFIER = "0000000000";
+      await assert.rejects(
+        clearTestData(prisma),
+        /system identity does not match/,
+      );
+      assert.ok(await prisma.organization.findUnique({ where: { id: organization.id } }));
+    } finally {
+      if (originalSystemIdentifier === undefined) {
+        delete process.env.TEST_DATABASE_SYSTEM_IDENTIFIER;
+      } else {
+        process.env.TEST_DATABASE_SYSTEM_IDENTIFIER = originalSystemIdentifier;
+      }
+      await verifyTestDatabaseIdentity(prisma, getTestDatabaseUrl());
+      await prisma.organization.deleteMany({ where: { id: organization.id } });
+    }
   });
 
   await suite.test("TLS key rotation safely resumes and verifies encrypted records", async () => {
@@ -1761,6 +1776,196 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         (await prisma.botManagementPolicy.findUniqueOrThrow({ where: { id: saved.id } })).status,
         "PENDING",
       );
+    });
+
+    await organizationSuite.test("advanced firewall policies enforce tenant RBAC, normalization, history and acknowledgement state", async (firewallSuite) => {
+      let proxyApplicationId = "";
+      firewallSuite.after(async () => {
+        if (!proxyApplicationId) return;
+        await prisma.firewallSecurityEvent.deleteMany({ where: { proxyApplicationId } });
+        await prisma.firewallPolicyVersion.deleteMany({
+          where: { policy: { proxyApplicationId } },
+        });
+        await prisma.firewallPolicy.deleteMany({ where: { proxyApplicationId } });
+        await prisma.proxyApplication.deleteMany({ where: { id: proxyApplicationId } });
+      });
+      const suffix = randomUUID();
+      const proxyApplication = await prisma.proxyApplication.create({
+        data: {
+          organizationId,
+          name: "Advanced Firewall API test",
+          slug: `firewall-api-${suffix.slice(0, 8)}`,
+        },
+      });
+      proxyApplicationId = proxyApplication.id;
+      const hostname = `firewall-${suffix.slice(0, 8)}.example.test`;
+      await prisma.proxyHostname.create({
+        data: {
+          organizationId,
+          proxyApplicationId,
+          hostname,
+          status: "PENDING",
+          verificationStatus: "PENDING",
+          enabled: false,
+        },
+      });
+      const endpoint = `/api/v1/proxy-applications/${proxyApplicationId}/firewall`;
+      const policy = {
+        hostname,
+        enabled: true,
+        defaultAction: "ALLOW",
+        rules: [{
+          id: randomUUID(),
+          name: "Block documentation range",
+          priority: 10,
+          network: "192.0.2.129/24",
+          action: "BLOCK",
+          enabled: true,
+          startsAt: null,
+          expiresAt: null,
+        }],
+      };
+      const anonymousRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+      });
+      assert.equal(anonymousRead.statusCode, 401);
+      const viewerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: policy,
+      });
+      assert.equal(viewerWrite.statusCode, 403);
+      const invalidNetwork = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          ...policy,
+          rules: [{ ...policy.rules[0], network: "192.0.2.0/33" }],
+        },
+      });
+      assert.equal(invalidNetwork.statusCode, 400);
+      const ownerWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: policy,
+      });
+      assert.equal(ownerWrite.statusCode, 200, ownerWrite.body);
+      const saved = ownerWrite.json<{
+        policy: {
+          id: string;
+          hostname: string;
+          version: number;
+          status: string;
+          rules: Array<{ network: string }>;
+        };
+      }>().policy;
+      assert.equal(saved.version, 1);
+      assert.equal(saved.status, "PENDING");
+      assert.equal(saved.hostname, hostname);
+      assert.equal(saved.rules[0]?.network, "192.0.2.0/24");
+      assert.equal(
+        await prisma.firewallPolicyVersion.count({ where: { policyId: saved.id } }),
+        1,
+      );
+      const duplicateNetwork = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          ...policy,
+          rules: [
+            policy.rules[0],
+            { ...policy.rules[0], id: randomUUID(), action: "ALLOW" },
+          ],
+        },
+      });
+      assert.equal(duplicateNetwork.statusCode, 400);
+      const ownerUpdate = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, defaultAction: "LOG", rules: [] },
+      });
+      assert.equal(ownerUpdate.statusCode, 200);
+      assert.equal(ownerUpdate.json<{ policy: { version: number } }>().policy.version, 2);
+      const viewerRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/firewall/policies/${saved.id}/rollback?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(viewerRollback.statusCode, 403);
+      const ownerRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/firewall/policies/${saved.id}/rollback?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(ownerRollback.statusCode, 200, ownerRollback.body);
+      const restored = ownerRollback.json<{
+        policy: { version: number; defaultAction: string; status: string };
+      }>().policy;
+      assert.equal(restored.version, 3);
+      assert.equal(restored.defaultAction, "ALLOW");
+      assert.equal(restored.status, "PENDING");
+      const history = await app.inject({
+        method: "GET",
+        url: `/api/v1/firewall/policies/${saved.id}/history?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(history.statusCode, 200);
+      assert.equal(history.json<{ versions: unknown[] }>().versions.length, 3);
+      const ownerRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(ownerRead.statusCode, 200);
+      const readData = ownerRead.json<{
+        policies: Array<{ id: string }>;
+        intelligence: { asn: { available: boolean }; geoip: { available: boolean } };
+        pipeline: string[];
+      }>();
+      assert.equal(readData.policies.length, 1);
+      assert.equal(readData.intelligence.asn.available, false);
+      assert.equal(readData.intelligence.geoip.available, false);
+      assert.deepEqual(readData.pipeline, [
+        "DDOS",
+        "BOT_MANAGEMENT",
+        "ADVANCED_FIREWALL",
+        "RATE_LIMITING",
+        "WAF",
+        "CACHE",
+        "ORIGIN",
+      ]);
+      const outsiderRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderRead.statusCode, 404);
+      const crossTenantRead = await app.inject({
+        method: "GET",
+        url: `${endpoint}?organizationId=${randomUUID()}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(crossTenantRead.statusCode, 404);
+      const pendingActivation = await app.inject({
+        method: "POST",
+        url: `${endpoint}/activate?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(pendingActivation.statusCode, 400);
+      assert.match(pendingActivation.body, /no_eligible_hostname/);
+      const stillPending = await prisma.firewallPolicy.findUniqueOrThrow({
+        where: { id: saved.id },
+      });
+      assert.equal(stillPending.status, "PENDING");
+      assert.equal(stillPending.runtimeHash, null);
     });
 
     const createdKey = await app.inject({

@@ -27,11 +27,20 @@ services:
     command:
       - npm
       - run
-      - db:deploy
+      - db:dev-deploy
       - --workspace
       - "@novaedge/api"
     environment:
+      NODE_ENV: development
+      DEPLOYMENT_ENVIRONMENT: local_docker
       DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+      DEVELOPMENT_DATABASE_URL: ${DEVELOPMENT_DATABASE_URL:-}
+      DEVELOPMENT_DATABASE_NAME: ${DEVELOPMENT_DATABASE_NAME:-}
+      DEVELOPMENT_DATABASE_HOST: ${DEVELOPMENT_DATABASE_HOST:-}
+      DEVELOPMENT_DATABASE_PORT: ${DEVELOPMENT_DATABASE_PORT:-}
+      DEVELOPMENT_DATABASE_SYSTEM_IDENTIFIER: ${DEVELOPMENT_DATABASE_SYSTEM_IDENTIFIER:-}
+      DEVELOPMENT_DATABASE_ENVIRONMENT: ${DEVELOPMENT_DATABASE_ENVIRONMENT:-development}
+      DEVELOPMENT_MIGRATIONS_AUTHORIZED: ${DEVELOPMENT_MIGRATIONS_AUTHORIZED:-false}
     depends_on:
       postgres:
         condition: service_healthy

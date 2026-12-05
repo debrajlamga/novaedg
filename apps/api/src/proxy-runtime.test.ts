@@ -25,6 +25,7 @@ import {
   type ProxyLogFields,
   type ProxyWafEventSink,
   type ProxyRateLimitEventSink,
+  type ProxyFirewallEventSink,
 } from "./proxy-runtime.js";
 import {
   parseProxyConfiguration,
@@ -33,6 +34,7 @@ import {
   type ProxyRouteRateLimit,
   type ProxyRouteDdosProtection,
   type ProxyRouteBotManagement,
+  type ProxyRouteFirewall,
 } from "./proxy-config.js";
 import type { RateLimitStorage } from "./rate-limit-engine.js";
 import type { DdosProtectionStorage } from "./ddos-protection.js";
@@ -203,6 +205,8 @@ async function createTestProxy(
     readonly ddosProtectionStorage?: DdosProtectionStorage;
     readonly botManagementPolicy?: ProxyRouteBotManagement;
     readonly botManagement?: BotManagementEngine;
+    readonly firewall?: ProxyRouteFirewall;
+    readonly firewallEvents?: ProxyFirewallEventSink;
   } = {},
 ): Promise<TestProxy> {
   const origin = http.createServer(handler);
@@ -213,7 +217,7 @@ async function createTestProxy(
     maxRequestBodyBytes: options.maxRequestBodyBytes ?? 1024 * 1024,
     maxConcurrentRequests: options.maxConcurrentRequests ?? 100,
     routes: [{
-      ...(options.cacheSettings || options.analytics || options.waf || options.rateLimits || options.ddosProtection || options.botManagementPolicy
+      ...(options.cacheSettings || options.analytics || options.waf || options.rateLimits || options.ddosProtection || options.botManagementPolicy || options.firewall
         ? {
           applicationId: cacheApplicationId,
           organizationId: cacheOrganizationId,
@@ -222,6 +226,7 @@ async function createTestProxy(
           ...(options.rateLimits ? { rateLimits: [...options.rateLimits] } : {}),
           ...(options.ddosProtection ? { ddosProtection: options.ddosProtection } : {}),
           ...(options.botManagementPolicy ? { botManagement: options.botManagementPolicy } : {}),
+          ...(options.firewall ? { firewall: options.firewall } : {}),
         }
         : {}),
       hostname: "app.example.test",
@@ -237,6 +242,12 @@ async function createTestProxy(
     ...(options.cacheStorage ? { cacheStorage: options.cacheStorage } : {}),
     ...(options.analytics ? { analytics: options.analytics } : {}),
     ...(options.wafEvents ? { wafEvents: options.wafEvents } : {}),
+    ...(options.firewallEvents
+      ? {
+        firewallEvents: options.firewallEvents,
+        firewallSecret: "proxy-firewall-test-secret-0123456789",
+      }
+      : {}),
     ...(options.rateLimitStorage ? { rateLimitStorage: options.rateLimitStorage } : {}),
     ...(options.rateLimits ? { rateLimitSecret: "test-secret-with-sufficient-length" } : {}),
     ...(options.rateLimitEvents ? { rateLimitEvents: options.rateLimitEvents } : {}),
@@ -876,6 +887,172 @@ test("WAF blocks malicious requests before origin forwarding and persists decisi
     const safe = await fetchRoute(proxy, "/search?q=green-tea", {});
     assert.equal(safe.status, 200);
     assert.equal(await safe.text(), "origin-reached");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("advanced firewall blocks before cache and origin and records privacy-safe events", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-firewall-cache-"));
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  let originRequests = 0;
+  const firewallPolicyId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  const firewallRuleId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: firewallRuleId,
+      policyId: firewallPolicyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 10,
+      network: "127.0.0.1",
+      action: "BLOCK",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  const seed = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength("cached-origin")),
+      "cache-control": "max-age=60",
+    });
+    response.end("cached-origin");
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+  });
+  try {
+    const seededResponse = await fetchRoute(seed, "/shared");
+    assert.equal(seededResponse.status, 200);
+    await seededResponse.text();
+  } finally {
+    await seed.close();
+  }
+
+  const persisted: Array<Parameters<ProxyFirewallEventSink["record"]>[0]> = [];
+  const blockedProxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected origin response");
+  }, {
+    cacheSettings: cacheSettings(),
+    cacheStorage,
+    firewall,
+    firewallEvents: { record: (event) => persisted.push(event) },
+  });
+  try {
+    const blocked = await fetchRoute(blockedProxy, "/shared", {
+      headers: { "x-forwarded-for": "203.0.113.99" },
+    });
+    assert.equal(blocked.status, 403);
+    assert.match(await blocked.text(), /firewall_blocked/);
+    assert.equal(originRequests, 1);
+    assert.equal(cacheStorage.metrics({
+      organizationId: cacheOrganizationId,
+      applicationId: cacheApplicationId,
+    }).hits, 0);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.ruleId, firewallRuleId);
+    assert.equal(persisted[0]?.action, "BLOCK");
+    assert.equal(persisted[0]?.matchedNetwork, "127.0.0.1");
+    assert.equal(persisted[0]?.sourceIdentityHash.includes("127.0.0.1"), false);
+    assert.match(persisted[0]?.sourceIdentityHash ?? "", /^[a-f0-9]{64}$/);
+  } finally {
+    await blockedProxy.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("firewall ignores spoofed forwarded identities and ALLOW does not bypass WAF", async () => {
+  let originRequests = 0;
+  const firewallPolicyId = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+      policyId: firewallPolicyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 10,
+      network: "203.0.113.99",
+      action: "BLOCK",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, {
+    firewall,
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [{
+        id: "test-sqli",
+        version: 1,
+        category: "SQLI",
+        action: "BLOCK",
+        priority: 10,
+        literals: ["union select"],
+      }],
+    },
+  });
+  try {
+    const spoofed = await fetchRoute(proxy, "/safe", {
+      headers: { "x-forwarded-for": "203.0.113.99" },
+    });
+    assert.equal(spoofed.status, 200);
+    assert.equal(await spoofed.text(), "origin-reached");
+
+    const firewallAllow: ProxyRouteFirewall = {
+      ...firewall,
+      rules: [{
+        ...firewall.rules[0]!,
+        network: "127.0.0.1",
+        action: "ALLOW",
+      }],
+    };
+    const allowProxy = await createTestProxy((_request, response) => {
+      originRequests += 1;
+      response.end("unexpected origin response");
+    }, {
+      firewall: firewallAllow,
+      waf: {
+        enabled: true,
+        maxInspectionBodyBytes: 65_536,
+        rules: [{
+          id: "test-sqli",
+          version: 1,
+          category: "SQLI",
+          action: "BLOCK",
+          priority: 10,
+          literals: ["union select"],
+        }],
+      },
+    });
+    try {
+      const wafBlocked = await fetchRoute(allowProxy, "/search?q=union%20select", {});
+      assert.equal(wafBlocked.status, 403);
+      assert.match(await wafBlocked.text(), /waf_blocked/);
+      assert.equal(originRequests, 1);
+    } finally {
+      await allowProxy.close();
+    }
   } finally {
     await proxy.close();
   }

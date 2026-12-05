@@ -38,7 +38,10 @@ unique constraints and indexes enforce referential and lookup invariants.
 
 ## Migration policy
 
-Prisma schema changes are paired with SQL migrations. Production uses
-`prisma migrate deploy`; development uses `prisma migrate dev`. The only
-applied migration is the initial schema migration against the isolated local
-development database. No production database operation was run.
+Prisma schema changes are paired with SQL migrations. Use `npm run db:deploy`
+only with a verified disposable test database, `npm run db:dev-deploy` only
+with explicit development identity and authorization, and the production
+Compose migration wrapper only with explicit production identity and
+authorization. Direct Prisma migration and `prisma db` commands are blocked.
+The initial schema migration was historically applied to a local development
+database; no production database operation was run for M2.

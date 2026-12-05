@@ -5,6 +5,10 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 import { createPrismaClient } from "./database.js";
 import {
+  getTestDatabaseUrl,
+  verifyTestDatabaseIdentity,
+} from "./test-database-safety.js";
+import {
   PostgresDdosProtectionStorage,
   type DdosDecision,
 } from "./ddos-protection.js";
@@ -21,35 +25,16 @@ interface WorkerInput {
 }
 
 function testDatabaseUrl(): string {
-  const value = process.env.TEST_DATABASE_URL;
-  if (!value) {
-    throw new Error("TEST_DATABASE_URL must point to a dedicated local test database");
-  }
-  const url = new URL(value);
-  const database = decodeURIComponent(url.pathname.slice(1));
-  if (
-    !["localhost", "127.0.0.1"].includes(url.hostname) ||
-    !/_test$/.test(database) ||
-    database === "novaedge_m2_dev"
-  ) {
-    throw new Error("DDoS integration tests require a local _test database");
-  }
-  const applicationUrl = process.env.DATABASE_URL;
-  if (
-    applicationUrl &&
-    decodeURIComponent(new URL(applicationUrl).pathname.slice(1)) === database
-  ) {
-    throw new Error("TEST_DATABASE_URL must be separate from DATABASE_URL");
-  }
-  return value;
+  return getTestDatabaseUrl();
 }
 
 async function workerMain(): Promise<void> {
   const input = JSON.parse(process.argv[2] ?? "") as WorkerInput;
-  const databaseUrl = process.env.TEST_DATABASE_URL;
-  if (!databaseUrl) throw new Error("TEST_DATABASE_URL is required in DDoS worker");
+  const databaseUrl = getTestDatabaseUrl();
   const prisma = createPrismaClient(databaseUrl);
   try {
+    await prisma.$connect();
+    await verifyTestDatabaseIdentity(prisma, databaseUrl);
     const storage = new PostgresDdosProtectionStorage(
       prisma,
       "m12-disposable-integration-identity-secret",
@@ -157,6 +142,7 @@ if (process.env.DDOS_STORAGE_WORKER === "1") {
     let organizationCreated = false;
     try {
       await prisma.$connect();
+      await verifyTestDatabaseIdentity(prisma, databaseUrl);
       const databaseIdentity = await prisma.$queryRaw<Array<{
         databaseName: string;
         serverVersion: string;
@@ -167,8 +153,11 @@ if (process.env.DDOS_STORAGE_WORKER === "1") {
           (SELECT system_identifier::text FROM pg_control_system()) AS "systemIdentifier"
       `;
       assert.equal(databaseIdentity[0]?.databaseName, databaseName);
-      assert.notEqual(databaseIdentity[0]?.databaseName, "novaedge_m2_dev");
-      assert.ok(databaseIdentity[0]?.systemIdentifier);
+      assert.equal(databaseIdentity[0]?.databaseName, process.env.TEST_DATABASE_NAME);
+      assert.equal(
+        databaseIdentity[0]?.systemIdentifier,
+        process.env.TEST_DATABASE_SYSTEM_IDENTIFIER,
+      );
       console.log(
         `Verified disposable PostgreSQL ${parsedUrl.hostname}:${parsedUrl.port}/${databaseName}; version=${databaseIdentity[0]?.serverVersion}; system_identifier=${databaseIdentity[0]?.systemIdentifier}`,
       );
@@ -787,10 +776,14 @@ if (process.env.DDOS_STORAGE_WORKER === "1") {
       assert.match(slowMitigation.sourceKey, /^[a-f0-9]{64}$/);
       assert.notEqual(slowMitigation.sourceKey, "198.51.100.50");
     } finally {
-      if (organizationCreated) {
-        await prisma.organization.deleteMany({ where: { id: organizationId } });
+      try {
+        if (organizationCreated) {
+          await verifyTestDatabaseIdentity(prisma, databaseUrl);
+          await prisma.organization.deleteMany({ where: { id: organizationId } });
+        }
+      } finally {
+        await prisma.$disconnect();
       }
-      await prisma.$disconnect();
     }
   });
 }

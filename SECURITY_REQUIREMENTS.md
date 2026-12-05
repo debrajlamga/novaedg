@@ -194,3 +194,160 @@ Protect customer accounts, domain control, provider credentials, origin systems,
 - Webhooks reject invalid signatures and duplicate events safely.
 - Rate-limit behavior is verified.
 - Admin privileged action is audited.
+
+## M14 Advanced Firewall
+
+- Use only `request.socket.remoteAddress` as firewall source identity. Do not
+  trust `X-Forwarded-For`, `Forwarded`, or similar headers unless a separate
+  authenticated trusted-proxy configuration is verified.
+- Validate IPv4/IPv6 addresses and CIDRs safely. Reject malformed, ambiguous,
+  duplicate, conflicting or out-of-range rules and bound policy/rule counts.
+- Evaluate in deterministic priority order. Expired rules are inactive;
+  scheduled rules are inactive until their start time.
+- Run DDoS → Bot Management → Advanced Firewall → rate limiting → WAF →
+  cache → origin. A firewall block prevents cache lookup and origin forwarding.
+- Persist HMAC-derived source hashes and redacted rule/network metadata only.
+  Never store raw source IP addresses, forwarded headers, cookies or credentials.
+- Require tenant isolation, server-side RBAC, audit logging, version history,
+  rollback, eligible-hostname checks and matching runtime generation/hash
+  acknowledgement for ACTIVE status.
+- ASN and GeoIP enforcement remain unavailable until genuine, freshness-
+  bounded, authoritative datasets/providers are integrated with safe updates
+  and rollback. Never manufacture country, region or ASN values.
+
+## M14.1 Database incident safeguards
+
+- Never run Prisma migration or database-test commands without an explicit
+  disposable `TEST_DATABASE_URL`, matching `TEST_DATABASE_NAME` ending in
+  `_test`, and expected PostgreSQL `TEST_DATABASE_SYSTEM_IDENTIFIER`.
+- Reject development/production/unknown names, non-loopback migration targets,
+  missing identity values and a conflicting `DATABASE_URL`. Do not fall back
+  to `DATABASE_URL`; pass only the explicitly verified test URL to Prisma.
+- Immediately before migration, connect with server-enforced read-only mode
+  and verify `current_database()`, PostgreSQL system identifier and
+  `default_transaction_read_only`. Print only sanitized identity.
+- The migration wrapper permits only `migrate deploy` and read-only
+  `migrate status`. Do not restore, roll back, reset, truncate or otherwise
+  modify the incident development database without explicit authorization.
+- M14.1 confirmed 20 successful incident-window migrations through M14,
+  schema changes, and six baseline WAF records inserted by the M10 migration.
+  There is no before-state proving whether any other pre-existing data was
+  affected. Preserve this limitation; do not claim the development database
+  is safe or recovered.
+
+## M14.2 backup discovery and recovery assessment
+
+- Keep all original-database inspection read-only. Verify the database name
+  and PostgreSQL system identifier and require
+  `default_transaction_read_only=on` before querying it.
+- The M14.2 inspection found no accessible PostgreSQL dump/archive, configured
+  project backup provider, backup service or local WAL archive. The database
+  reports `archive_mode=off`; `pg_stat_archiver` reports zero archived WAL.
+- Two Coolify backup volumes could not be enumerated because their host data
+  paths denied access. Do not infer their contents or provenance and do not
+  inspect them through elevated privileges without explicit authorization.
+- No verified backup was suitable for isolated restore or comparison. No
+  clone or recovery operation was performed. The recommendation remains
+  **INSUFFICIENT EVIDENCE** until authorized backup metadata or an authoritative
+  source is available.
+- Preserve the M14.1 migration wrapper and its mandatory explicit URL/name/
+  system-identifier checks. Do not run any migration, rollback, reset, restore,
+  truncate or other write against `novaedge_m2_dev`.
+
+## M14.3 Coolify backup-volume evidence
+
+- Inspect the Coolify backup volumes through a read-only mount only. Do not
+  change volume contents, host permissions, ownership, Docker or Coolify
+  configuration.
+- M14.3 confirmed both named local volumes and their Coolify backup-storage
+  mount paths. A non-root, network-isolated helper with read-only mounts found
+  zero files, directories or bytes in each volume; no database backup or WAL
+  candidate was present to validate or restore.
+- No disposable PostgreSQL environment was created because there was no
+  candidate backup. Do not infer that application data was preserved or lost
+  from the empty volumes. The original development database was not accessed
+  or modified during this volume inspection.
+- Recovery is unavailable from the identified local sources. An unconfigured
+  external or manual copy cannot be ruled out; verify any newly supplied
+  candidate independently and restore only to a newly verified isolated
+  database. Never restore to `novaedge_m2_dev` without separate explicit
+  authorization.
+
+## M14.4 External backup and incident disposition
+
+- Do not access external backup accounts without an existing authorized
+  read-only connector or configuration. Never guess credentials or create
+  backup resources. Record when a Coolify destination or external account
+  cannot be inspected.
+- M14.4 found `BACKUP_ENABLED=false`, an unset provider/retention, no backup
+  service in Compose, no repository backup job, no configured standard
+  object-storage/backup client, no NAS mount, and PostgreSQL `archive_mode=off`.
+  The system `dpkg-db-backup` timer is for OS package state, not NOVAEDGE.
+- Coolify's authenticated backup-destination settings were not accessible
+  through an authorized read-only path. Empty local backup volumes do not
+  prove that no remote destination exists.
+- The incident's application-data impact remains **UNKNOWN / INSUFFICIENT
+  EVIDENCE**. Current row counts are not a pre-incident baseline. The M14.4
+  recovery recommendation is **RECOVERY UNAVAILABLE from inspected/accessed
+  sources**, not absolute impossibility. Keep the incident unresolved and do
+  not claim data loss, data preservation, database safety or recovery.
+- The M14.1 fail-closed migration wrapper remains mandatory. Missing explicit
+  test-target configuration and a conflict with `DATABASE_URL` must stop
+  before Prisma. Do not run any migration or write against
+  `novaedge_m2_dev`; any restore candidate must first be verified and tested
+  only in a uniquely identified disposable PostgreSQL environment.
+
+## M14.5 Database target and migration safeguards
+
+- Prisma config must not load `.env` to select a datasource. `TEST_DATABASE_URL`
+  is never silently ignored; test operations require a unique disposable
+  database name containing `TEST_DATABASE_RUN_ID`, explicit URL/name/host/port,
+  PostgreSQL system identifier, `TEST_DATABASE_ENVIRONMENT=test` and
+  `TEST_DATABASE_DISPOSABLE=true`. Conflicting application, development or
+  production target configuration fails closed.
+- The test migration and integration-test wrappers verify the actual database
+  name, selected server address/port, PostgreSQL system identifier and read-only
+  state before starting Prisma or test work. Only then is the validated URL
+  pinned into a child environment. `.env` is not a fallback or override.
+- `npm run db:deploy`, `db:migrate` and `db:status` use the test-only safety
+  wrapper. `npm run db:diff` requires a separately verified run-specific
+  disposable shadow database. Direct Prisma `migrate` commands without a
+  matching wrapper marker and all direct `prisma db` commands are blocked.
+  `migrate dev`, `reset`, `resolve`, `db push`, `db pull` and `db execute` are
+  not supported through this workflow.
+- Development and production migrations use separate wrappers and explicit
+  target identities. They require a matching `NODE_ENV`/deployment environment
+  and explicit authorization flags. Their target URL must match the application
+  database identity; no `.env`-selected fallback is accepted.
+- Database-backed test suites run through a preflight runner. Workers verify
+  their own target before writes, and destructive fixture cleanup repeats the
+  identity check immediately before deletion or truncation. Test and migration
+  logs redact PostgreSQL URL credentials.
+- TLS key rotation is treated as a database-writing maintenance operation:
+  it requires an explicitly authorized matching database name, host, port,
+  PostgreSQL system identifier and deployment environment. It rejects
+  `novaedge_m2_dev` before opening a database connection.
+- M14.5.1 verification used a fresh PostgreSQL 17.12 instance with a run-
+  specific volume/network, unique test and shadow databases, and a loopback-
+  only published port. Read-only preflight verified database name, host, port,
+  server address, PostgreSQL system identifier, test environment and
+  disposable designation before migrations and test execution. The guarded
+  wrapper applied 30 migrations; API tests passed 218/218 with no skips.
+  A cleanup regression confirmed destructive cleanup stops on a mismatched
+  system identifier.
+- The M14.5.1 guarded Prisma schema diff failed on actual schema/migration
+  drift; do not treat successful migration status as proof that Prisma schema
+  and migration history are equivalent. Gate #1 therefore failed and Gate #2
+  was withheld. Docker builds and npm audit were additionally blocked by
+  package/container registry network resolution or connection errors. These
+  environmental failures were not bypassed.
+- Safe local workflow: provision a unique disposable PostgreSQL test database
+  per run; read its system identifier from a read-only identity query; export
+  matching `TEST_DATABASE_*` metadata and set `DATABASE_URL` to the same test
+  target or leave it unset; then use `npm run db:deploy`,
+  `npm run test:database-safety`, or the guarded API test scripts. Do not run
+  raw `prisma migrate` or `prisma db` commands.
+- Preserve the M14 application-data impact as **UNKNOWN / INSUFFICIENT
+  EVIDENCE**. These safeguards prevent future ambiguous selection; they do not
+  recover or establish the pre-incident data state. M14.5.1 did not contact or
+  modify `novaedge_m2_dev`; M15 remains unstarted.

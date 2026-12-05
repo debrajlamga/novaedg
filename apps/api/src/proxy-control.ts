@@ -9,6 +9,7 @@ import {
   type ProxyConfiguration,
 } from "./proxy-config.js";
 import { ProxyConfigurationError } from "./proxy-config.js";
+import { parseStoredFirewallRules } from "./firewall-policy.js";
 
 export class ProxyControlError extends Error {
   constructor(
@@ -109,6 +110,10 @@ export async function generateProxyApplicationConfiguration(
     orderBy: [{ hostname: "asc" }, { id: "asc" }],
   });
   const botPolicies = await database.botManagementPolicy.findMany({
+    where: { organizationId, proxyApplicationId },
+    orderBy: [{ hostname: "asc" }, { id: "asc" }],
+  });
+  const firewallPolicies = await database.firewallPolicy.findMany({
     where: { organizationId, proxyApplicationId },
     orderBy: [{ hostname: "asc" }, { id: "asc" }],
   });
@@ -268,6 +273,47 @@ export async function generateProxyApplicationConfiguration(
               burstIntervalMs: policy.burstIntervalMs,
               mitigationSeconds: policy.mitigationSeconds,
               version: policy.version,
+            },
+          };
+        })(),
+        ...(() => {
+          const applicationPolicy = firewallPolicies.find((policy) => policy.hostname === "");
+          const hostnamePolicy = firewallPolicies.find((policy) => policy.hostname === hostname.hostname);
+          const applicablePolicies = [applicationPolicy, hostnamePolicy]
+            .filter((policy): policy is NonNullable<typeof policy> =>
+              policy !== undefined && policy.enabled,
+            );
+          if (applicablePolicies.length === 0) return {};
+          const defaultPolicy = hostnamePolicy && hostnamePolicy.enabled
+            ? hostnamePolicy
+            : applicationPolicy && applicationPolicy.enabled
+              ? applicationPolicy
+              : null;
+          if (!defaultPolicy) return {};
+          return {
+            firewall: {
+              enabled: true,
+              organizationId,
+              proxyApplicationId,
+              hostname: hostname.hostname,
+              defaultAction: defaultPolicy.defaultAction,
+              defaultPolicyId: defaultPolicy.id,
+              defaultPolicyVersion: defaultPolicy.version,
+              rules: applicablePolicies.flatMap((policy) =>
+                parseStoredFirewallRules(policy.rules)
+                  .filter((rule) => rule.enabled)
+                  .map((rule) => ({
+                    id: rule.id,
+                    policyId: policy.id,
+                    policyHostname: policy.hostname === "" ? null : policy.hostname,
+                    policyVersion: policy.version,
+                    priority: rule.priority,
+                    network: rule.network,
+                    action: rule.action,
+                    startsAt: rule.startsAt,
+                    expiresAt: rule.expiresAt,
+                  })),
+              ),
             },
           };
         })(),

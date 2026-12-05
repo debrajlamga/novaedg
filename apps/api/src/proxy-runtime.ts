@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { createHash, createHmac, randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import http, {
   type IncomingHttpHeaders,
@@ -63,6 +63,7 @@ import {
   getProxyRouteWafSettings,
   getProxyRouteRateLimits,
   getProxyRouteBotManagement,
+  getProxyRouteFirewall,
 } from "./proxy-config.js";
 import {
   evaluateRateLimit,
@@ -72,6 +73,8 @@ import {
 } from "./rate-limit-engine.js";
 import type { DdosProtectionStorage } from "./ddos-protection.js";
 import type { BotManagementEngine } from "./bot-management.js";
+import { evaluateFirewall } from "./firewall-engine.js";
+import { normalizeFirewallNetwork } from "./firewall-ip.js";
 
 export type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
 
@@ -163,6 +166,24 @@ export interface ProxyRateLimitEventSink {
   }) => Promise<void>;
 }
 
+export interface ProxyFirewallEventSink {
+  readonly record: (event: {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly policyId: string;
+    readonly hostname: string;
+    readonly ruleId: string | null;
+    readonly policyVersion: number;
+    readonly action: "ALLOW" | "BLOCK" | "LOG";
+    readonly sourceIdentityHash: string;
+    readonly ipFamily: 4 | 6;
+    readonly matchedNetwork: string | null;
+    readonly method: string;
+    readonly normalizedPath: string;
+    readonly correlationId: string;
+  }) => void;
+}
+
 export interface ProxyRuntimeOptions {
   readonly resolver?: OriginAddressResolver;
   readonly logger?: ProxyRuntimeLogger;
@@ -179,6 +200,8 @@ export interface ProxyRuntimeOptions {
   readonly rateLimitEvents?: ProxyRateLimitEventSink;
   readonly ddosProtectionStorage?: DdosProtectionStorage;
   readonly botManagement?: BotManagementEngine;
+  readonly firewallSecret?: string;
+  readonly firewallEvents?: ProxyFirewallEventSink;
 }
 
 export interface StartedProxyRuntime {
@@ -1389,6 +1412,69 @@ export async function createProxyHttpServer(
             });
             statusCode = 503;
             errorCategory = "bot_management_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+        }
+
+        const firewallSettings = getProxyRouteFirewall(selectedRoute);
+        if (firewallSettings?.enabled) {
+          const sourceIp = request.socket.remoteAddress;
+          if (!sourceIp) {
+            statusCode = 503;
+            errorCategory = "firewall_identity_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          try {
+            const decision = evaluateFirewall(firewallSettings, sourceIp, new Date());
+            if (
+              options.firewallEvents &&
+              (decision.ruleId !== null || decision.action !== "ALLOW")
+            ) {
+              if (!options.firewallSecret) {
+                throw new Error("firewall_event_identity_secret_unavailable");
+              }
+              const normalizedSource = normalizeFirewallNetwork(sourceIp).value;
+              const sourceIdentityHash = createHmac(
+                "sha256",
+                options.firewallSecret,
+              )
+                .update("novaedge:firewall:source:v1\0")
+                .update(normalizedSource)
+                .digest("hex");
+              options.firewallEvents.record({
+                organizationId: firewallSettings.organizationId,
+                applicationId: firewallSettings.proxyApplicationId,
+                policyId: decision.policyId,
+                hostname: selectedRoute.hostname,
+                ruleId: decision.ruleId,
+                policyVersion: decision.policyVersion,
+                action: decision.action,
+                sourceIdentityHash,
+                ipFamily: decision.sourceFamily,
+                matchedNetwork: decision.matchedNetwork,
+                method: (request.method ?? "OTHER").slice(0, 10),
+                normalizedPath: normalizedRequestPath.slice(0, 512),
+                correlationId: requestId.slice(0, 100),
+              });
+            }
+            if (decision.action === "BLOCK") {
+              statusCode = 403;
+              errorCategory = "firewall_blocked";
+              sendProxyError(response, requestId, statusCode, "firewall_blocked", addOutgoingBytes);
+              drainRequestBody();
+              return;
+            }
+          } catch (error) {
+            logger.error("Proxy firewall enforcement failed closed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            statusCode = 503;
+            errorCategory = "firewall_unavailable";
             sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
             drainRequestBody();
             return;
