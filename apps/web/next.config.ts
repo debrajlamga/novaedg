@@ -1,6 +1,12 @@
 import type { NextConfig } from "next";
 
+const distDir = process.env.NOVAEDGE_NEXT_DIST_DIR ?? ".next";
+if (!/^\.next(?:-[a-z0-9-]+)?$/.test(distDir)) {
+  throw new Error("NOVAEDGE_NEXT_DIST_DIR must be a .next-prefixed directory name");
+}
+
 const nextConfig: NextConfig = {
+  distDir,
   poweredByHeader: false,
   output: "standalone",
   allowedDevOrigins: ["127.0.0.1", "localhost"],

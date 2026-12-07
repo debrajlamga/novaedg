@@ -7,6 +7,7 @@ const jwtSecret = "test-only-secret-that-is-at-least-32-bytes";
 const baseEnvironment = {
   DATABASE_URL: databaseUrl,
   JWT_SECRET: jwtSecret,
+  INSTANCE_ID: "test-instance",
 };
 
 test("readConfig applies explicit local-only CORS defaults", () => {
@@ -14,6 +15,15 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     host: "127.0.0.1",
     nodeEnv: "development",
     port: 3001,
+    instanceId: "test-instance",
+    databasePoolMax: 10,
+    databasePoolIdleTimeoutMs: 30_000,
+    databasePoolConnectionTimeoutMs: 5_000,
+    serverDrainDelayMs: 3_000,
+    metricsEnabled: false,
+    metricsHost: "127.0.0.1",
+    metricsPort: 9090,
+    metricsToken: null,
     deploymentEnvironment: "local_development",
     deploymentEnabled: false,
     remoteDeploymentEnabled: false,
@@ -37,12 +47,21 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     acmeDirectoryUrl: null,
     acmeStagingDirectoryUrl: null,
     tlsEncryptionKeyProvider: null,
-    smtpHost: null,
-    smtpPort: null,
-    smtpSecure: false,
-    smtpUser: null,
-    smtpPass: null,
-    smtpFrom: null,
+    emailEncryptionKeyProvider: null,
+    emailVerificationRequired: true,
+    emailFromAddress: null,
+    smtpSubmissionEnabled: false,
+    smtpSubmissionHost: "127.0.0.1",
+    smtpSubmissionPort: 1587,
+    smtpTlsKeyPath: null,
+    smtpTlsCertPath: null,
+    smtpMaxMessageBytes: 10 * 1024 * 1024,
+    smtpMaxClients: 50,
+    smtpConnectionTimeoutMs: 30_000,
+    clamAvHost: "127.0.0.1",
+    clamAvPort: 3310,
+    clamAvTimeoutMs: 10_000,
+    supportBootstrapAdminEmails: [],
     githubRepository: null,
     githubDeploymentEnabled: false,
     productionDatabaseEnabled: false,
@@ -61,6 +80,11 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     workerConcurrency: 4,
     workerPollInterval: 30_000,
     workerMaxRetries: 8,
+    queueWorkerConcurrency: 2,
+    queuePollIntervalMs: 1_000,
+    queueJobLeaseMs: 60_000,
+    queueWorkerId: null,
+    queueWorkerToken: null,
     proxySyncDirectory: null,
     proxyLocalDevelopmentOriginAddresses: [],
     logLevel: "info",
@@ -75,6 +99,29 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     domainMonitorIntervalMs: 300_000,
     dnssecMasterKey: null,
   });
+});
+
+test("queue worker identity and token are required together and validated", () => {
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, QUEUE_WORKER_ID: "00000000-0000-4000-8000-000000000001" }),
+    /QUEUE_WORKER_ID and QUEUE_WORKER_TOKEN must be configured together/,
+  );
+  assert.throws(
+    () => readConfig({
+      ...baseEnvironment,
+      QUEUE_WORKER_ID: "00000000-0000-4000-8000-000000000001",
+      QUEUE_WORKER_TOKEN: "too-short",
+    }),
+    /Invalid environment configuration: QUEUE_WORKER_TOKEN/,
+  );
+  assert.equal(
+    readConfig({
+      ...baseEnvironment,
+      QUEUE_WORKER_ID: "00000000-0000-4000-8000-000000000001",
+      QUEUE_WORKER_TOKEN: "A".repeat(43),
+    }).queueWorkerId,
+    "00000000-0000-4000-8000-000000000001",
+  );
 });
 
 test("readConfig accepts configured values and explicit production origins", () => {
@@ -97,6 +144,15 @@ test("readConfig accepts configured values and explicit production origins", () 
       host: "0.0.0.0",
       nodeEnv: "production",
       port: 8080,
+      instanceId: "test-instance",
+      databasePoolMax: 10,
+      databasePoolIdleTimeoutMs: 30_000,
+      databasePoolConnectionTimeoutMs: 5_000,
+      serverDrainDelayMs: 3_000,
+      metricsEnabled: false,
+      metricsHost: "127.0.0.1",
+      metricsPort: 9090,
+      metricsToken: null,
       deploymentEnvironment: "production",
       deploymentEnabled: false,
       remoteDeploymentEnabled: false,
@@ -120,12 +176,21 @@ test("readConfig accepts configured values and explicit production origins", () 
       acmeDirectoryUrl: null,
       acmeStagingDirectoryUrl: null,
       tlsEncryptionKeyProvider: null,
-      smtpHost: null,
-      smtpPort: null,
-      smtpSecure: false,
-      smtpUser: null,
-      smtpPass: null,
-      smtpFrom: null,
+      emailEncryptionKeyProvider: null,
+      emailVerificationRequired: true,
+      emailFromAddress: null,
+      smtpSubmissionEnabled: false,
+      smtpSubmissionHost: "127.0.0.1",
+      smtpSubmissionPort: 1587,
+      smtpTlsKeyPath: null,
+      smtpTlsCertPath: null,
+      smtpMaxMessageBytes: 10 * 1024 * 1024,
+      smtpMaxClients: 50,
+      smtpConnectionTimeoutMs: 30_000,
+      clamAvHost: "127.0.0.1",
+      clamAvPort: 3310,
+      clamAvTimeoutMs: 10_000,
+      supportBootstrapAdminEmails: [],
       githubRepository: null,
       githubDeploymentEnabled: false,
       productionDatabaseEnabled: false,
@@ -144,6 +209,11 @@ test("readConfig accepts configured values and explicit production origins", () 
       workerConcurrency: 4,
       workerPollInterval: 30_000,
       workerMaxRetries: 8,
+      queueWorkerConcurrency: 2,
+      queuePollIntervalMs: 1_000,
+      queueJobLeaseMs: 60_000,
+      queueWorkerId: null,
+      queueWorkerToken: null,
       proxySyncDirectory: null,
       proxyLocalDevelopmentOriginAddresses: [],
       logLevel: "info",
@@ -158,6 +228,37 @@ test("readConfig accepts configured values and explicit production origins", () 
       domainMonitorIntervalMs: 600_000,
       dnssecMasterKey: null,
     },
+  );
+});
+
+test("instance identity is generated uniquely and metrics require authentication", () => {
+  const withoutInstanceId = {
+    DATABASE_URL: databaseUrl,
+    JWT_SECRET: jwtSecret,
+  };
+  assert.notEqual(
+    readConfig(withoutInstanceId).instanceId,
+    readConfig(withoutInstanceId).instanceId,
+  );
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, METRICS_ENABLED: "true" }),
+    /METRICS_TOKEN is required when METRICS_ENABLED=true/,
+  );
+  assert.equal(
+    readConfig({
+      ...baseEnvironment,
+      METRICS_ENABLED: "true",
+      METRICS_TOKEN: "x".repeat(32),
+    }).metricsEnabled,
+    true,
+  );
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, INSTANCE_ID: "not safe/name" }),
+    /Invalid environment configuration: INSTANCE_ID/,
+  );
+  assert.throws(
+    () => readConfig({ ...baseEnvironment, METRICS_TOKEN_FILE: "relative/token" }),
+    /METRICS_TOKEN_FILE must be an absolute path/,
   );
 });
 

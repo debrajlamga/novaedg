@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadProxyConfiguration } from "./proxy-config.js";
@@ -20,6 +21,8 @@ import type {
   ProxyFirewallEventSink,
   ProxyRateLimitEventSink,
   ProxyWafEventSink,
+  ProxyApiDiscoverySink,
+  ProxyApiSecurityEventSink,
 } from "./proxy-runtime.js";
 import { PostgresRateLimitStorage } from "./rate-limit-engine.js";
 import { PostgresDdosProtectionStorage } from "./ddos-protection.js";
@@ -183,6 +186,171 @@ function createPrismaRateLimitEventSink(
   };
 }
 
+function createPrismaApiDiscoverySink(
+  prisma: ReturnType<typeof createPrismaClient>,
+): ProxyApiDiscoverySink {
+  let writeCount = 0;
+  return {
+    record: (event) => {
+      const now = new Date();
+      const id = randomUUID();
+      void prisma.$executeRaw`
+        INSERT INTO "ApiDiscoveredEndpoint" (
+          "id", "organizationId", "proxyApplicationId", "hostname", "method",
+          "routePattern", "requestTypes", "responseTypes", "statusCodes",
+          "requestCount", "responseCount", "firstStatusCode", "lastStatusCode",
+          "verifiedSchema", "firstSeenAt", "lastSeenAt"
+        ) VALUES (
+          ${id}::uuid, ${event.organizationId}::uuid, ${event.applicationId}::uuid,
+          ${event.hostname}, ${event.method}, ${event.routePattern},
+          ${event.requestContentType ? [event.requestContentType] : []}::text[],
+          ${event.responseContentType ? [event.responseContentType] : []}::text[],
+          jsonb_build_object(${String(event.statusCode)}, 1),
+          1, 1, ${event.statusCode}, ${event.statusCode}, ${event.verifiedSchema},
+          ${now}, ${now}
+        )
+        ON CONFLICT ("organizationId", "proxyApplicationId", "hostname", "method", "routePattern")
+        DO UPDATE SET
+          "requestTypes" = ARRAY(
+            SELECT DISTINCT value FROM unnest(
+              "ApiDiscoveredEndpoint"."requestTypes" ||
+              EXCLUDED."requestTypes"
+            ) AS value ORDER BY value LIMIT 50
+          ),
+          "responseTypes" = ARRAY(
+            SELECT DISTINCT value FROM unnest(
+              "ApiDiscoveredEndpoint"."responseTypes" ||
+              EXCLUDED."responseTypes"
+            ) AS value ORDER BY value LIMIT 50
+          ),
+          "statusCodes" = jsonb_set(
+            "ApiDiscoveredEndpoint"."statusCodes",
+            ARRAY[${String(event.statusCode)}],
+            to_jsonb(COALESCE(("ApiDiscoveredEndpoint"."statusCodes" ->> ${String(event.statusCode)})::bigint, 0) + 1),
+            true
+          ),
+          "requestCount" = "ApiDiscoveredEndpoint"."requestCount" + 1,
+          "responseCount" = "ApiDiscoveredEndpoint"."responseCount" + 1,
+          "lastStatusCode" = EXCLUDED."lastStatusCode",
+          "verifiedSchema" = EXCLUDED."verifiedSchema",
+          "lastSeenAt" = EXCLUDED."lastSeenAt"
+      `.catch((error: unknown) => {
+        log("error", "API discovery persistence failed safely", {
+          errorType: error instanceof Error ? error.name : "UnknownError",
+        });
+      });
+      writeCount += 1;
+      if (writeCount % 100 === 0) {
+        void prisma.$executeRaw`
+          WITH excess AS (
+            SELECT "id" FROM "ApiDiscoveredEndpoint"
+            WHERE "organizationId" = ${event.organizationId}::uuid
+              AND "proxyApplicationId" = ${event.applicationId}::uuid
+            ORDER BY "lastSeenAt" DESC, "id" ASC
+            OFFSET 5000
+          )
+          DELETE FROM "ApiDiscoveredEndpoint" endpoint
+          USING excess WHERE endpoint."id" = excess."id"
+        `.catch((error: unknown) => {
+          log("error", "API discovery capacity cleanup failed safely", {
+            errorType: error instanceof Error ? error.name : "UnknownError",
+          });
+        });
+      }
+      if (writeCount % 1_000 === 0) {
+        const cutoff = new Date(now.getTime() - 90 * 24 * 60 * 60 * 1_000);
+        void prisma.$executeRaw`
+          WITH expired AS (
+            SELECT "id" FROM "ApiDiscoveredEndpoint"
+            WHERE "lastSeenAt" < ${cutoff}
+            ORDER BY "lastSeenAt" ASC LIMIT 5000
+          )
+          DELETE FROM "ApiDiscoveredEndpoint" endpoint
+          USING expired WHERE endpoint."id" = expired."id"
+        `.catch((error: unknown) => {
+          log("error", "API discovery retention cleanup failed safely", {
+            errorType: error instanceof Error ? error.name : "UnknownError",
+          });
+        });
+      }
+    },
+  };
+}
+
+function createPrismaApiSecurityEventSink(
+  prisma: ReturnType<typeof createPrismaClient>,
+): ProxyApiSecurityEventSink {
+  let writeCount = 0;
+  const bucketStart = (now: Date, windowMs: number): Date =>
+    new Date(Math.floor(now.getTime() / windowMs) * windowMs);
+  return {
+    record: async (event) => {
+      const now = new Date();
+      const bucketAt = bucketStart(now, event.windowMs);
+      const rows = await prisma.$queryRaw<Array<{ requestCount: bigint }>>`
+        INSERT INTO "ApiAbuseEvent" (
+          "id", "organizationId", "proxyApplicationId", "policyId", "hostname",
+          "endpointPattern", "category", "action", "method", "sourceIdentityHash",
+          "requestCount", "bucketAt", "lastSeenAt", "createdAt"
+        ) VALUES (
+          ${randomUUID()}::uuid, ${event.organizationId}::uuid, ${event.applicationId}::uuid,
+          ${event.policyId}::uuid, ${event.hostname}, ${event.endpointPattern},
+          ${event.category}, ${event.action}::"ApiSecurityMode", ${event.method},
+          ${event.sourceIdentityHash}, 1, ${bucketAt}, ${now}, ${now}
+        )
+        ON CONFLICT (
+          "policyId", "hostname", "endpointPattern", "category",
+          "sourceIdentityHash", "bucketAt"
+        )
+        DO UPDATE SET
+          "requestCount" = "ApiAbuseEvent"."requestCount" + 1,
+          "lastSeenAt" = EXCLUDED."lastSeenAt"
+        RETURNING "requestCount"
+      `;
+      writeCount += 1;
+      if (writeCount % 100 === 0) {
+        await prisma.$executeRaw`
+          WITH excess AS (
+            SELECT "id" FROM "ApiAbuseEvent"
+            WHERE "policyId" = ${event.policyId}::uuid
+            ORDER BY "createdAt" DESC, "id" ASC
+            OFFSET 5000
+          )
+          DELETE FROM "ApiAbuseEvent" event USING excess
+          WHERE event."id" = excess."id"
+        `;
+      }
+      if (writeCount % 1_000 === 0) {
+        const cutoff = new Date(now.getTime() - 30 * 24 * 60 * 60 * 1_000);
+        await prisma.$executeRaw`
+          WITH expired AS (
+            SELECT "id" FROM "ApiAbuseEvent"
+            WHERE "createdAt" < ${cutoff}
+            ORDER BY "createdAt" ASC LIMIT 5000
+          )
+          DELETE FROM "ApiAbuseEvent" event USING expired
+          WHERE event."id" = expired."id"
+        `;
+      }
+      return Number(rows[0]?.requestCount ?? 0n);
+    },
+    count: async (event) => {
+      const since = new Date(Date.now() - event.windowMs);
+      const rows = await prisma.$queryRaw<Array<{ requestCount: bigint | null }>>`
+        SELECT COALESCE(SUM("requestCount"), 0)::bigint AS "requestCount"
+        FROM "ApiAbuseEvent"
+        WHERE "policyId" = ${event.policyId}::uuid
+          AND "hostname" = ${event.hostname}
+          AND "endpointPattern" = ${event.endpointPattern}
+          AND "category" = ${event.category}
+          AND "sourceIdentityHash" = ${event.sourceIdentityHash}
+          AND "bucketAt" >= ${since}
+      `;
+      return Number(rows[0]?.requestCount ?? 0n);
+    },
+  };
+}
+
 function createDatabaseTlsCertificateLoader(
   prisma: ReturnType<typeof createPrismaClient>,
   keyProvider: ReturnType<typeof readConfig>["tlsEncryptionKeyProvider"],
@@ -249,12 +417,18 @@ async function runProxyProcess(): Promise<void> {
   let analytics: ProxyAnalyticsWriter | undefined;
   let prisma: ReturnType<typeof createPrismaClient> | undefined;
   try {
+    const appConfig = readConfig(process.env);
     const configuration = await loadProxyConfiguration();
     const databaseUrl = process.env.DATABASE_URL?.trim();
     if (!databaseUrl) {
       throw new Error("DATABASE_URL is required for proxy analytics persistence");
     }
-    prisma = createPrismaClient(databaseUrl);
+    prisma = createPrismaClient(databaseUrl, {
+      max: appConfig.databasePoolMax,
+      idleTimeoutMillis: appConfig.databasePoolIdleTimeoutMs,
+      connectionTimeoutMillis: appConfig.databasePoolConnectionTimeoutMs,
+      applicationName: appConfig.instanceId,
+    });
     analytics = new ProxyAnalyticsWriter(
       new PrismaProxyAnalyticsStorage(prisma),
       {
@@ -266,7 +440,6 @@ async function runProxyProcess(): Promise<void> {
     const cacheStorage = cacheOptions
       ? new ProxyCacheStorage(cacheOptions)
       : undefined;
-    const appConfig = readConfig(process.env);
     const tlsPortRaw = process.env.PROXY_TLS_PORT?.trim();
     const tlsPort = tlsPortRaw ? Number(tlsPortRaw) : null;
     const tlsListen =
@@ -293,6 +466,9 @@ async function runProxyProcess(): Promise<void> {
       ),
       firewallSecret: appConfig.jwtSecret,
       firewallEvents: createPrismaFirewallEventSink(prisma),
+      apiSecuritySecret: appConfig.jwtSecret,
+      apiSecurityEvents: createPrismaApiSecurityEventSink(prisma),
+      apiDiscovery: createPrismaApiDiscoverySink(prisma),
       ...(tlsListen ? { tlsListen } : {}),
       tlsCertificateLoader: createDatabaseTlsCertificateLoader(
         prisma,

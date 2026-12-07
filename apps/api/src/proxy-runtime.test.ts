@@ -26,6 +26,8 @@ import {
   type ProxyWafEventSink,
   type ProxyRateLimitEventSink,
   type ProxyFirewallEventSink,
+  type ProxyApiSecurityEventSink,
+  type ProxyApiDiscoverySink,
 } from "./proxy-runtime.js";
 import {
   parseProxyConfiguration,
@@ -35,6 +37,7 @@ import {
   type ProxyRouteDdosProtection,
   type ProxyRouteBotManagement,
   type ProxyRouteFirewall,
+  type ProxyRouteApiSecurity,
 } from "./proxy-config.js";
 import type { RateLimitStorage } from "./rate-limit-engine.js";
 import type { DdosProtectionStorage } from "./ddos-protection.js";
@@ -207,6 +210,9 @@ async function createTestProxy(
     readonly botManagement?: BotManagementEngine;
     readonly firewall?: ProxyRouteFirewall;
     readonly firewallEvents?: ProxyFirewallEventSink;
+    readonly apiSecurity?: ProxyRouteApiSecurity;
+    readonly apiSecurityEvents?: ProxyApiSecurityEventSink;
+    readonly apiDiscovery?: ProxyApiDiscoverySink;
   } = {},
 ): Promise<TestProxy> {
   const origin = http.createServer(handler);
@@ -217,7 +223,7 @@ async function createTestProxy(
     maxRequestBodyBytes: options.maxRequestBodyBytes ?? 1024 * 1024,
     maxConcurrentRequests: options.maxConcurrentRequests ?? 100,
     routes: [{
-      ...(options.cacheSettings || options.analytics || options.waf || options.rateLimits || options.ddosProtection || options.botManagementPolicy || options.firewall
+      ...(options.cacheSettings || options.analytics || options.waf || options.rateLimits || options.ddosProtection || options.botManagementPolicy || options.firewall || options.apiSecurity
         ? {
           applicationId: cacheApplicationId,
           organizationId: cacheOrganizationId,
@@ -227,6 +233,8 @@ async function createTestProxy(
           ...(options.ddosProtection ? { ddosProtection: options.ddosProtection } : {}),
           ...(options.botManagementPolicy ? { botManagement: options.botManagementPolicy } : {}),
           ...(options.firewall ? { firewall: options.firewall } : {}),
+          ...(options.apiSecurity ? { apiSecurity: options.apiSecurity } : {}),
+          ...(options.apiSecurity ? { apiSchemaOperations: options.apiSecurity.operations } : {}),
         }
         : {}),
       hostname: "app.example.test",
@@ -248,6 +256,13 @@ async function createTestProxy(
         firewallSecret: "proxy-firewall-test-secret-0123456789",
       }
       : {}),
+    ...(options.apiSecurityEvents
+      ? {
+        apiSecurityEvents: options.apiSecurityEvents,
+        apiSecuritySecret: "proxy-api-security-test-secret",
+      }
+      : {}),
+    ...(options.apiDiscovery ? { apiDiscovery: options.apiDiscovery } : {}),
     ...(options.rateLimitStorage ? { rateLimitStorage: options.rateLimitStorage } : {}),
     ...(options.rateLimits ? { rateLimitSecret: "test-secret-with-sufficient-length" } : {}),
     ...(options.rateLimitEvents ? { rateLimitEvents: options.rateLimitEvents } : {}),
@@ -1053,6 +1068,344 @@ test("firewall ignores spoofed forwarded identities and ALLOW does not bypass WA
     } finally {
       await allowProxy.close();
     }
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("WAF remains ahead of firewall and blocks before firewall evaluation", async () => {
+  const firewallPolicyId = "12121212-1212-4212-8212-121212121212";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: "34343434-3434-4434-8434-343434343434",
+      policyId: firewallPolicyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 1,
+      network: "127.0.0.1",
+      action: "BLOCK",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  const firewallEvents: Array<Parameters<ProxyFirewallEventSink["record"]>[0]> = [];
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin");
+  }, {
+    firewall,
+    firewallEvents: { record: (event) => firewallEvents.push(event) },
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [{
+        id: "test-sqli",
+        version: 1,
+        category: "SQLI",
+        action: "BLOCK",
+        priority: 1,
+        literals: ["union select"],
+      }],
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy, "/search?q=union%20select", {});
+    assert.equal(response.status, 403);
+    assert.match(await response.text(), /waf_blocked/);
+    assert.equal(originRequests, 0);
+    assert.equal(firewallEvents.length, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("API schema enforcement validates parameters and bounded JSON before forwarding", async () => {
+  const policyId = "78787878-7878-4878-8878-787878787878";
+  const events: Array<Parameters<ProxyApiSecurityEventSink["record"]>[0]> = [];
+  const discovered: Array<Parameters<ProxyApiDiscoverySink["record"]>[0]> = [];
+  let requestCount = 0;
+  let originRequests = 0;
+  const apiSecurity: ProxyRouteApiSecurity = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    mode: "ENFORCE",
+    maxRequestBodyBytes: 1_024,
+    invalidRequestThreshold: 10,
+    invalidRequestWindowMs: 60_000,
+    endpointRequestThreshold: 2,
+    endpointWindowMs: 60_000,
+    authFailureThreshold: 10,
+    authFailureWindowMs: 60_000,
+    expensivePathPrefixes: [],
+    policyId,
+    policyVersion: 1,
+    operations: [{
+      method: "POST",
+      path: "/v1/items/{itemId}",
+      parameters: [{
+        name: "itemId",
+        in: "path",
+        required: true,
+        schema: { type: "integer", minimum: 1 },
+      }],
+      requestContentTypes: ["application/json"],
+      requestBodyRequired: true,
+      requestBodySchema: {
+        type: "object",
+        required: ["name"],
+        additionalProperties: false,
+        properties: { name: { type: "string", minLength: 2 } },
+      },
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(201, { "content-type": "application/json" });
+    response.end(JSON.stringify({ created: true }));
+  }, {
+    apiSecurity,
+    apiSecurityEvents: {
+      record: async (event) => {
+        events.push(event);
+        if (event.category === "endpoint_access") requestCount += 1;
+        return requestCount;
+      },
+      count: async (event) => event.category === "endpoint_access" ? requestCount : 0,
+    },
+    apiDiscovery: { record: (event) => discovered.push(event) },
+  });
+  try {
+    const valid = await fetchRoute(proxy, "/v1/items/2", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "item" }),
+    });
+    assert.equal(valid.status, 201);
+    assert.deepEqual(await valid.json(), { created: true });
+    assert.equal(originRequests, 1);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(discovered[0]?.verifiedSchema, true);
+    assert.equal(discovered[0]?.routePattern, "/v1/items/{itemId}");
+    const invalid = await fetchRoute(proxy, "/v1/items/0", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "x", extra: true }),
+    });
+    assert.equal(invalid.status, 400);
+    assert.match(await invalid.text(), /api_schema_violation/);
+    assert.equal(originRequests, 1);
+    const limited = await fetchRoute(proxy, "/v1/items/2", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "item" }),
+    });
+    assert.equal(limited.status, 429);
+    assert.equal(originRequests, 1);
+    assert.equal(events.some((event) => event.category === "invalid_schema_request"), true);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("API enforcement bounds chunked bodies when an operation has no body schema", async () => {
+  let originRequests = 0;
+  const apiSecurity: ProxyRouteApiSecurity = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    mode: "ENFORCE",
+    maxRequestBodyBytes: 1_024,
+    invalidRequestThreshold: 10,
+    invalidRequestWindowMs: 60_000,
+    endpointRequestThreshold: 100,
+    endpointWindowMs: 60_000,
+    authFailureThreshold: 10,
+    authFailureWindowMs: 60_000,
+    expensivePathPrefixes: [],
+    policyId: "78787878-7878-4878-8878-787878787878",
+    policyVersion: 1,
+    operations: [{
+      method: "POST",
+      path: "/v1/events",
+      parameters: [],
+      requestContentTypes: [],
+      requestBodyRequired: false,
+      requestBodySchema: null,
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected");
+  }, {
+    apiSecurity,
+    apiSecurityEvents: {
+      record: async () => 1,
+      count: async () => 1,
+    },
+  });
+  try {
+    const response = await new Promise<IncomingMessage>((resolve, reject) => {
+      const request = http.request(
+        `http://127.0.0.1:${proxy.proxyAddress.port}/v1/events`,
+        {
+          method: "POST",
+          headers: {
+            host: "app.example.test",
+            "transfer-encoding": "chunked",
+          },
+          agent: false,
+        },
+        resolve,
+      );
+      request.once("error", reject);
+      request.write("x".repeat(513));
+      request.write("y".repeat(512));
+      request.end();
+    });
+    assert.equal(response.statusCode, 413);
+    assert.match(await incomingBody(response), /request_body_too_large/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("API invalid-request thresholds count persisted violations within the configured window", async () => {
+  const policyId = "78787878-7878-4878-8878-787878787878";
+  const events: Array<Parameters<ProxyApiSecurityEventSink["record"]>[0]> = [];
+  let invalidCount = 0;
+  let originRequests = 0;
+  const apiSecurity: ProxyRouteApiSecurity = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    mode: "ENFORCE",
+    maxRequestBodyBytes: 1_024,
+    invalidRequestThreshold: 2,
+    invalidRequestWindowMs: 60_000,
+    endpointRequestThreshold: 100,
+    endpointWindowMs: 60_000,
+    authFailureThreshold: 10,
+    authFailureWindowMs: 60_000,
+    expensivePathPrefixes: [],
+    policyId,
+    policyVersion: 1,
+    operations: [{
+      method: "POST",
+      path: "/v1/items/{itemId}",
+      parameters: [{
+        name: "itemId",
+        in: "path",
+        required: true,
+        schema: { type: "integer", minimum: 1 },
+      }],
+      requestContentTypes: ["application/json"],
+      requestBodyRequired: true,
+      requestBodySchema: { type: "object" },
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(201);
+    response.end("created");
+  }, {
+    apiSecurity,
+    apiSecurityEvents: {
+      record: async (event) => {
+        events.push(event);
+        if (event.category === "invalid_schema_request") invalidCount += 1;
+        return invalidCount;
+      },
+      count: async (event) => event.category === "invalid_schema_request" ? invalidCount : 0,
+    },
+  });
+  try {
+    const sendInvalid = () => fetchRoute(proxy, "/v1/items/0", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    const first = await sendInvalid();
+    assert.equal(first.status, 400);
+    const second = await sendInvalid();
+    assert.equal(second.status, 429);
+    assert.equal(second.headers.get("retry-after"), "60");
+    assert.equal(events.filter((event) => event.category === "invalid_schema_request").length, 2);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("API authentication failures trigger a tenant-scoped configured threshold", async () => {
+  const policyId = "78787878-7878-4878-8878-787878787878";
+  const events: Array<Parameters<ProxyApiSecurityEventSink["record"]>[0]> = [];
+  const counts = new Map<string, number>();
+  let originRequests = 0;
+  const apiSecurity: ProxyRouteApiSecurity = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    mode: "ENFORCE",
+    maxRequestBodyBytes: 1_024,
+    invalidRequestThreshold: 10,
+    invalidRequestWindowMs: 60_000,
+    endpointRequestThreshold: 100,
+    endpointWindowMs: 60_000,
+    authFailureThreshold: 1,
+    authFailureWindowMs: 60_000,
+    expensivePathPrefixes: [],
+    policyId,
+    policyVersion: 1,
+    operations: [{
+      method: "GET",
+      path: "/v1/me",
+      parameters: [],
+      requestContentTypes: [],
+      requestBodyRequired: false,
+      requestBodySchema: null,
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(401);
+    response.end("unauthorized");
+  }, {
+    apiSecurity,
+    apiSecurityEvents: {
+      record: async (event) => {
+        events.push(event);
+        const key = `${event.category}:${event.endpointPattern}:${event.sourceIdentityHash}`;
+        const count = (counts.get(key) ?? 0) + 1;
+        counts.set(key, count);
+        return count;
+      },
+      count: async (event) =>
+        counts.get(`${event.category}:${event.endpointPattern}:${event.sourceIdentityHash}`) ?? 0,
+    },
+  });
+  try {
+    const first = await fetchRoute(proxy, "/v1/me", {});
+    assert.equal(first.status, 401);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const second = await fetchRoute(proxy, "/v1/me", {});
+    assert.equal(second.status, 429);
+    assert.match(await second.text(), /api_request_limited/);
+    assert.equal(events.filter((event) => event.category === "auth_failure").length, 1);
+    assert.equal(originRequests, 1);
   } finally {
     await proxy.close();
   }

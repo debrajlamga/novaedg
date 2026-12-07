@@ -37,6 +37,13 @@ async function authenticateApiKey(
   ) {
     return null;
   }
+  if (server.appConfig.emailVerificationRequired) {
+    const user = await server.prisma.user.findFirst({
+      where: { id: key.createdById, emailVerifiedAt: { not: null } },
+      select: { id: true },
+    });
+    if (!user) return null;
+  }
 
   const updated = await server.prisma.apiKey.updateMany({
     where: {
@@ -90,6 +97,9 @@ export async function resolveAuthentication(
       familyId: payload.sid,
       revokedAt: null,
       expiresAt: { gt: new Date() },
+      ...(server.appConfig.emailVerificationRequired
+        ? { user: { is: { emailVerifiedAt: { not: null } } } }
+        : {}),
     },
     select: { id: true },
   });

@@ -20,7 +20,17 @@
 | M12 | Application-layer DDoS detection and mitigation | real proxy enforcement, tenant isolation, bounded traffic/event storage, runtime acknowledgement and explicit L3/L4 infrastructure limits |
 | M13 | Advanced Bot Management: bounded classification, verified crawlers, tenant policies, proxy enforcement, analytics and dashboard | crawler spoof/DNS failure, policy/RBAC, rate-limit integration, block-before-origin, runtime acknowledgement and responsive browser tests |
 | M14 | Advanced Firewall & Access Control: IP/CIDR, policy, runtime, events and dashboard; ASN/GeoIP only with genuine intelligence | IP/IPv6/CIDR tests, RBAC/tenant isolation, runtime acknowledgement, block-before-cache/origin, ASN/GeoIP source status and dashboard |
-| M15 | Production hardening, backup/restore, load/security tests, DR, release | readiness checklist signed off; no unverified claims |
+| M15 | API Security: observed API discovery, OpenAPI schema lifecycle, bounded proxy validation, tenant-scoped abuse policies, runtime acknowledgement and dashboard | API/RBAC/tenant tests, real proxy observations, bounded validation, exact runtime acknowledgement, authenticated dashboard and full acceptance gates |
+| M16 | Load, Stress & Soak Testing: reproducible local API/proxy/cache/database workloads and bottleneck reporting | bounded loopback load, stress stages, soak stability, latency/throughput/error/resource measurements, security regression reuse and no public capacity claim |
+| M17 | Persistent PostgreSQL job queue, independent workers, durable attempts/leases, tenant-safe operations APIs and dashboard | additive guarded migration, queue/API/worker integration, bounded performance, tenant/RBAC and dashboard workflows; M17.1 adds independent worker authentication and real-process recovery acceptance |
+| M17.1 | Worker identity/authentication, credential rotation/revocation, crash and database-outage recovery, fencing, two-process scaling and per-worker resource measurement | guarded disposable database; actual independent processes; no false completion or stale result; bounded two-worker distribution; focused regressions and two consecutive full workspace gates |
+| M18 | Native email: authenticated SMTP submission, persistent direct-MX delivery, email-only verification/reset flows, transactional templates, domain-auth diagnostics and tenant dashboard | guarded disposable PostgreSQL; controlled local SMTP/TLS/DKIM; auth/queue/tenant tests; full workspace gates; public DNS and deliverability remain separate external acceptance |
+| M19 | Native customer support and internal ticketing: customer portal, staff desk, tenant/RBAC controls, private notes, assignment, SLA history/jobs, secure attachments and queued email notifications | persisted PostgreSQL workflows; cross-tenant/staff authorization; private-note isolation; attachment validation; queue/idempotency and SLA tests; responsive browser checks; two full workspace gates; production limitations disclosed |
+| M19.1 | Support security and operational completion: genuine malware scanning/quarantine, business-calendar SLA, secure internal staff invitations and lifecycle | maintained scanner, fail-closed attachment access, timezone/holiday/DST SLA calculations and durable events, invitation lifecycle/RBAC/audit, persisted browser workflows, responsive/accessibility checks, clean guarded databases and two consecutive full gates; MFA/external deployment limitations disclosed |
+| M20 | Multi-server infrastructure and high-availability foundation | two independent API processes, shared guarded state, health-aware ingress failover/no unsafe replay, explicit pool/drain controls, protected metrics, release-manifest validation, architecture/runbooks, guarded database and two consecutive workspace gates; no public HA/capacity claim |
+| M21 | Production observability and monitoring foundation | real API/database/queue/email/proxy/security/DNS/scanner/host signals; protected Prometheus/Grafana provisioning; service/readiness probes and actionable Prometheus alerts; bounded cardinality; locally validated without production deployment |
+| M22 | Backup, disaster recovery and database resilience | PostgreSQL-native scheduled full backups, age encryption, WAL archiving, configurable retention, protected local/S3 adapters, verified isolated restore/PITR, failure/retry/retention and cleanup evidence; no off-site or production-recovery claim without a configured verified destination |
+| Post-M15 | Production hardening, backup/restore, load/security tests, DR, release | readiness checklist signed off; no unverified claims |
 | Expansion A | Load balancing, advanced WAF/bots, waiting room, tunnel, Zero Trust | module-specific design/security/infra gate |
 | Expansion B | Workers, workflows, containers/sandboxes, Pages/hosting | secure multi-tenant runtime and isolation gate |
 | Expansion C | Storage, DB, media/image, AI | provider/capacity/privacy/cost and integration gate |
@@ -312,20 +322,193 @@
   metadata and read-only identity checks, pins child targets, blocks unwrapped
   Prisma database commands, separates explicitly authorized development and
   production migration wrappers, and verifies API test workers/cleanup and TLS
-  key-rotation targets. Focused database-safety tests passed 12/12; API
-  target-selection test passed 1/1; typecheck, lint, Prisma validation, Compose
-  configuration and CSV parsing passed. M14.5.1 verified a fresh PostgreSQL
-  17.12 instance with unique run ID `m1451_dd8cbcc270b962b3`, dedicated primary
-  and shadow databases, loopback-only host binding and system identifier
-  `7715654985174331426`. The guarded wrapper applied all 30 migrations and
-  status reported current; API tests passed 218/218 with no skips, including a
-  cleanup identity-mismatch regression; database-safety tests passed 12/12.
-  Guarded Prisma diff exposed schema/migration drift, so Gate #1 failed.
-  Workspace `npm run check`, Prisma validation, Compose checks and guarded
-  deploy/status passed; Docker builds and npm audit were blocked by external
-  registry DNS/connection failures. Gate #2 was withheld. Run-labeled
-  disposable resources were removed after identity verification.
-  `novaedge_m2_dev` was not contacted or modified during M14.5.1. The M14
-  historical incident remains **UNKNOWN / INSUFFICIENT EVIDENCE**; no data
-  loss, preservation or recovery is claimed. M15 was not started. See
+  key-rotation targets. M14.5.1 identified schema declaration drift. M14.5.2
+  classified the differences as missing Prisma declarations/mappings for
+  existing migration-created constraints/indexes and WAF timestamp defaults;
+  PostgreSQL's 63-byte identifier truncation explains several legacy names.
+  The Prisma schema now maps to existing names and records the existing WAF
+  `CURRENT_TIMESTAMP` defaults. No migration SQL or applied history changed.
+  On fresh PostgreSQL 17.12 run `m1452_60afd4b7880212b0` (system identifier
+  `7715804010619834402`), guarded deploy applied all 30 migrations, status was
+  current and guarded diff returned `No difference detected`. API tests passed
+  218/218 and database-safety tests 12/12, no skips. Workspace `npm run check`,
+  Prisma validation, Compose checks and npm audit (0 vulnerabilities) passed.
+  Registry DNS and HTTPS probes succeeded, but the Docker runtime image build
+  failed while fetching `yaml-2.9.1.tgz` (`ECONNRESET`); Docker image builds
+  therefore remain incomplete and Gate #1 did not pass. Gate #2 was withheld.
+  Disposable resources were removed after identity checks.
+  `novaedge_m2_dev` was not contacted or modified. The historical incident
+  remains **UNKNOWN / INSUFFICIENT EVIDENCE**; no data loss, preservation or
+  recovery is claimed. M15 was not started. See
   [the M14 report](docs/M14_ADVANCED_FIREWALL.md).
+  M14.5.3 recovered registry transfers and verified the previously failing
+  YAML 2.9.1 tarball against the lockfile SHA-512. A deterministic Dockerfile
+  omission (Prisma config's `database-safety.mjs` import not copied into the
+  API build stage) was fixed with one targeted `COPY`. Runtime, worker, Web and
+  migration Docker targets all built successfully. On a fresh disposable
+  PostgreSQL 17.12 run `m1453_24496e4cd826c0fb` (system identifier
+  `7715821952522690593`), the guarded wrapper applied 30 migrations, confirmed
+  current status and a clean schema diff. Two consecutive unchanged-source
+  gates each passed `npm run check` (API 218/218, Web 10/10, safety 12/12,
+  zero skips) and npm audit (zero vulnerabilities). The first disposable
+  database attempt correctly failed closed on a container listener-port
+  mismatch; the isolated container was corrected and both gates then passed.
+  Resources and private env files were removed after identity rechecks.
+  `novaedge_m2_dev` remained untouched; the historical incident classification
+  and external backup uncertainty remain unchanged.
+  M14.6 reconciled M14 implementation and evidence: no confirmed M14 source
+  defect was found, so no application or migration change was made. IPv4/IPv6
+  CIDR validation, deterministic priority, tenant/RBAC, history/rollback,
+  privacy-safe events/analytics, runtime snapshot/acknowledgement fields,
+  pipeline placement and forwarded-header isolation are verified locally.
+  Public activation remains unclaimed without an eligible verified hostname
+  and runtime acknowledgement. ASN/GeoIP remain blocked by lack of a genuine
+  authoritative source. A live browser recheck could load the firewall shell,
+  but the API was stopped; prior authenticated browser evidence is reused
+  rather   than fabricated. M15 had not started at this M14.6 checkpoint.
+- **M15 — LOCAL PASS / PUBLIC ACTIVATION BLOCKED (API Security).** Proxy traffic discovery and bounded
+  retention, OpenAPI 3.x JSON/YAML import with local-reference validation and
+  history, partial bounded request validation, tenant-scoped persisted abuse
+  thresholds, versioned policies/rollback and acknowledgement-gated runtime
+  state are implemented. Focused review found incomplete enum/numeric/string
+  validation for header/cookie parameters and a chunked-body size-limit gap
+  for matched operations without a body schema. Both were fixed with
+  regression tests. The authenticated dashboard reads real APIs and persisted
+  records. Current local rechecks passed the focused proxy/API Security suite
+  (140/140), Web suite (11/11), database-safety suite (12/12),
+  API/Web typecheck, lint and production builds, Prisma validation, Compose
+  validation and `npm audit` (0 vulnerabilities). On disposable PostgreSQL
+  17.12 run
+  `m15_1796484093_7f8aa03d` (system identifier `7715840432492437541`), guarded
+  deploy applied 31 migrations, status was current and guarded diff was clean.
+  Prior API/database 226/226 evidence and authenticated browser checks
+  covered real-API empty states, owner write controls, safe rejection of an
+  unverified hostname and six widths (360/390/768/1024/1440/1920) without
+  horizontal overflow. These checks are distinct from runtime acknowledgement,
+  live activation and external verification: no eligible verified hostname or
+  deployed runtime was available. M15.2 Gate #1 and consecutive Gate #2 were
+  run and passed without source changes: API 228/228, Web 11/11,
+  database-safety 12/12, proxy/API Security 140/140, no skips; builds,
+  migration status/diff and audit passed. The fresh gate primary/shadow
+  databases were `m152_gate1_710cadc3` on ports 55446/55447 with system
+  identifiers `7716014606423760930`/`7716014609013235747`; both applied all
+  31 migrations and the primary was current with no schema diff. Public activation and live runtime
+  acknowledgement remain external blockers. M16 subsequently reached local
+  acceptance. M17 passed guarded disposable-PostgreSQL migration,
+  queue/API/worker integration, bounded local performance, dashboard and
+  Compose checks; its earlier two workspace gates each passed API 233/233,
+  Web 11/11 and database-safety 12/12. M17.1 then verified independent worker
+  authentication, rotation/revocation, real SIGKILL lease recovery and stale
+  completion fencing, disposable-primary database outage/recovery, and
+  two-process distribution/resource measurements. Its guarded run applied 33
+  migrations with current status and clean schema diff. Two consecutive full
+  workspace gates passed API 238/238, Web 11/11 and database-safety 12/12,
+  no skips, with typecheck, lint and production builds passing. M17.1 is
+  locally accepted; only two workers and a single local PostgreSQL instance
+  were measured, so global, multi-region or 50–70 million customer capacity
+  is not claimed. M18 now has local native SMTP submission, persistent
+  direct-MX delivery, email-only account workflows, versioned templates,
+  encrypted DKIM keys, DNS diagnostics and tenant-scoped management. M18.1
+  verified persisted browser flows for email verification/OTP/reset/change,
+  security notices, expired/reused token rejection, account isolation and DNS
+  status; six viewport widths (360/390/768/1024/1440/1920) had no document
+  overflow, all 26 settings controls were named and keyboard focus was visible.
+  Message details/attempts had no eligible persisted tenant message and were
+  not exercised. Expired-token integration regression passed. Two consecutive
+  complete workspace Gate #1 passed, and unchanged-source Gate #2 passed
+  immediately afterward: API 248/248, Web 11/11 and database-safety 12/12 in
+  each, zero skips, typecheck/lint/builds passed. Gate #1 used
+  `m181_smtpclean_d_primary_test` at 127.0.0.1:55480; Gate #2 used
+  `m181_smtpclean_c_primary_test` at 127.0.0.1:55478. Each guarded
+  primary/shadow pair had 34 migrations current and clean schema diff. The
+  SMTP AUTH rate-limit cleanup finding was fixed with
+  startup/15-minute expiry cleanup and a guarded PostgreSQL regression. The
+  preliminary failed Gate #1 attempt is preserved. SPF
+  evaluation remains bounded and partial; DMARC aggregate XML report
+  processing is deferred. See [M18_NATIVE_EMAIL.md](docs/M18_NATIVE_EMAIL.md)
+  and ignored `.m16-local/current-m18.json`. No public mail delivery, reverse
+  DNS, IP reputation or inbox placement is claimed. M19 adds persisted
+  customer ticketing and a separately protected internal support desk, with
+  tenant/RBAC checks, assignment, private notes, escalation, SLA history,
+  bounded encrypted attachments and idempotent email-queue integration. Its
+  original authenticated browser workflow and history are retained. M19.1
+  adds real ClamAV scanning with fail-closed quarantine, business-calendar
+  SLA calculation using working days/hours, timezone, holidays and closures,
+  and audited internal staff invitation/activation/revocation. Real clean and
+  EICAR files were scanned; only the clean attachment downloaded through the
+  authorized API. Persisted browser workflows and support views passed 360,
+  390, 768, 1024, 1440 and 1920 CSS px without document overflow. Focused
+  support/scanner/SLA tests passed 11/11, queue tests 6/6, config tests 10/10,
+  and isolated M17.1 recovery tests 2/2. Final Gate #1 and immediate unchanged
+  Gate #2 passed each API 261/261, Web 11/11 and database-safety 12/12, zero
+  skips; typecheck, lint and production builds passed. Full npm audit reported
+  zero vulnerabilities. The four final disposable gate databases each used
+  36 migrations, current status and clean guarded primary/shadow diffs. Staff
+  MFA is unavailable; public deployment, delivery and production scanner
+  operation remain unverified. Exact M19.1 resource identity/cleanup and
+  preserved failed gate attempts are documented in
+  [M19_CUSTOMER_SUPPORT.md](docs/M19_CUSTOMER_SUPPORT.md) and ignored
+  `.m16-local/current-m191.json`. `novaedge_m2_dev` was not contacted or
+  modified; no M16 work was initiated for this task and M20 was not started. Preserve the
+  M14 incident classification
+  **UNKNOWN / INSUFFICIENT EVIDENCE**. See [M15 API Security](docs/M15_API_SECURITY.md)
+  and [M17 Job Queue](docs/M17_PERSISTENT_JOB_QUEUE.md).
+
+- **M20.1 — ClamAV lifecycle reliability.** The host integration's loopback
+  scanner endpoint and private-only Compose service are now aligned. A
+  restricted bootstrap task downloads genuine signatures before clamd starts;
+  health and API/worker readiness require actual ClamAV protocol responses,
+  and transient connection retry classification is bounded. Real local scans,
+  stop/restart recovery and fail-closed readiness were verified. The remaining
+  M17.1 recovery failure and final acceptance were resolved under M20.2 below.
+
+- **M20.2 — Queue recovery and final infrastructure acceptance: PASS locally.**
+  Reproduced Prisma `P2010` during real PostgreSQL outage with nested adapter
+  cause `DatabaseNotReachable`; only recognized transient adapter causes and
+  SQLSTATEs are retried, while permanent SQL failures are not. A real worker
+  outage/restart test verified reconnection, single lease recovery, fencing of
+  stale completion and final success. Queue fixtures now give their work
+  deterministic priority over earlier pending test jobs, and the outage test
+  retains child stdout emitted before the completion listener attaches. Real
+  ClamAV CLEAN/EICAR scanning, fail-closed outage/restart and API readiness
+  200 → 503 → 200 were reverified. Complete Gate #1 and immediate
+  unchanged-source Gate #2 both passed (API 269/269, Web 11/11,
+  database-safety 12/12, release-manifest 4/4; zero skips; typecheck, lint and
+  builds passed). Each guarded primary/shadow pair had 36 migrations current
+  and clean schema diff. M14 remains **UNKNOWN / INSUFFICIENT EVIDENCE**.
+  Production HA, public runtime and the 50–70 million customer target remain
+  unverified. Evidence and failed attempts are retained in the Git-ignored
+  `.m16-local/current-m20/`; `novaedge_m2_dev` was untouched, M16 was not
+  started.
+
+- **M21 — Production observability and monitoring foundation: local
+  implementation complete; production operation unverified.** Protected
+  Prometheus metrics now include real API, PostgreSQL, queue/worker, email and
+  support-ticket/SLA, persisted proxy/origin/purge, security, scanner, and
+  optional authoritative DNS measurements. The optional overlay provisions Grafana dashboards,
+  blackbox health probes, host node_exporter metrics and Prometheus alert
+  rules. Customer/tenant identifiers are excluded from metric labels. Local
+  metric and configuration checks are recorded in the ignored
+  `.m16-local/current-m21/` registry. No production service or alert receiver
+  was started or configured; direct Caddy traffic, public DNS/provider
+  telemetry, centralized logs/traces and notification delivery remain
+  explicitly out of scope. M22 adds backup/PITR status metrics and alerts.
+  See [M21 observability](docs/M21_OBSERVABILITY.md).
+- **M22 — Backup, disaster recovery and database resilience: local acceptance
+  passed; production/off-site recovery remains unverified.** A disposable
+  PostgreSQL 17 full backup (41,125,368 bytes; latest measured duration
+  1.975 s) passed age encryption, manifest/checksum verification and
+  `pg_verifybackup`; isolated base restore took 0.807 s and fixture-based
+  WAL/PITR restore took 1.470 s. The PITR target preserved the pre-target row
+  and excluded the post-target row. Storage failure/retry, interrupted-work
+  cleanup, retention of recent backups/WAL, protected backup metrics and 29
+  Prometheus rules/tests passed. Both immediate full `npm run check` gates
+  passed unchanged between gates: API 270/270, release-manifest 4/4, Web 11/11,
+  database-safety 12/12, no skips; typecheck/lint/builds passed and both
+  guarded 36-migration schemas had clean diffs. The age-expired deletion path
+  was not demonstrated because no backup had expired. S3/off-site storage was
+  not configured or tested; no production RPO/RTO or disaster-recovery claim
+  is made. M14 remains **UNKNOWN / INSUFFICIENT EVIDENCE**;
+  `novaedge_m2_dev` was not contacted or modified; M23 was not started. See
+  [M22 architecture](docs/M22_BACKUP_DISASTER_RECOVERY.md) and
+  [restore guide](backup/RESTORE.md).

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { ZodTypeProvider } from "fastify-type-provider-zod";
 import { z } from "zod";
@@ -9,6 +10,11 @@ import {
   requireOrganizationMember,
 } from "./authorization.js";
 import { createRateLimit, recordAudit, sendApiError } from "./common.js";
+import {
+  enqueuePersistentJob,
+  QueueCapacityError,
+  QueueIdempotencyConflictError,
+} from "./job-queue.js";
 import {
   decryptTlsSecretWithProvider,
   encryptTlsSecretWithProvider,
@@ -29,6 +35,8 @@ const operationsQuerySchema = z.object({
 }).strict();
 
 const certificateParamsSchema = z.object({ id: z.uuid() });
+const idempotencyKeySchema = z.string().trim().min(8).max(128)
+  .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/);
 const renewalConfigurationSchema = z.object({
   renewalDaysBefore: z.number().int().min(7).max(60),
 }).strict();
@@ -1076,31 +1084,47 @@ export async function registerTlsCertificateRoutes(
         projectWriteRoles,
       );
       if (!member) return;
-      await server.prisma.tlsRenewalJob.upsert({
-        where: {
-          id: (
-            await server.prisma.tlsRenewalJob.findFirst({
-              where: { organizationId: certificate.organizationId, certificateId: certificate.id },
-              select: { id: true },
-            })
-          )?.id ?? "00000000-0000-4000-8000-000000000000",
-        },
-        create: {
+      const requestKey = request.headers["idempotency-key"];
+      let idempotencyKey: string = randomUUID();
+      if (requestKey !== undefined) {
+        const parsedKey = idempotencyKeySchema.safeParse(requestKey);
+        if (!parsedKey.success) {
+          return sendApiError(reply, request.id, 400, "invalid_idempotency_key", "Idempotency-Key must be 8-128 safe characters");
+        }
+        idempotencyKey = parsedKey.data;
+      }
+      try {
+        const queued = await enqueuePersistentJob(server.prisma, {
           organizationId: certificate.organizationId,
-          certificateId: certificate.id,
           createdById: member.userId,
-          status: "PENDING",
-          nextAttemptAt: new Date(),
-        },
-        update: {
-          status: "PENDING",
-          runningAt: null,
-          leaseUntil: null,
-          nextAttemptAt: new Date(),
-          retryCount: 0,
-        },
-      });
-      return reply.code(202).send({ status: "PENDING" });
+          jobType: "TLS_RENEWAL_DISPATCH",
+          payload: { certificateId: certificate.id },
+          idempotencyKey,
+        });
+        await server.prisma.$transaction((transaction) =>
+          recordAudit(transaction, {
+            actorId: member.userId,
+            organizationId: certificate.organizationId,
+            action: "tls.renewal.requested",
+            resourceType: "tls_certificate",
+            resourceId: certificate.id,
+            requestId: request.id,
+            metadata: { queueJobId: queued.job.id },
+          }),
+        );
+        return reply.code(202).send({
+          status: queued.job.status,
+          jobId: queued.job.id,
+        });
+      } catch (error) {
+        if (error instanceof QueueCapacityError) {
+          return sendApiError(reply, request.id, 429, "queue_capacity_exceeded", "This organization's pending job capacity has been reached");
+        }
+        if (error instanceof QueueIdempotencyConflictError) {
+          return sendApiError(reply, request.id, 409, "idempotency_conflict", "This idempotency key was already used for a different payload");
+        }
+        throw error;
+      }
     },
   );
 }

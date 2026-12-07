@@ -14,6 +14,122 @@ enum OrganizationRole {
   VIEWER
 }
 
+enum PersistentJobType {
+  DOMAIN_MONITOR
+  DOMAIN_VERIFICATION
+  TLS_RENEWAL_DISPATCH
+  MAIL_DELIVERY
+  SUPPORT_SLA_CHECK
+  SUPPORT_ATTACHMENT_SCAN
+}
+
+enum SupportTicketCategory {
+  TECHNICAL
+  DNS
+  CDN
+  SECURITY
+  BILLING
+  ACCOUNT
+  OTHER
+}
+
+enum SupportTicketPriority {
+  LOW
+  NORMAL
+  HIGH
+  URGENT
+}
+
+enum SupportTicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_FOR_CUSTOMER
+  WAITING_FOR_SUPPORT
+  RESOLVED
+  CLOSED
+}
+
+enum SupportAgentRole {
+  AGENT
+  SENIOR
+  ADMIN
+}
+
+enum SupportSlaEventType {
+  WARNING
+  BREACH
+  ESCALATION
+  FIRST_RESPONSE
+  RESOLUTION
+  PAUSED
+  RESUMED
+  DEADLINE_CHANGED
+}
+
+enum SupportAttachmentScanStatus {
+  PENDING
+  SCANNING
+  CLEAN
+  INFECTED
+  ERROR
+}
+
+enum SupportSlaType {
+  FIRST_RESPONSE
+  RESOLUTION
+}
+
+enum PersistentJobStatus {
+  QUEUED
+  RUNNING
+  RETRY_SCHEDULED
+  SUCCEEDED
+  FAILED
+  DEAD_LETTER
+  CANCELLED
+}
+
+enum PersistentJobAttemptStatus {
+  RUNNING
+  SUCCEEDED
+  RETRY_SCHEDULED
+  FAILED
+  DEAD_LETTER
+  LEASE_EXPIRED
+  CANCELLED
+}
+
+enum QueueWorkerStatus {
+  RUNNING
+  DRAINING
+  STOPPED
+}
+
+enum EmailTokenPurpose {
+  EMAIL_VERIFICATION
+  EMAIL_OTP
+  PASSWORD_RESET
+  EMAIL_CHANGE
+}
+
+enum EmailMessageStatus {
+  QUEUED
+  PROCESSING
+  ACCEPTED_BY_REMOTE_MX
+  DELIVERED_UNKNOWN
+  DEFERRED
+  BOUNCED
+  FAILED
+}
+
+enum EmailDeliveryAttemptStatus {
+  PROCESSING
+  ACCEPTED
+  DEFERRED
+  BOUNCED
+  FAILED
+}
+
 enum DnsZoneStatus {
   PENDING
   ACTIVE
@@ -320,6 +436,25 @@ enum FirewallPolicyStatus {
   FAILED
 }
 
+enum ApiSecurityPolicyStatus {
+  DISABLED
+  PENDING
+  ACTIVE
+  FAILED
+}
+
+enum ApiSecurityMode {
+  MONITOR
+  ENFORCE
+}
+
+enum ApiSchemaStatus {
+  PENDING
+  ACTIVE
+  FAILED
+  ROLLED_BACK
+}
+
 enum ProxyCachePurgeStatus {
   PENDING
   SUCCEEDED
@@ -371,6 +506,7 @@ model User {
   id                             String                       @id @default(uuid()) @db.Uuid
   email                          String                       @unique @db.VarChar(320)
   passwordHash                   String                       @db.VarChar(255)
+  emailVerifiedAt                DateTime?                    @db.Timestamptz(6)
   createdAt                      DateTime                     @default(now()) @db.Timestamptz(6)
   updatedAt                      DateTime                     @updatedAt @db.Timestamptz(6)
   memberships                    OrganizationMember[]
@@ -389,6 +525,20 @@ model User {
   tlsRenewalJobs                 TlsRenewalJob[]
   createdBotPolicyVersions       BotManagementPolicyVersion[]
   createdFirewallPolicyVersions  FirewallPolicyVersion[]
+  createdApiSchemaVersions       ApiSchemaVersion[]
+  createdApiSecurityVersions     ApiSecurityPolicyVersion[]
+  createdPersistentJobs          PersistentJob[]
+  emailTokens                    EmailToken[]
+  emailSmtpCredentials           EmailSmtpCredential[]
+  createdEmailMessages           EmailMessage[]               @relation("EmailMessageCreator")
+  supportTickets                 SupportTicket[]              @relation("SupportTicketCreator")
+  supportMessages                SupportMessage[]
+  supportAgent                   SupportAgent?
+  assignedSupportTickets         SupportTicket[]              @relation("SupportTicketAssignee")
+  supportAssignments             SupportAssignment[]
+  assignedSupportAssignments     SupportAssignment[]          @relation("SupportAssignmentAssignee")
+  supportAuditEvents             SupportAuditEvent[]
+  supportStaffInvitations        SupportStaffInvitation[]     @relation("SupportStaffInvitationCreator")
 }
 
 model Organization {
@@ -430,9 +580,23 @@ model Organization {
   botManagementEvents        BotManagementEvent[]
   botMitigations             BotMitigation[]
   botPolicyVersions          BotManagementPolicyVersion[]
-  firewallPolicies             FirewallPolicy[]
-  firewallPolicyVersions       FirewallPolicyVersion[]
-  firewallSecurityEvents       FirewallSecurityEvent[]
+  firewallPolicies           FirewallPolicy[]
+  firewallPolicyVersions     FirewallPolicyVersion[]
+  firewallSecurityEvents     FirewallSecurityEvent[]
+  apiDiscoveredEndpoints     ApiDiscoveredEndpoint[]
+  apiSchemas                 ApiSchema[]
+  apiSchemaVersions          ApiSchemaVersion[]
+  apiSecurityPolicies        ApiSecurityPolicy[]
+  apiSecurityPolicyVersions  ApiSecurityPolicyVersion[]
+  apiAbuseEvents             ApiAbuseEvent[]
+  persistentJobs             PersistentJob[]
+  emailSenderDomains         EmailSenderDomain[]
+  emailSmtpCredentials       EmailSmtpCredential[]
+  emailMessages              EmailMessage[]
+  emailDeliveryQuotas        EmailDeliveryQuota[]
+  supportTickets             SupportTicket[]
+  supportTeams               SupportTeam[]
+  supportSlaPolicies         SupportSlaPolicy[]
 }
 
 model OrganizationMember {
@@ -520,6 +684,10 @@ model ProxyApplication {
   botMitigations               BotMitigation[]
   firewallPolicies             FirewallPolicy[]
   firewallSecurityEvents       FirewallSecurityEvent[]
+  apiDiscoveredEndpoints       ApiDiscoveredEndpoint[]
+  apiSchemas                   ApiSchema[]
+  apiSecurityPolicies          ApiSecurityPolicy[]
+  apiAbuseEvents               ApiAbuseEvent[]
 
   @@unique([organizationId, slug])
   @@unique([organizationId, id])
@@ -750,6 +918,199 @@ model ProxyCachePurgeRequest {
   @@index([organizationId, proxyApplicationId, createdAt])
 }
 
+model SupportAgent {
+  id        String           @id @default(uuid()) @db.Uuid
+  userId    String           @unique @db.Uuid
+  role      SupportAgentRole @default(AGENT)
+  active    Boolean          @default(true)
+  createdAt DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime         @updatedAt @db.Timestamptz(6)
+  user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  teams     SupportTeam[]
+
+  @@index([active, role])
+}
+
+model SupportTeam {
+  id             String          @id @default(uuid()) @db.Uuid
+  organizationId String          @db.Uuid
+  name           String          @db.VarChar(80)
+  createdAt      DateTime        @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime        @updatedAt @db.Timestamptz(6)
+  organization   Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  agents         SupportAgent[]
+  tickets        SupportTicket[]
+
+  @@unique([organizationId, name])
+  @@unique([organizationId, id])
+  @@index([organizationId, createdAt])
+}
+
+model SupportTicket {
+  id                         String                      @id @default(uuid()) @db.Uuid
+  organizationId             String                      @db.Uuid
+  ticketNumber               String                      @unique @db.VarChar(24)
+  idempotencyKey             String                      @db.VarChar(128)
+  createdById                String                      @db.Uuid
+  assignedToId               String?                     @db.Uuid
+  teamId                     String?                     @db.Uuid
+  category                   SupportTicketCategory
+  priority                   SupportTicketPriority       @default(NORMAL)
+  status                     SupportTicketStatus         @default(OPEN)
+  subject                    String                      @db.VarChar(180)
+  firstResponseDueAt         DateTime?                   @db.Timestamptz(6)
+  resolutionDueAt            DateTime?                   @db.Timestamptz(6)
+  firstResponseAt            DateTime?                   @db.Timestamptz(6)
+  resolvedAt                 DateTime?                   @db.Timestamptz(6)
+  closedAt                   DateTime?                   @db.Timestamptz(6)
+  escalatedAt                DateTime?                   @db.Timestamptz(6)
+  slaCalendar                Json                        @default("{\"mode\":\"24x7\"}") @db.JsonB
+  firstResponseTargetMinutes Int                         @default(240)
+  resolutionTargetMinutes    Int                         @default(4320)
+  slaPausedAt                DateTime?                   @db.Timestamptz(6)
+  lastMessageAt              DateTime                    @default(now()) @db.Timestamptz(6)
+  createdAt                  DateTime                    @default(now()) @db.Timestamptz(6)
+  updatedAt                  DateTime                    @updatedAt @db.Timestamptz(6)
+  organization               Organization                @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  creator                    User                        @relation("SupportTicketCreator", fields: [createdById], references: [id], onDelete: Cascade)
+  assignee                   User?                       @relation("SupportTicketAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  team                       SupportTeam?                @relation(fields: [teamId], references: [id], onDelete: SetNull)
+  messages                   SupportMessage[]
+  assignments                SupportAssignment[]
+  slaEvents                  SupportSlaEvent[]
+  slaDeadlineHistory         SupportSlaDeadlineHistory[]
+  auditEvents                SupportAuditEvent[]
+
+  @@unique([organizationId, id])
+  @@unique([organizationId, idempotencyKey])
+  @@index([organizationId, status, lastMessageAt])
+  @@index([organizationId, priority, createdAt])
+  @@index([assignedToId, status, updatedAt])
+  @@index([teamId, status, updatedAt])
+}
+
+model SupportMessage {
+  id             String              @id @default(uuid()) @db.Uuid
+  ticketId       String              @db.Uuid
+  senderId       String              @db.Uuid
+  isInternal     Boolean             @default(false)
+  body           String              @db.VarChar(20000)
+  idempotencyKey String?             @db.VarChar(128)
+  createdAt      DateTime            @default(now()) @db.Timestamptz(6)
+  ticket         SupportTicket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  sender         User                @relation(fields: [senderId], references: [id], onDelete: Cascade)
+  attachments    SupportAttachment[]
+
+  @@unique([ticketId, senderId, idempotencyKey])
+  @@index([ticketId, isInternal, createdAt])
+}
+
+model SupportAttachment {
+  id                   String                      @id @default(uuid()) @db.Uuid
+  messageId            String                      @db.Uuid
+  filename             String                      @db.VarChar(255)
+  mediaType            String                      @db.VarChar(100)
+  sizeBytes            Int
+  encryptedContent     Bytes
+  contentIv            Bytes
+  contentTag           Bytes
+  encryptionKeyVersion Int
+  scanStatus           SupportAttachmentScanStatus @default(PENDING)
+  scannedAt            DateTime?                   @db.Timestamptz(6)
+  scannerResult        String?                     @db.VarChar(255)
+  scanAttempts         Int                         @default(0)
+  createdAt            DateTime                    @default(now()) @db.Timestamptz(6)
+  message              SupportMessage              @relation(fields: [messageId], references: [id], onDelete: Cascade)
+
+  @@index([messageId, createdAt])
+  @@index([scanStatus, createdAt])
+}
+
+model SupportAssignment {
+  id           String        @id @default(uuid()) @db.Uuid
+  ticketId     String        @db.Uuid
+  assignedToId String?       @db.Uuid
+  assignedById String        @db.Uuid
+  teamId       String?       @db.Uuid
+  createdAt    DateTime      @default(now()) @db.Timestamptz(6)
+  ticket       SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  assignedTo   User?         @relation("SupportAssignmentAssignee", fields: [assignedToId], references: [id], onDelete: SetNull)
+  assignedBy   User          @relation(fields: [assignedById], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+}
+
+model SupportSlaPolicy {
+  id                   String                @id @default(uuid()) @db.Uuid
+  organizationId       String                @db.Uuid
+  priority             SupportTicketPriority
+  firstResponseMinutes Int
+  resolutionMinutes    Int
+  businessHours        Json                  @default("{\"mode\":\"24x7\"}") @db.JsonB
+  createdAt            DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime              @updatedAt @db.Timestamptz(6)
+  organization         Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, priority])
+}
+
+model SupportSlaEvent {
+  id         String              @id @default(uuid()) @db.Uuid
+  ticketId   String              @db.Uuid
+  type       SupportSlaEventType
+  dueAt      DateTime            @db.Timestamptz(6)
+  recordedAt DateTime            @default(now()) @db.Timestamptz(6)
+  details    Json                @default("{}") @db.JsonB
+  ticket     SupportTicket       @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@unique([ticketId, type, dueAt])
+  @@index([ticketId, recordedAt])
+  @@index([type, dueAt])
+}
+
+model SupportSlaDeadlineHistory {
+  id             String         @id @default(uuid()) @db.Uuid
+  ticketId       String         @db.Uuid
+  slaType        SupportSlaType
+  dueAt          DateTime       @db.Timestamptz(6)
+  reason         String         @db.VarChar(40)
+  policySnapshot Json           @db.JsonB
+  recordedAt     DateTime       @default(now()) @db.Timestamptz(6)
+  ticket         SupportTicket  @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, recordedAt])
+}
+
+model SupportAuditEvent {
+  id        String        @id @default(uuid()) @db.Uuid
+  ticketId  String        @db.Uuid
+  actorId   String        @db.Uuid
+  action    String        @db.VarChar(80)
+  details   Json          @default("{}") @db.JsonB
+  createdAt DateTime      @default(now()) @db.Timestamptz(6)
+  ticket    SupportTicket @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  actor     User          @relation(fields: [actorId], references: [id], onDelete: Cascade)
+
+  @@index([ticketId, createdAt])
+}
+
+model SupportStaffInvitation {
+  id          String           @id @default(uuid()) @db.Uuid
+  email       String           @db.VarChar(320)
+  role        SupportAgentRole
+  tokenHash   String           @unique @db.Char(64)
+  createdById String           @db.Uuid
+  expiresAt   DateTime         @db.Timestamptz(6)
+  acceptedAt  DateTime?        @db.Timestamptz(6)
+  revokedAt   DateTime?        @db.Timestamptz(6)
+  createdAt   DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime         @updatedAt @db.Timestamptz(6)
+  createdBy   User             @relation("SupportStaffInvitationCreator", fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([email, createdAt])
+  @@index([expiresAt, acceptedAt, revokedAt])
+}
+
 model AcmeAccount {
   id                  String           @id @default(uuid()) @db.Uuid
   organizationId      String           @db.Uuid
@@ -825,6 +1186,7 @@ model TlsCertificate {
   @@unique([organizationId, id])
   @@index([organizationId, status, notAfter])
   @@index([organizationId, proxyApplicationId, status])
+  @@index([organizationId, replacementOfId], map: "TlsCertificate_organizationId_replacementOfId_idx")
   @@index([status, renewAt])
 }
 
@@ -896,6 +1258,7 @@ model TlsCertificateChallenge {
 
   @@unique([organizationId, acmeUrl])
   @@index([organizationId, certificateId, status])
+  @@index([dnsRecordId], map: "TlsCertificateChallenge_dnsRecordId_idx")
 }
 
 model TlsKeyRotation {
@@ -1008,9 +1371,9 @@ model WafPolicy {
   failureCode            String?          @db.VarChar(80)
   activatedAt            DateTime?        @db.Timestamptz(6)
   createdAt              DateTime         @default(now()) @db.Timestamptz(6)
-  updatedAt              DateTime         @updatedAt @db.Timestamptz(6)
+  updatedAt              DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
   organization           Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application            ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  application            ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "WafPolicy_application_fkey")
   customRules            WafCustomRule[]
 
   @@unique([organizationId, proxyApplicationId, hostname])
@@ -1032,7 +1395,7 @@ model WafManagedRule {
   literals    String[]
   deletedAt   DateTime?   @db.Timestamptz(6)
   createdAt   DateTime    @default(now()) @db.Timestamptz(6)
-  updatedAt   DateTime    @updatedAt @db.Timestamptz(6)
+  updatedAt   DateTime    @default(now()) @updatedAt @db.Timestamptz(6)
 
   @@index([enabled, priority, category])
 }
@@ -1050,9 +1413,9 @@ model WafCustomRule {
   version        Int          @default(1)
   deletedAt      DateTime?    @db.Timestamptz(6)
   createdAt      DateTime     @default(now()) @db.Timestamptz(6)
-  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  updatedAt      DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  policy         WafPolicy    @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  policy         WafPolicy    @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "WafCustomRule_policy_fkey")
 
   @@unique([organizationId, id])
   @@unique([policyId, name])
@@ -1074,9 +1437,9 @@ model WafSecurityEvent {
   correlationId      String           @db.VarChar(128)
   createdAt          DateTime         @default(now()) @db.Timestamptz(6)
   organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "WafSecurityEvent_application_fkey")
 
-  @@index([organizationId, proxyApplicationId, createdAt])
+  @@index([organizationId, proxyApplicationId, createdAt], map: "WafSecurityEvent_organizationId_proxyApplicationId_createdAt_id")
   @@index([organizationId, action, createdAt])
   @@index([organizationId, category, createdAt])
   @@index([organizationId, hostname, createdAt])
@@ -1518,6 +1881,94 @@ model AuditLog {
   @@index([resourceType, resourceId])
 }
 
+model PersistentJob {
+  id                String                 @id @default(uuid()) @db.Uuid
+  organizationId    String                 @db.Uuid
+  createdById       String?                @db.Uuid
+  jobType           PersistentJobType
+  schemaVersion     Int                    @default(1)
+  payload           Json
+  idempotencyKey    String                 @db.VarChar(128)
+  priority          Int                    @default(0)
+  status            PersistentJobStatus    @default(QUEUED)
+  availableAt       DateTime               @default(now()) @db.Timestamptz(6)
+  attemptCount      Int                    @default(0)
+  maxAttempts       Int                    @default(5)
+  reprocessCount    Int                    @default(0)
+  leaseOwner        String?                @db.VarChar(128)
+  leaseToken        String?                @db.Uuid
+  leaseUntil        DateTime?              @db.Timestamptz(6)
+  startedAt         DateTime?              @db.Timestamptz(6)
+  completedAt       DateTime?              @db.Timestamptz(6)
+  cancelRequestedAt DateTime?              @db.Timestamptz(6)
+  result            Json?
+  lastErrorCode     String?                @db.VarChar(80)
+  createdAt         DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime               @updatedAt @db.Timestamptz(6)
+  organization      Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy         User?                  @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  attempts          PersistentJobAttempt[]
+
+  @@unique([organizationId, jobType, idempotencyKey], map: "PersistentJob_idempotency_key")
+  @@index([status, availableAt, priority])
+  @@index([organizationId, status, createdAt])
+  @@index([status, leaseUntil])
+  @@index([completedAt])
+}
+
+model PersistentJobAttempt {
+  id            String                     @id @default(uuid()) @db.Uuid
+  jobId         String                     @db.Uuid
+  attemptNumber Int
+  workerId      String                     @db.VarChar(128)
+  status        PersistentJobAttemptStatus @default(RUNNING)
+  startedAt     DateTime                   @default(now()) @db.Timestamptz(6)
+  completedAt   DateTime?                  @db.Timestamptz(6)
+  durationMs    Int?
+  errorCode     String?                    @db.VarChar(80)
+  errorClass    String?                    @db.VarChar(80)
+  result        Json?
+  job           PersistentJob              @relation(fields: [jobId], references: [id], onDelete: Cascade)
+
+  @@index([jobId, startedAt])
+  @@index([status, startedAt])
+}
+
+model QueueWorkerIdentity {
+  id          String                  @id @default(uuid()) @db.Uuid
+  name        String                  @unique @db.VarChar(128)
+  revokedAt   DateTime?               @db.Timestamptz(6)
+  createdAt   DateTime                @default(now()) @db.Timestamptz(6)
+  credentials QueueWorkerCredential[]
+
+  @@index([revokedAt])
+}
+
+model QueueWorkerCredential {
+  id        String              @id @default(uuid()) @db.Uuid
+  workerId  String              @db.Uuid
+  tokenHash String              @unique @db.Char(64)
+  expiresAt DateTime            @db.Timestamptz(6)
+  revokedAt DateTime?           @db.Timestamptz(6)
+  createdAt DateTime            @default(now()) @db.Timestamptz(6)
+  identity  QueueWorkerIdentity @relation(fields: [workerId], references: [id], onDelete: Cascade)
+
+  @@index([workerId, revokedAt, expiresAt])
+}
+
+model QueueWorkerHeartbeat {
+  id              String            @id @db.VarChar(128)
+  status          QueueWorkerStatus @default(RUNNING)
+  concurrency     Int
+  activeJobs      Int               @default(0)
+  processId       Int
+  startedAt       DateTime          @default(now()) @db.Timestamptz(6)
+  lastHeartbeatAt DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime          @updatedAt @db.Timestamptz(6)
+
+  @@index([status, lastHeartbeatAt])
+}
+
 model RateLimitBucket {
   key       String   @id @db.Char(64)
   count     Int
@@ -1556,7 +2007,138 @@ model RateLimitPolicy {
 
   @@unique([organizationId, id])
   @@index([organizationId, enabled, priority])
-  @@index([proxyApplicationId, hostname, enabled, priority])
+  @@index([proxyApplicationId, hostname, enabled, priority], map: "RateLimitPolicy_proxyApplicationId_hostname_enabled_priority_id")
+}
+
+model EmailToken {
+  id             String            @id @default(uuid()) @db.Uuid
+  userId         String            @db.Uuid
+  purpose        EmailTokenPurpose
+  tokenHash      String            @unique @db.VarChar(255)
+  targetEmail    String?           @db.VarChar(320)
+  expiresAt      DateTime          @db.Timestamptz(6)
+  consumedAt     DateTime?         @db.Timestamptz(6)
+  failedAttempts Int               @default(0)
+  createdAt      DateTime          @default(now()) @db.Timestamptz(6)
+  user           User              @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, purpose, expiresAt])
+  @@index([expiresAt, consumedAt])
+}
+
+model EmailSenderDomain {
+  id                    String         @id @default(uuid()) @db.Uuid
+  organizationId        String         @db.Uuid
+  domain                String         @db.VarChar(253)
+  verificationTokenHash String         @db.Char(64)
+  verifiedAt            DateTime?      @db.Timestamptz(6)
+  spfStatus             String         @default("UNKNOWN") @db.VarChar(32)
+  dmarcStatus           String         @default("UNKNOWN") @db.VarChar(32)
+  createdAt             DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime       @updatedAt @db.Timestamptz(6)
+  organization          Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  dkimKeys              EmailDkimKey[]
+  messages              EmailMessage[]
+
+  @@unique([organizationId, domain])
+  @@unique([organizationId, id])
+  @@index([organizationId, verifiedAt])
+}
+
+model EmailDkimKey {
+  id                   String            @id @default(uuid()) @db.Uuid
+  organizationId       String            @db.Uuid
+  senderDomainId       String            @db.Uuid
+  selector             String            @db.VarChar(63)
+  publicKey            String            @db.Text
+  privateKeyCiphertext Bytes             @db.ByteA
+  privateKeyIv         Bytes             @db.ByteA
+  privateKeyTag        Bytes             @db.ByteA
+  encryptionKeyVersion Int
+  createdAt            DateTime          @default(now()) @db.Timestamptz(6)
+  activatedAt          DateTime?         @db.Timestamptz(6)
+  retiredAt            DateTime?         @db.Timestamptz(6)
+  senderDomain         EmailSenderDomain @relation(fields: [organizationId, senderDomainId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([senderDomainId, selector])
+  @@index([organizationId, senderDomainId, retiredAt])
+}
+
+model EmailSmtpCredential {
+  id             String       @id @default(uuid()) @db.Uuid
+  organizationId String       @db.Uuid
+  createdById    String       @db.Uuid
+  username       String       @unique @db.VarChar(128)
+  passwordHash   String       @db.VarChar(255)
+  expiresAt      DateTime?    @db.Timestamptz(6)
+  revokedAt      DateTime?    @db.Timestamptz(6)
+  lastUsedAt     DateTime?    @db.Timestamptz(6)
+  createdAt      DateTime     @default(now()) @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy      User         @relation(fields: [createdById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, revokedAt, expiresAt])
+}
+
+model EmailMessage {
+  id                   String                 @id @default(uuid()) @db.Uuid
+  organizationId       String                 @db.Uuid
+  senderDomainId       String                 @db.Uuid
+  createdById          String?                @db.Uuid
+  idempotencyKey       String                 @db.VarChar(128)
+  messageId            String                 @unique @db.VarChar(255)
+  encryptedPayload     Bytes                  @db.ByteA
+  payloadIv            Bytes                  @db.ByteA
+  payloadTag           Bytes                  @db.ByteA
+  encryptionKeyVersion Int
+  status               EmailMessageStatus     @default(QUEUED)
+  remoteAcceptedAt     DateTime?              @db.Timestamptz(6)
+  deliveryLeaseToken   String?                @db.Uuid
+  deliveryLeaseOwner   String?                @db.VarChar(128)
+  deliveryLeaseUntil   DateTime?              @db.Timestamptz(6)
+  lastErrorCode        String?                @db.VarChar(80)
+  createdAt            DateTime               @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime               @updatedAt @db.Timestamptz(6)
+  organization         Organization           @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  senderDomain         EmailSenderDomain      @relation(fields: [organizationId, senderDomainId], references: [organizationId, id], onDelete: Restrict)
+  createdBy            User?                  @relation("EmailMessageCreator", fields: [createdById], references: [id], onDelete: SetNull)
+  attempts             EmailDeliveryAttempt[]
+
+  @@unique([organizationId, idempotencyKey])
+  @@unique([organizationId, id])
+  @@index([organizationId, status, createdAt])
+  @@index([status, updatedAt])
+  @@index([status, deliveryLeaseUntil])
+}
+
+model EmailDeliveryAttempt {
+  id             String                     @id @default(uuid()) @db.Uuid
+  organizationId String                     @db.Uuid
+  messageId      String                     @db.Uuid
+  attemptNumber  Int
+  status         EmailDeliveryAttemptStatus
+  mxHost         String?                    @db.VarChar(253)
+  smtpCode       Int?
+  errorCode      String?                    @db.VarChar(80)
+  durationMs     Int
+  createdAt      DateTime                   @default(now()) @db.Timestamptz(6)
+  completedAt    DateTime?                  @db.Timestamptz(6)
+  message        EmailMessage               @relation(fields: [organizationId, messageId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([messageId, attemptNumber])
+  @@index([organizationId, status, createdAt])
+}
+
+model EmailDeliveryQuota {
+  organizationId String       @db.Uuid
+  scopeKey       String       @db.VarChar(300)
+  windowStart    DateTime     @db.Timestamptz(6)
+  messageCount   Int          @default(0)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@id([organizationId, scopeKey, windowStart])
+  @@index([windowStart])
 }
 
 model RateLimitEvent {
@@ -1631,14 +2213,14 @@ model DdosProtectionPolicy {
   createdAt                           DateTime              @default(now()) @db.Timestamptz(6)
   updatedAt                           DateTime              @updatedAt @db.Timestamptz(6)
   organization                        Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application                         ProxyApplication      @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  application                         ProxyApplication      @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "DdosProtectionPolicy_application_fkey")
   events                              DdosProtectionEvent[]
   mitigations                         DdosMitigation[]
   trafficBuckets                      DdosTrafficBucket[]
 
-  @@unique([organizationId, proxyApplicationId, hostname])
+  @@unique([organizationId, proxyApplicationId, hostname], map: "DdosProtectionPolicy_scope_hostname_key")
   @@unique([organizationId, id])
-  @@index([organizationId, proxyApplicationId, status])
+  @@index([organizationId, proxyApplicationId, status], map: "DdosProtectionPolicy_organizationId_proxyApplicationId_status_i")
   @@index([organizationId, hostname])
 }
 
@@ -1664,12 +2246,12 @@ model DdosProtectionEvent {
   firstSeenAt          DateTime             @default(now()) @db.Timestamptz(6)
   lastSeenAt           DateTime             @default(now()) @db.Timestamptz(6)
   organization         Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application          ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
-  policy               DdosProtectionPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  application          ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "DdosProtectionEvent_application_fkey")
+  policy               DdosProtectionPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "DdosProtectionEvent_policy_fkey")
 
-  @@unique([policyId, windowStart, category, originKey])
-  @@index([organizationId, proxyApplicationId, firstSeenAt])
-  @@index([organizationId, hostname, firstSeenAt])
+  @@unique([policyId, windowStart, category, originKey], map: "DdosProtectionEvent_policy_window_category_originKey_key")
+  @@index([organizationId, proxyApplicationId, firstSeenAt], map: "DdosProtectionEvent_organizationId_proxyApplicationId_firstSeen")
+  @@index([organizationId, hostname, firstSeenAt], map: "DdosProtectionEvent_organizationId_hostname_firstSeenAt_idx")
   @@index([policyId, lastSeenAt])
   @@index([firstSeenAt])
 }
@@ -1686,12 +2268,12 @@ model DdosMitigation {
   createdAt          DateTime             @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime             @updatedAt @db.Timestamptz(6)
   organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
-  policy             DdosProtectionPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  application        ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "DdosMitigation_application_fkey")
+  policy             DdosProtectionPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "DdosMitigation_policy_fkey")
 
-  @@unique([policyId, hostname, sourceKey])
-  @@index([policyId, expiresAt])
-  @@index([organizationId, proxyApplicationId, expiresAt])
+  @@unique([policyId, hostname, sourceKey], map: "DdosMitigation_policy_hostname_source_key")
+  @@index([policyId, expiresAt], map: "DdosMitigation_policyId_expiresAt_idx")
+  @@index([organizationId, proxyApplicationId, expiresAt], map: "DdosMitigation_organizationId_proxyApplicationId_expiresAt_idx")
 }
 
 model DdosTrafficBucket {
@@ -1712,7 +2294,7 @@ model DdosTrafficBucket {
   sourceSketch          Json                 @default("{}") @db.JsonB
   policy                DdosProtectionPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
 
-  @@unique([policyId, bucketAt])
+  @@unique([policyId, bucketAt], map: "DdosTrafficBucket_policy_bucket_key")
   @@index([policyId, bucketAt])
   @@index([bucketAt])
 }
@@ -1738,14 +2320,15 @@ model BotManagementPolicy {
   createdAt          DateTime                     @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime                     @updatedAt @db.Timestamptz(6)
   organization       Organization                 @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication             @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  application        ProxyApplication             @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "BotManagementPolicy_application_fkey")
   events             BotManagementEvent[]
   behaviorBuckets    BotBehaviorBucket[]
   mitigations        BotMitigation[]
   versions           BotManagementPolicyVersion[]
 
   @@unique([organizationId, id])
-  @@index([organizationId, proxyApplicationId, status])
+  @@unique([organizationId, proxyApplicationId, hostname], map: "BotManagementPolicy_scope_key")
+  @@index([organizationId, proxyApplicationId, status], map: "BotManagementPolicy_scope_status_idx")
   @@index([organizationId, hostname])
 }
 
@@ -1758,11 +2341,11 @@ model BotManagementPolicyVersion {
   createdById    String?             @db.Uuid
   createdAt      DateTime            @default(now()) @db.Timestamptz(6)
   organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  policy         BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  policy         BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "BotManagementPolicyVersion_policy_fkey")
   createdBy      User?               @relation(fields: [createdById], references: [id], onDelete: SetNull)
 
   @@unique([policyId, version], map: "BotManagementPolicyVersion_policy_version_key")
-  @@index([organizationId, policyId, createdAt])
+  @@index([organizationId, policyId, createdAt], map: "BotManagementPolicyVersion_scope_created_idx")
 }
 
 model BotBehaviorBucket {
@@ -1790,7 +2373,7 @@ model BotBehaviorBucket {
   policy                   BotManagementPolicy @relation(fields: [policyId], references: [id], onDelete: Cascade)
 
   @@unique([policyId, sourceKey, bucketAt], map: "BotBehaviorBucket_identity_bucket_key")
-  @@index([policyId, expiresAt])
+  @@index([policyId, expiresAt], map: "BotBehaviorBucket_policy_expires_idx")
   @@index([expiresAt])
 }
 
@@ -1813,14 +2396,14 @@ model BotManagementEvent {
   correlationId      String              @db.VarChar(100)
   createdAt          DateTime            @default(now()) @db.Timestamptz(6)
   organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
-  policy             BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "BotManagementEvent_application_fkey")
+  policy             BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "BotManagementEvent_policy_fkey")
 
   @@unique([policyId, bucketAt, classification, action, crawlerKey], map: "BotManagementEvent_bucket_key")
-  @@index([organizationId, proxyApplicationId, createdAt])
-  @@index([organizationId, hostname, createdAt])
-  @@index([organizationId, classification, createdAt])
-  @@index([policyId, createdAt])
+  @@index([organizationId, proxyApplicationId, createdAt], map: "BotManagementEvent_application_created_idx")
+  @@index([organizationId, hostname, createdAt], map: "BotManagementEvent_hostname_created_idx")
+  @@index([organizationId, classification, createdAt], map: "BotManagementEvent_classification_created_idx")
+  @@index([policyId, createdAt], map: "BotManagementEvent_policy_created_idx")
   @@index([createdAt])
 }
 
@@ -1838,39 +2421,39 @@ model BotMitigation {
   createdAt          DateTime            @default(now()) @db.Timestamptz(6)
   updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
   organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
-  policy             BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  application        ProxyApplication    @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "BotMitigation_application_fkey")
+  policy             BotManagementPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "BotMitigation_policy_fkey")
 
   @@unique([policyId, hostname, sourceKey], map: "BotMitigation_policy_host_source_key")
-  @@index([policyId, expiresAt])
-  @@index([organizationId, proxyApplicationId, expiresAt])
+  @@index([policyId, expiresAt], map: "BotMitigation_policy_expires_idx")
+  @@index([organizationId, proxyApplicationId, expiresAt], map: "BotMitigation_application_expires_idx")
 }
 
 model FirewallPolicy {
-  id                 String               @id @default(uuid()) @db.Uuid
-  organizationId     String               @db.Uuid
-  proxyApplicationId String               @db.Uuid
-  hostname           String               @default("") @db.VarChar(253)
-  enabled            Boolean              @default(false)
-  defaultAction      FirewallAction       @default(ALLOW)
-  rules              Json                 @default("[]") @db.JsonB
-  version            Int                  @default(1)
-  status             FirewallPolicyStatus @default(PENDING)
-  desiredHash        String?              @db.Char(64)
-  runtimeHash        String?              @db.Char(64)
+  id                 String                  @id @default(uuid()) @db.Uuid
+  organizationId     String                  @db.Uuid
+  proxyApplicationId String                  @db.Uuid
+  hostname           String                  @default("") @db.VarChar(253)
+  enabled            Boolean                 @default(false)
+  defaultAction      FirewallAction          @default(ALLOW)
+  rules              Json                    @default("[]") @db.JsonB
+  version            Int                     @default(1)
+  status             FirewallPolicyStatus    @default(PENDING)
+  desiredHash        String?                 @db.Char(64)
+  runtimeHash        String?                 @db.Char(64)
   runtimeGeneration  Int?
-  failureCode        String?              @db.VarChar(80)
-  activatedAt        DateTime?            @db.Timestamptz(6)
-  createdAt          DateTime             @default(now()) @db.Timestamptz(6)
-  updatedAt          DateTime             @updatedAt @db.Timestamptz(6)
-  organization       Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application        ProxyApplication     @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+  failureCode        String?                 @db.VarChar(80)
+  activatedAt        DateTime?               @db.Timestamptz(6)
+  createdAt          DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime                @updatedAt @db.Timestamptz(6)
+  organization       Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication        @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "FirewallPolicy_application_fkey")
   versions           FirewallPolicyVersion[]
   events             FirewallSecurityEvent[]
 
-  @@unique([organizationId, proxyApplicationId, hostname])
+  @@unique([organizationId, proxyApplicationId, hostname], map: "FirewallPolicy_scope_key")
   @@unique([organizationId, id])
-  @@index([organizationId, proxyApplicationId, status])
+  @@index([organizationId, proxyApplicationId, status], map: "FirewallPolicy_scope_status_idx")
   @@index([organizationId, hostname])
 }
 
@@ -1883,41 +2466,41 @@ model FirewallPolicyVersion {
   createdById    String?        @db.Uuid
   createdAt      DateTime       @default(now()) @db.Timestamptz(6)
   organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  policy         FirewallPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  policy         FirewallPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "FirewallPolicyVersion_policy_fkey")
   createdBy      User?          @relation(fields: [createdById], references: [id], onDelete: SetNull)
 
   @@unique([policyId, version], map: "FirewallPolicyVersion_policy_version_key")
-  @@index([organizationId, policyId, createdAt])
+  @@index([organizationId, policyId, createdAt], map: "FirewallPolicyVersion_scope_created_idx")
 }
 
 model FirewallSecurityEvent {
-  id                  String           @id @default(uuid()) @db.Uuid
-  organizationId      String           @db.Uuid
-  proxyApplicationId  String           @db.Uuid
-  policyId            String           @db.Uuid
-  hostname            String           @db.VarChar(253)
-  ruleId              String           @default("") @db.VarChar(36)
-  policyVersion       Int
-  action              FirewallAction
-  sourceIdentityHash  String           @db.Char(64)
-  ipFamily            Int
-  matchedNetwork      String?          @db.VarChar(64)
-  method              String           @db.VarChar(10)
-  normalizedPath      String           @db.VarChar(512)
-  correlationId       String           @db.VarChar(100)
-  requestCount        BigInt           @default(1)
-  bucketAt            DateTime         @db.Timestamptz(6)
-  lastSeenAt          DateTime         @default(now()) @db.Timestamptz(6)
-  createdAt           DateTime         @default(now()) @db.Timestamptz(6)
-  organization        Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  application         ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
-  policy              FirewallPolicy  @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade)
+  id                 String           @id @default(uuid()) @db.Uuid
+  organizationId     String           @db.Uuid
+  proxyApplicationId String           @db.Uuid
+  policyId           String           @db.Uuid
+  hostname           String           @db.VarChar(253)
+  ruleId             String           @default("") @db.VarChar(36)
+  policyVersion      Int
+  action             FirewallAction
+  sourceIdentityHash String           @db.Char(64)
+  ipFamily           Int
+  matchedNetwork     String?          @db.VarChar(64)
+  method             String           @db.VarChar(10)
+  normalizedPath     String           @db.VarChar(512)
+  correlationId      String           @db.VarChar(100)
+  requestCount       BigInt           @default(1)
+  bucketAt           DateTime         @db.Timestamptz(6)
+  lastSeenAt         DateTime         @default(now()) @db.Timestamptz(6)
+  createdAt          DateTime         @default(now()) @db.Timestamptz(6)
+  organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "FirewallSecurityEvent_application_fkey")
+  policy             FirewallPolicy   @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "FirewallSecurityEvent_policy_fkey")
 
   @@unique([policyId, hostname, ruleId, policyVersion, action, sourceIdentityHash, bucketAt], map: "FirewallSecurityEvent_bucket_key")
-  @@index([organizationId, proxyApplicationId, createdAt])
-  @@index([organizationId, hostname, createdAt])
-  @@index([organizationId, action, createdAt])
-  @@index([policyId, createdAt])
+  @@index([organizationId, proxyApplicationId, createdAt], map: "FirewallSecurityEvent_application_created_idx")
+  @@index([organizationId, hostname, createdAt], map: "FirewallSecurityEvent_hostname_created_idx")
+  @@index([organizationId, action, createdAt], map: "FirewallSecurityEvent_action_created_idx")
+  @@index([policyId, createdAt], map: "FirewallSecurityEvent_policy_created_idx")
   @@index([createdAt])
 }
 
@@ -1939,4 +2522,155 @@ model RateLimitTokenBucket {
   expiresAt DateTime @db.Timestamptz(6)
 
   @@index([expiresAt])
+}
+
+model ApiDiscoveredEndpoint {
+  id                 String           @id @default(uuid()) @db.Uuid
+  organizationId     String           @db.Uuid
+  proxyApplicationId String           @db.Uuid
+  hostname           String           @db.VarChar(253)
+  method             String           @db.VarChar(10)
+  routePattern       String           @db.VarChar(2048)
+  requestTypes       String[]         @default([])
+  responseTypes      String[]         @default([])
+  statusCodes        Json             @default("{}") @db.JsonB
+  requestCount       BigInt           @default(0)
+  responseCount      BigInt           @default(0)
+  firstSeenAt        DateTime         @default(now()) @db.Timestamptz(6)
+  lastSeenAt         DateTime         @default(now()) @db.Timestamptz(6)
+  firstStatusCode    Int?
+  lastStatusCode     Int?
+  verifiedSchema     Boolean          @default(false)
+  organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "ApiDiscoveredEndpoint_application_fkey")
+
+  @@unique([organizationId, proxyApplicationId, hostname, method, routePattern], map: "ApiDiscoveredEndpoint_scope_key")
+  @@unique([organizationId, id])
+  @@index([organizationId, proxyApplicationId, lastSeenAt], map: "ApiDiscoveredEndpoint_scope_seen_idx")
+  @@index([organizationId, hostname, lastSeenAt], map: "ApiDiscoveredEndpoint_host_seen_idx")
+  @@index([lastSeenAt])
+}
+
+model ApiSchema {
+  id                 String             @id @default(uuid()) @db.Uuid
+  organizationId     String             @db.Uuid
+  proxyApplicationId String             @db.Uuid
+  hostname           String             @db.VarChar(253)
+  name               String             @db.VarChar(120)
+  sourceFormat       String             @db.VarChar(16)
+  specification      Json               @db.JsonB
+  specificationHash  String             @db.Char(64)
+  version            Int                @default(1)
+  status             ApiSchemaStatus    @default(PENDING)
+  mode               ApiSecurityMode    @default(MONITOR)
+  enabled            Boolean            @default(false)
+  desiredHash        String?            @db.Char(64)
+  runtimeHash        String?            @db.Char(64)
+  runtimeGeneration  Int?
+  failureCode        String?            @db.VarChar(80)
+  activatedAt        DateTime?          @db.Timestamptz(6)
+  createdAt          DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime           @updatedAt @db.Timestamptz(6)
+  organization       Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication   @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "ApiSchema_application_fkey")
+  versions           ApiSchemaVersion[]
+
+  @@unique([organizationId, proxyApplicationId, hostname, name], map: "ApiSchema_scope_key")
+  @@unique([organizationId, id])
+  @@index([organizationId, proxyApplicationId, status], map: "ApiSchema_scope_status_idx")
+}
+
+model ApiSchemaVersion {
+  id                String          @id @default(uuid()) @db.Uuid
+  organizationId    String          @db.Uuid
+  schemaId          String          @db.Uuid
+  version           Int
+  specification     Json            @db.JsonB
+  specificationHash String          @db.Char(64)
+  mode              ApiSecurityMode
+  enabled           Boolean
+  createdById       String?         @db.Uuid
+  createdAt         DateTime        @default(now()) @db.Timestamptz(6)
+  organization      Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  schema            ApiSchema       @relation(fields: [organizationId, schemaId], references: [organizationId, id], onDelete: Cascade, map: "ApiSchemaVersion_schema_fkey")
+  createdBy         User?           @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([schemaId, version], map: "ApiSchemaVersion_schema_version_key")
+  @@index([organizationId, schemaId, createdAt], map: "ApiSchemaVersion_scope_created_idx")
+}
+
+model ApiSecurityPolicy {
+  id                       String                     @id @default(uuid()) @db.Uuid
+  organizationId           String                     @db.Uuid
+  proxyApplicationId       String                     @db.Uuid
+  hostname                 String                     @db.VarChar(253)
+  enabled                  Boolean                    @default(false)
+  mode                     ApiSecurityMode            @default(MONITOR)
+  maxRequestBodyBytes      Int                        @default(65536)
+  invalidRequestThreshold  Int                        @default(20)
+  invalidRequestWindowMs   Int                        @default(60000)
+  endpointRequestThreshold Int                        @default(300)
+  endpointWindowMs         Int                        @default(60000)
+  authFailureThreshold     Int                        @default(10)
+  authFailureWindowMs      Int                        @default(60000)
+  expensivePathPrefixes    String[]                   @default([])
+  version                  Int                        @default(1)
+  status                   ApiSecurityPolicyStatus    @default(PENDING)
+  desiredHash              String?                    @db.Char(64)
+  runtimeHash              String?                    @db.Char(64)
+  runtimeGeneration        Int?
+  failureCode              String?                    @db.VarChar(80)
+  activatedAt              DateTime?                  @db.Timestamptz(6)
+  createdAt                DateTime                   @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime                   @updatedAt @db.Timestamptz(6)
+  organization             Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application              ProxyApplication           @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "ApiSecurityPolicy_application_fkey")
+  versions                 ApiSecurityPolicyVersion[]
+  abuseEvents              ApiAbuseEvent[]
+
+  @@unique([organizationId, proxyApplicationId, hostname], map: "ApiSecurityPolicy_scope_key")
+  @@unique([organizationId, id])
+  @@index([organizationId, proxyApplicationId, status], map: "ApiSecurityPolicy_scope_status_idx")
+}
+
+model ApiSecurityPolicyVersion {
+  id             String            @id @default(uuid()) @db.Uuid
+  organizationId String            @db.Uuid
+  policyId       String            @db.Uuid
+  version        Int
+  snapshot       Json              @db.JsonB
+  createdById    String?           @db.Uuid
+  createdAt      DateTime          @default(now()) @db.Timestamptz(6)
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  policy         ApiSecurityPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "ApiSecurityPolicyVersion_policy_fkey")
+  createdBy      User?             @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([policyId, version], map: "ApiSecurityPolicyVersion_policy_version_key")
+  @@index([organizationId, policyId, createdAt], map: "ApiSecurityPolicyVersion_scope_created_idx")
+}
+
+model ApiAbuseEvent {
+  id                 String            @id @default(uuid()) @db.Uuid
+  organizationId     String            @db.Uuid
+  proxyApplicationId String            @db.Uuid
+  policyId           String            @db.Uuid
+  hostname           String            @db.VarChar(253)
+  endpointPattern    String            @db.VarChar(2048)
+  category           String            @db.VarChar(40)
+  action             ApiSecurityMode
+  method             String            @db.VarChar(10)
+  sourceIdentityHash String            @db.Char(64)
+  requestCount       BigInt            @default(1)
+  bucketAt           DateTime          @db.Timestamptz(6)
+  lastSeenAt         DateTime          @default(now()) @db.Timestamptz(6)
+  createdAt          DateTime          @default(now()) @db.Timestamptz(6)
+  organization       Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication  @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "ApiAbuseEvent_application_fkey")
+  policy             ApiSecurityPolicy @relation(fields: [organizationId, policyId], references: [organizationId, id], onDelete: Cascade, map: "ApiAbuseEvent_policy_fkey")
+
+  @@unique([policyId, hostname, endpointPattern, category, sourceIdentityHash, bucketAt], map: "ApiAbuseEvent_bucket_key")
+  @@index([organizationId, proxyApplicationId, createdAt], map: "ApiAbuseEvent_application_created_idx")
+  @@index([organizationId, hostname, createdAt], map: "ApiAbuseEvent_hostname_created_idx")
+  @@index([policyId, createdAt], map: "ApiAbuseEvent_policy_created_idx")
+  @@index([createdAt])
 }

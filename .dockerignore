@@ -5,8 +5,10 @@
 node_modules
 **/node_modules
 **/.next
+**/.next-m17-acceptance
 dist
 **/dist
 .test-dist
 coverage
+.m16-local/
 npm-debug.log*

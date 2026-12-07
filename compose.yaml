@@ -1,6 +1,62 @@
 name: novaedge
 
 services:
+  clamav-bootstrap:
+    image: clamav/clamav:1.4
+    command:
+      - freshclam
+      - --foreground
+      - --stdout
+      - --log=/tmp/freshclam-bootstrap.log
+      - --config-file=/etc/clamav/freshclam.conf
+      - --user=clamav
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /run/clamav:rw,noexec,nosuid,size=16m
+      - /run/lock:rw,noexec,nosuid,size=16m
+    volumes:
+      - clamav-database:/var/lib/clamav
+    restart: "no"
+
+  clamav:
+    image: clamav/clamav:1.4
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 128
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /run/clamav:rw,noexec,nosuid,size=16m
+      - /run/lock:rw,noexec,nosuid,size=16m
+      - /var/log/clamav:rw,noexec,nosuid,size=16m
+    volumes:
+      - clamav-database:/var/lib/clamav
+    ports:
+      - "127.0.0.1:3310:3310"
+    restart: unless-stopped
+    depends_on:
+      clamav-bootstrap:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - clamdscan
+        - --ping=1
+        - --wait
+        - --config-file=/etc/clamav/clamd.conf
+        - /etc/hostname
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 5m
+
   postgres:
     image: postgres:17-alpine
     environment:
@@ -57,9 +113,28 @@ services:
       REMOTE_DEPLOYMENT_ENABLED: false
       HOST: 0.0.0.0
       PORT: 3001
+      INSTANCE_ID: ${API_INSTANCE_ID:-api-local}
+      DATABASE_POOL_MAX: ${DATABASE_POOL_MAX:-10}
+      DATABASE_POOL_IDLE_TIMEOUT_MS: ${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
+      DATABASE_POOL_CONNECTION_TIMEOUT_MS: ${DATABASE_POOL_CONNECTION_TIMEOUT_MS:-5000}
+      SERVER_DRAIN_DELAY_MS: ${SERVER_DRAIN_DELAY_MS:-3000}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: ${METRICS_PORT:-9090}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      METRICS_TOKEN_FILE: ${METRICS_TOKEN_FILE:-}
       DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random bytes}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit CORS_ORIGINS}
+      WEB_URL: ${WEB_URL:-http://localhost:3000}
+      EMAIL_ENCRYPTION_KEYRING_JSON: ${EMAIL_ENCRYPTION_KEYRING_JSON:-}
+      EMAIL_ACTIVE_KEY_VERSION: ${EMAIL_ACTIVE_KEY_VERSION:-1}
+      EMAIL_VERIFICATION_REQUIRED: ${EMAIL_VERIFICATION_REQUIRED:-true}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      CLAMAV_TIMEOUT_MS: ${CLAMAV_TIMEOUT_MS:-10000}
+      SUPPORT_BOOTSTRAP_ADMIN_EMAILS: ${SUPPORT_BOOTSTRAP_ADMIN_EMAILS:-}
       DNSSEC_MASTER_KEY: ${DNSSEC_MASTER_KEY:-}
       DNS_RESOLVERS: ${DNS_RESOLVERS:-9.9.9.9,149.112.112.112}
       DNS_LOOKUP_TIMEOUT_MS: ${DNS_LOOKUP_TIMEOUT_MS:-2000}
@@ -77,6 +152,8 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
     healthcheck:
       test:
         - CMD
@@ -91,13 +168,32 @@ services:
     build:
       context: .
       target: worker
+    cpus: 1.0
+    mem_limit: 1g
+    pids_limit: 128
     environment:
       NODE_ENV: development
+      INSTANCE_ID: ${WORKER_INSTANCE_ID:-worker-local}
       API_HOST: 127.0.0.1
       API_PORT: ${WORKER_HEALTH_PORT:-3002}
       DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+      DATABASE_POOL_MAX: ${WORKER_DATABASE_POOL_MAX:-5}
+      DATABASE_POOL_IDLE_TIMEOUT_MS: ${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
+      DATABASE_POOL_CONNECTION_TIMEOUT_MS: ${DATABASE_POOL_CONNECTION_TIMEOUT_MS:-5000}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: ${METRICS_PORT:-9090}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
+      METRICS_TOKEN_FILE: ${METRICS_TOKEN_FILE:-}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random bytes}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit CORS_ORIGINS}
+      EMAIL_ENCRYPTION_KEYRING_JSON: ${EMAIL_ENCRYPTION_KEYRING_JSON:-}
+      EMAIL_ACTIVE_KEY_VERSION: ${EMAIL_ACTIVE_KEY_VERSION:-1}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      CLAMAV_TIMEOUT_MS: ${CLAMAV_TIMEOUT_MS:-10000}
+      SUPPORT_BOOTSTRAP_ADMIN_EMAILS: ${SUPPORT_BOOTSTRAP_ADMIN_EMAILS:-}
       DNSSEC_MASTER_KEY: ${DNSSEC_MASTER_KEY:-}
       WEB_URL: ${WEB_URL:-http://localhost:3000}
       API_PUBLIC_URL: ${API_PUBLIC_URL:-http://localhost:3001}
@@ -109,12 +205,68 @@ services:
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-30000}
       WORKER_MAX_RETRIES: ${WORKER_MAX_RETRIES:-8}
+      QUEUE_WORKER_CONCURRENCY: ${QUEUE_WORKER_CONCURRENCY:-2}
+      QUEUE_POLL_INTERVAL_MS: ${QUEUE_POLL_INTERVAL_MS:-1000}
+      QUEUE_JOB_LEASE_MS: ${QUEUE_JOB_LEASE_MS:-60000}
+      QUEUE_WORKER_ID: ${QUEUE_WORKER_ID:-}
+      QUEUE_WORKER_TOKEN: ${QUEUE_WORKER_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       migrate:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
     restart: unless-stopped
     stop_grace_period: 30s
 
+  smtp-submission:
+    profiles: ["email"]
+    build:
+      context: .
+      target: smtp
+    environment:
+      NODE_ENV: development
+      DEPLOYMENT_ENVIRONMENT: local_docker
+      DATABASE_URL: ${COMPOSE_DATABASE_URL:?Set COMPOSE_DATABASE_URL for the postgres service}
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET to at least 32 random bytes}
+      CORS_ORIGINS: ${CORS_ORIGINS:?Set explicit CORS_ORIGINS}
+      WEB_URL: ${WEB_URL:-http://localhost:3000}
+      EMAIL_ENCRYPTION_KEYRING_JSON: ${EMAIL_ENCRYPTION_KEYRING_JSON:-}
+      EMAIL_ACTIVE_KEY_VERSION: ${EMAIL_ACTIVE_KEY_VERSION:-1}
+      EMAIL_FROM_ADDRESS: ${EMAIL_FROM_ADDRESS:-}
+      SMTP_SUBMISSION_ENABLED: "true"
+      SMTP_SUBMISSION_HOST: 0.0.0.0
+      SMTP_SUBMISSION_PORT: 1587
+      SMTP_TLS_KEY_PATH: /run/secrets/smtp_tls_key
+      SMTP_TLS_CERT_PATH: /run/secrets/smtp_tls_cert
+      SMTP_MAX_MESSAGE_BYTES: ${SMTP_MAX_MESSAGE_BYTES:-10485760}
+      SMTP_MAX_CLIENTS: ${SMTP_MAX_CLIENTS:-50}
+      SMTP_CONNECTION_TIMEOUT_MS: ${SMTP_CONNECTION_TIMEOUT_MS:-30000}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+    ports:
+      - "127.0.0.1:${SMTP_SUBMISSION_HOST_PORT:-1587}:1587"
+    volumes:
+      - ${SMTP_TLS_KEY_FILE:-/dev/null}:/run/secrets/smtp_tls_key:ro
+      - ${SMTP_TLS_CERT_FILE:-/dev/null}:/run/secrets/smtp_tls_cert:ro
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp
+    restart: unless-stopped
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "const s=require('node:net').connect(1587,'127.0.0.1');s.setTimeout(3000);s.on('connect',()=>{s.end();process.exit(0)});s.on('error',()=>process.exit(1));s.on('timeout',()=>process.exit(1))"
+      interval: 15s
+      timeout: 5s
+      retries: 3
+
 volumes:
   novaedge-postgres-data:
+  clamav-database:

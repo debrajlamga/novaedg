@@ -3,6 +3,41 @@
 Changes are recorded by milestone. This changelog does not imply a production
 release or availability of product infrastructure.
 
+## 2026-12-08 — M22 local backup and recovery acceptance
+
+- Verified an age-encrypted PostgreSQL-native full backup with
+  `pg_verifybackup`, an independent isolated base restore, and WAL/PITR
+  recovery against before/after fixture rows. The latest local backup was
+  41,125,368 bytes and took 1.975 s; the measured base/PITR restores took
+  0.807 s / 1.470 s. These single-host fixture timings are not production
+  RPO/RTO.
+- Exercised local storage failure/retry, interrupted-work cleanup, retention
+  of recent backups and required WAL, and protected backup metrics. The S3
+  adapter was not configured or tested; no off-site or production restore is
+  claimed. No expired artifact was available to demonstrate age-based deletion.
+- Two immediate `npm run check` gates passed with no source changes between
+  them: API 270/270, release-manifest 4/4, Web 11/11, database-safety 12/12,
+  zero skips; typecheck, lint, production builds, 36-migration status and
+  guarded schema diffs passed. Initial failures and the sanitized backup
+  audit/status remain in the ignored local evidence registry.
+- No production deployment or `novaedge_m2_dev` access occurred. M14 remains
+  UNKNOWN / INSUFFICIENT EVIDENCE; M23 was not started.
+
+## 2026-12-07 — M21 local observability foundation
+
+- Reused protected API/worker metrics and persisted PostgreSQL sources for
+  database, queue, email, support ticket/SLA, proxy, origin, purge, security,
+  scanner and optional authoritative-DNS health; added bounded labels and
+  collector health.
+- Added operator-only Grafana provisioning, optional Prometheus probes and
+  node_exporter collection, plus 20 actionable Prometheus alert rules.
+- Verified real database-backed scrapes, authorization, bounded cardinality,
+  configuration, dashboard metric references and alert firing/recovery rules.
+  Failed integration attempts are preserved in the ignored local evidence
+  registry and the underlying collector-registration defects are fixed.
+- No production deployment or notification receiver was started or configured.
+  M14 remains UNKNOWN / INSUFFICIENT EVIDENCE; M22 was not started.
+
 ## 2026-11-30 — M8.1.1 acceptance gap closure (incomplete)
 
 - Added test-only HTTPS CA/SAN validation coverage and a deterministic

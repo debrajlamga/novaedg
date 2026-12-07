@@ -118,7 +118,17 @@ export async function verifyTestDatabaseIdentity(
   const expectedDatabase = environment.TEST_DATABASE_NAME;
   const expectedSystemIdentifier = environment.TEST_DATABASE_SYSTEM_IDENTIFIER;
   const expectedPort = Number(environment.TEST_DATABASE_PORT);
-  if (!expectedDatabase || !expectedSystemIdentifier || !Number.isInteger(expectedPort)) {
+  const expectedServerPort = Number(
+    environment.TEST_DATABASE_SERVER_PORT ?? environment.TEST_DATABASE_PORT,
+  );
+  if (
+    !expectedDatabase ||
+    !expectedSystemIdentifier ||
+    !Number.isInteger(expectedPort) ||
+    !Number.isInteger(expectedServerPort) ||
+    expectedServerPort < 1 ||
+    expectedServerPort > 65535
+  ) {
     throw new Error("Disposable PostgreSQL identity must be explicitly supplied");
   }
   let rows: readonly {
@@ -143,7 +153,7 @@ export async function verifyTestDatabaseIdentity(
     rows[0]?.systemIdentifier !== expectedSystemIdentifier ||
     !rows[0].serverAddress ||
     isIP(rows[0].serverAddress) === 0 ||
-    rows[0].serverPort !== expectedPort
+    rows[0].serverPort !== expectedServerPort
   ) {
     throw new Error("Connected PostgreSQL name, server, or system identity does not match the explicit disposable database");
   }

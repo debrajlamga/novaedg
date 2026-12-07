@@ -14,6 +14,13 @@ const outputLimit = 1024 * 1024;
 const testsBySelection = {
   bot: [".test-dist/bot-management.integration.test.js"],
   ddos: [".test-dist/ddos-protection.integration.test.js"],
+  m21: [".test-dist/metrics.integration.test.js"],
+  m18: [".test-dist/email-infrastructure.integration.test.js"],
+  m19: [".test-dist/support.integration.test.js"],
+  m20: [".test-dist/multi-instance.integration.test.js"],
+  m17: [".test-dist/job-queue.integration.test.js"],
+  m171: [".test-dist/job-queue.m171.integration.test.js"],
+  "m17-performance": [".test-dist/job-queue.performance.integration.test.js"],
   "rate-limit": [".test-dist/rate-limit-storage.integration.test.js"],
 };
 
@@ -80,7 +87,7 @@ async function runTests(selection, environment) {
 
 const selection = process.argv[2] ?? "all";
 if (process.argv.length > 3 || (selection !== "all" && !testsBySelection[selection])) {
-  throw new Error("Select all, bot, ddos, or rate-limit database tests");
+  throw new Error("Select all, bot, ddos, m17, m171, m17-performance, m18, m19, m20, m21, or rate-limit database tests");
 }
 
 try {

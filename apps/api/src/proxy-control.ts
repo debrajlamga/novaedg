@@ -10,6 +10,7 @@ import {
 } from "./proxy-config.js";
 import { ProxyConfigurationError } from "./proxy-config.js";
 import { parseStoredFirewallRules } from "./firewall-policy.js";
+import { parseOpenApiSpec, type ApiOperation } from "./api-security.js";
 
 export class ProxyControlError extends Error {
   constructor(
@@ -117,6 +118,14 @@ export async function generateProxyApplicationConfiguration(
     where: { organizationId, proxyApplicationId },
     orderBy: [{ hostname: "asc" }, { id: "asc" }],
   });
+  const apiSchemas = await database.apiSchema.findMany({
+    where: { organizationId, proxyApplicationId, enabled: true, status: { in: ["ACTIVE", "PENDING"] } },
+    orderBy: [{ hostname: "asc" }, { name: "asc" }, { version: "desc" }],
+  });
+  const apiSecurityPolicies = await database.apiSecurityPolicy.findMany({
+    where: { organizationId, proxyApplicationId, status: { in: ["ACTIVE", "PENDING"] } },
+    orderBy: [{ hostname: "asc" }, { id: "asc" }],
+  });
   const managedRules = await database.wafManagedRule.findMany({
     where: { enabled: true, deletedAt: null },
     orderBy: [{ priority: "asc" }, { id: "asc" }],
@@ -137,6 +146,32 @@ export async function generateProxyApplicationConfiguration(
   );
   const policyForHostname = (hostname: string) =>
     wafPolicies.find((policy) => policy.hostname === hostname) ?? appPolicy;
+  const apiSchemaOperationsByHostname = new Map<string, ApiOperation[]>();
+  for (const hostname of hostnames) {
+    const operationsByKey = new Map<string, ApiOperation>();
+    for (const schema of apiSchemas.filter((item) => item.hostname === hostname.hostname)) {
+      let parsed: ReturnType<typeof parseOpenApiSpec>;
+      try {
+        parsed = parseOpenApiSpec(JSON.stringify(schema.specification), "JSON");
+      } catch (error) {
+        throw new ProxyControlError(
+          "invalid_active_api_schema",
+          error instanceof Error ? error.message : "An enabled API schema is invalid",
+        );
+      }
+      for (const operation of parsed.operations) {
+        const key = `${operation.method}:${operation.path}`;
+        if (operationsByKey.has(key)) {
+          throw new ProxyControlError(
+            "duplicate_api_operation",
+            `More than one enabled API schema defines ${operation.method} ${operation.path}`,
+          );
+        }
+        operationsByKey.set(key, operation);
+      }
+    }
+    apiSchemaOperationsByHostname.set(hostname.hostname, [...operationsByKey.values()]);
+  }
   const runtimeRulesForPolicy = (policy: typeof appPolicy) => {
     if (!policy) return [];
     const rules: Array<{
@@ -317,6 +352,32 @@ export async function generateProxyApplicationConfiguration(
             },
           };
         })(),
+        ...(() => {
+          const policy = apiSecurityPolicies.find((item) => item.hostname === hostname.hostname);
+          if (!policy) return {};
+          const operations = apiSchemaOperationsByHostname.get(hostname.hostname) ?? [];
+          return {
+            apiSecurity: {
+              enabled: policy.enabled,
+              organizationId,
+              proxyApplicationId,
+              hostname: hostname.hostname,
+              mode: policy.mode,
+              maxRequestBodyBytes: policy.maxRequestBodyBytes,
+              invalidRequestThreshold: policy.invalidRequestThreshold,
+              invalidRequestWindowMs: policy.invalidRequestWindowMs,
+              endpointRequestThreshold: policy.endpointRequestThreshold,
+              endpointWindowMs: policy.endpointWindowMs,
+              authFailureThreshold: policy.authFailureThreshold,
+              authFailureWindowMs: policy.authFailureWindowMs,
+              expensivePathPrefixes: policy.expensivePathPrefixes,
+              policyId: policy.id,
+              policyVersion: policy.version,
+              operations,
+            },
+          };
+        })(),
+        apiSchemaOperations: apiSchemaOperationsByHostname.get(hostname.hostname) ?? [],
         routing: {
           loadBalancingPolicy: application.loadBalancingPolicy,
           healthAwareRouting: application.healthAwareRouting,

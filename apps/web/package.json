@@ -6,7 +6,7 @@
     "build": "next build",
     "dev": "next dev",
     "lint": "eslint src --max-warnings=0",
-    "test": "tsx --test src/content/marketing.test.ts src/lib/proxy-dashboard.test.ts",
+    "test": "tsx --test src/content/marketing.test.ts src/lib/proxy-dashboard.test.ts src/components/api-security-dashboard.test.ts",
     "typecheck": "tsc --noEmit -p tsconfig.json"
   },
   "devDependencies": {

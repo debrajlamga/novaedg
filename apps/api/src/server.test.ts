@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import dnsPacket, { DNSSEC_OK } from "dns-packet";
-import { createAppServer } from "./app.js";
+import { createAppServer, markServerDraining } from "./app.js";
 import { startServer } from "./server.js";
 import { AuthoritativeDnsServer } from "./authoritative-dns.js";
 import { readConfig } from "./config.js";
@@ -27,6 +27,7 @@ import {
 } from "./test-database-safety.js";
 import { dnskeyDsDigest } from "./dnssec.js";
 import { ACCESS_COOKIE, digestToken } from "./security.js";
+import { SYSTEM_MAIL_ORGANIZATION_ID } from "./email-content.js";
 import {
   runDnssecSigningJobs,
   startDnssecSigningLeaseRenewal,
@@ -45,6 +46,7 @@ import {
 } from "./proxy-sync-protocol.js";
 import { createProxyHttpServer } from "./proxy-runtime.js";
 import { parseProxyConfiguration } from "./proxy-config.js";
+import { parseOpenApiSpec } from "./api-security.js";
 import { ProxyCacheStorage } from "./proxy-cache-store.js";
 import {
   PrismaProxyAnalyticsStorage,
@@ -53,6 +55,11 @@ import {
 import { startProxySynchronizationWorker } from "./proxy-synchronization-worker.js";
 import { startProxyOriginHealthWorker } from "./proxy-origin-health-worker.js";
 import { startTlsCertificateWorker } from "./tls-certificate-worker.js";
+import {
+  issueQueueWorkerIdentity,
+  revokeQueueWorkerIdentity,
+  type QueueWorkerCredentials,
+} from "./queue-worker-auth.js";
 import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
 
 const origin = "http://localhost:3000";
@@ -60,6 +67,22 @@ const password = "a-long-test-password-2026";
 const testDnssecMasterKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 const hasDelv = spawnSync("delv", ["-v"], { encoding: "utf8" }).status === 0;
 let ownerCookieForCsrf = "";
+
+async function unusedTcpPort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolve);
+  });
+  const address = server.address();
+  if (!address || typeof address === "string") {
+    throw new Error("Unable to allocate a worker health port");
+  }
+  await new Promise<void>((resolve, reject) => {
+    server.close((error) => (error ? reject(error) : resolve()));
+  });
+  return address.port;
+}
 
 function dnssecPacket(name: string, type: "A" | "DNSKEY" | "RRSIG"): Buffer {
   return dnsPacket.encode({
@@ -155,18 +178,31 @@ async function validateWithDelv(
   });
 }
 
-function startLocalSigningWorker(input: {
+async function startLocalSigningWorker(
+  prisma: PrismaClient,
+  input: {
   readonly databaseUrl: string;
   readonly jwtSecret: string;
   readonly dnssecMasterKey: string;
   readonly maxRetries?: number;
   readonly pauseAtFirstSign?: boolean;
   readonly proxySyncDirectory?: string;
-}): {
+  },
+): Promise<{
+  readonly workerId: string;
   readonly child: ChildProcess;
   readonly output: () => string;
   readonly signingStarted: Promise<void>;
-} {
+}> {
+  const issuedWorker = await issueQueueWorkerIdentity(
+    prisma,
+    `m17-dnssec-${randomUUID()}`,
+  );
+  const credentials: QueueWorkerCredentials = {
+    workerId: issuedWorker.workerId,
+    token: issuedWorker.token,
+  };
+  const healthPort = await unusedTcpPort();
   const args = input.pauseAtFirstSign
     ? [
       "--import",
@@ -184,6 +220,7 @@ function startLocalSigningWorker(input: {
       env: {
         ...process.env,
         NODE_ENV: "test",
+        EMAIL_VERIFICATION_REQUIRED: "false",
         DATABASE_URL: input.databaseUrl,
         JWT_SECRET: input.jwtSecret,
         CORS_ORIGINS: origin,
@@ -191,6 +228,10 @@ function startLocalSigningWorker(input: {
         DNS_RESOLVERS: "127.0.0.1",
         DNS_LOOKUP_TIMEOUT_MS: "100",
         WORKER_ENABLED: "true",
+        API_HOST: "127.0.0.1",
+        API_PORT: String(healthPort),
+        QUEUE_WORKER_ID: credentials.workerId,
+        QUEUE_WORKER_TOKEN: credentials.token,
         WORKER_CONCURRENCY: "1",
         WORKER_POLL_INTERVAL: "1000",
         WORKER_MAX_RETRIES: String(input.maxRetries ?? 4),
@@ -224,11 +265,16 @@ function startLocalSigningWorker(input: {
       signalSigningStarted();
     }
   });
-  return { child, output: () => capturedOutput, signingStarted };
+  return {
+    workerId: credentials.workerId,
+    child,
+    output: () => capturedOutput,
+    signingStarted,
+  };
 }
 
 async function waitForSigningToStart(
-  worker: ReturnType<typeof startLocalSigningWorker>,
+  worker: Awaited<ReturnType<typeof startLocalSigningWorker>>,
 ): Promise<void> {
   let timeout: NodeJS.Timeout | undefined;
   try {
@@ -333,11 +379,15 @@ async function runLocalSigningWorkerUntil(
     readonly maxRetries?: number;
   },
 ): Promise<void> {
-  const worker = startLocalSigningWorker(input);
+  const worker = await startLocalSigningWorker(prisma, input);
   try {
     await waitForSigningJobStatus(prisma, zoneId, expectedStatus, worker);
   } finally {
-    await stopLocalSigningWorker(worker.child);
+    try {
+      await stopLocalSigningWorker(worker.child);
+    } finally {
+      await revokeQueueWorkerIdentity(prisma, worker.workerId);
+    }
   }
 }
 
@@ -695,6 +745,11 @@ async function clearTestData(prisma: PrismaClient): Promise<void> {
   await prisma.dnsRecord.deleteMany();
   await prisma.dnsZoneSoa.deleteMany();
   await prisma.dnsZone.deleteMany();
+  await prisma.queueWorkerHeartbeat.deleteMany();
+  await prisma.queueWorkerCredential.deleteMany();
+  await prisma.queueWorkerIdentity.deleteMany();
+  await prisma.persistentJobAttempt.deleteMany();
+  await prisma.persistentJob.deleteMany();
   await prisma.rateLimitPolicy.deleteMany();
   await prisma.rateLimitHit.deleteMany();
   await prisma.rateLimitTokenBucket.deleteMany();
@@ -704,7 +759,9 @@ async function clearTestData(prisma: PrismaClient): Promise<void> {
   await prisma.refreshToken.deleteMany();
   await prisma.project.deleteMany();
   await prisma.organizationMember.deleteMany();
-  await prisma.organization.deleteMany();
+  await prisma.organization.deleteMany({
+    where: { id: { not: SYSTEM_MAIL_ORGANIZATION_ID } },
+  });
   await prisma.user.deleteMany();
   await prisma.rateLimitBucket.deleteMany();
 }
@@ -713,6 +770,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   const config = readConfig({
     ...process.env,
     NODE_ENV: "test",
+    EMAIL_VERIFICATION_REQUIRED: "false",
     DATABASE_URL: getTestDatabaseUrl(),
     JWT_SECRET: process.env.JWT_SECRET ?? "test-only-secret-that-is-at-least-32-bytes",
     CORS_ORIGINS: origin,
@@ -726,6 +784,12 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   await prisma.$connect();
   await verifyTestDatabaseIdentity(prisma, config.databaseUrl);
   await clearTestData(prisma);
+  assert.ok(
+    await prisma.organization.findUnique({
+      where: { id: SYSTEM_MAIL_ORGANIZATION_ID },
+    }),
+    "test cleanup must preserve the reserved system mail organization",
+  );
 
   const app = createAppServer(config, prisma);
   await app.ready();
@@ -735,6 +799,22 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     } finally {
       await app.close();
       await prisma.$disconnect();
+    }
+  });
+
+  await suite.test("API readiness fails closed when the attachment scanner is unavailable", async () => {
+    const scannerUnavailableApp = createAppServer({ ...config, clamAvPort: 1 }, prisma);
+    try {
+      await scannerUnavailableApp.ready();
+      const readiness = await scannerUnavailableApp.inject({
+        method: "GET",
+        url: "/health/ready",
+      });
+      assert.equal(readiness.statusCode, 503);
+      assert.equal(readiness.json<{ dependency: string }>().dependency, "attachment_scanner");
+      assert.equal(readiness.json<{ attachmentScanner: string }>().attachmentScanner, "unavailable");
+    } finally {
+      await scannerUnavailableApp.close();
     }
   });
 
@@ -1936,9 +2016,10 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       assert.deepEqual(readData.pipeline, [
         "DDOS",
         "BOT_MANAGEMENT",
-        "ADVANCED_FIREWALL",
         "RATE_LIMITING",
         "WAF",
+        "ADVANCED_FIREWALL",
+        "API_SECURITY",
         "CACHE",
         "ORIGIN",
       ]);
@@ -1966,6 +2047,201 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       });
       assert.equal(stillPending.status, "PENDING");
       assert.equal(stillPending.runtimeHash, null);
+    });
+
+    await organizationSuite.test("API security schemas and policies enforce organization isolation and Editor/Admin/Viewer roles", async (apiSecuritySuite) => {
+      let proxyApplicationId = "";
+      apiSecuritySuite.after(async () => {
+        if (!proxyApplicationId) return;
+        await prisma.apiAbuseEvent.deleteMany({ where: { proxyApplicationId } });
+        await prisma.apiDiscoveredEndpoint.deleteMany({ where: { proxyApplicationId } });
+        await prisma.apiSchemaVersion.deleteMany({ where: { schema: { proxyApplicationId } } });
+        await prisma.apiSecurityPolicyVersion.deleteMany({ where: { policy: { proxyApplicationId } } });
+        await prisma.apiSchema.deleteMany({ where: { proxyApplicationId } });
+        await prisma.apiSecurityPolicy.deleteMany({ where: { proxyApplicationId } });
+        await prisma.proxyApplication.deleteMany({ where: { id: proxyApplicationId } });
+      });
+      const suffix = randomUUID();
+      const proxyApplication = await prisma.proxyApplication.create({
+        data: {
+          organizationId,
+          name: "API Security integration",
+          slug: `api-security-${suffix.slice(0, 8)}`,
+        },
+      });
+      proxyApplicationId = proxyApplication.id;
+      const hostname = `api-${suffix.slice(0, 8)}.example.test`;
+      await prisma.proxyHostname.create({
+        data: {
+          organizationId,
+          proxyApplicationId,
+          hostname,
+          status: "ENABLED",
+          verificationStatus: "VERIFIED",
+          enabled: true,
+        },
+      });
+      const endpoint = `/api/v1/proxy-applications/${proxyApplicationId}/api-security`;
+      const source = JSON.stringify({
+        openapi: "3.0.3",
+        info: { title: "Integration API", version: "1.0.0" },
+        paths: {
+          "/v1/items/{itemId}": {
+            get: {
+              parameters: [{
+                name: "itemId",
+                in: "path",
+                required: true,
+                schema: { type: "integer", minimum: 1 },
+              }],
+              responses: { "200": { description: "OK" } },
+            },
+          },
+        },
+      });
+      const importPayload = {
+        hostname,
+        name: "Integration API",
+        format: "JSON",
+        source,
+        mode: "MONITOR",
+        enabled: true,
+      };
+      const viewerImport = await app.inject({
+        method: "POST",
+        url: `${endpoint}/schemas/import?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: importPayload,
+      });
+      assert.equal(viewerImport.statusCode, 403);
+      const ownerImport = await app.inject({
+        method: "POST",
+        url: `${endpoint}/schemas/import?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: importPayload,
+      });
+      assert.equal(ownerImport.statusCode, 201, ownerImport.body);
+      const schemaId = ownerImport.json<{ schema: { id: string; version: number; status: string } }>().schema.id;
+      assert.equal(ownerImport.json<{ schema: { version: number; status: string } }>().schema.version, 1);
+      assert.equal(ownerImport.json<{ schema: { version: number; status: string } }>().schema.status, "PENDING");
+      const developerImport = await app.inject({
+        method: "POST",
+        url: `${endpoint}/schemas/import?organizationId=${organizationId}`,
+        headers: { origin, cookie: developerCookie },
+        payload: {
+          ...importPayload,
+          name: "Editor API",
+          source: source.replace("/v1/items", "/v1/editor-items"),
+        },
+      });
+      assert.equal(developerImport.statusCode, 201, developerImport.body);
+      const ownerSchemaUpdate = await app.inject({
+        method: "POST",
+        url: `${endpoint}/schemas/import?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...importPayload, source: source.replace("minimum\":1", "minimum\":2") },
+      });
+      assert.equal(ownerSchemaUpdate.statusCode, 201, ownerSchemaUpdate.body);
+      assert.equal(ownerSchemaUpdate.json<{ schema: { id: string; version: number } }>().schema.id, schemaId);
+      assert.equal(ownerSchemaUpdate.json<{ schema: { version: number } }>().schema.version, 2);
+      const viewerSchemaRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/api-security/schemas/${schemaId}/rollback/1?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: {},
+      });
+      assert.equal(viewerSchemaRollback.statusCode, 403);
+      const ownerSchemaRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/api-security/schemas/${schemaId}/rollback/1?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {},
+      });
+      assert.equal(ownerSchemaRollback.statusCode, 200, ownerSchemaRollback.body);
+      assert.equal(ownerSchemaRollback.json<{ version: number }>().version, 3);
+      const outsiderHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/api-security/schemas/${schemaId}/history?organizationId=${organizationId}`,
+        headers: { cookie: outsiderCookie },
+      });
+      assert.equal(outsiderHistory.statusCode, 404);
+      const foreignOrganizationHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/api-security/schemas/${schemaId}/history?organizationId=${randomUUID()}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(foreignOrganizationHistory.statusCode, 404);
+      const policyPayload = {
+        hostname,
+        enabled: true,
+        mode: "ENFORCE",
+        maxRequestBodyBytes: 65_536,
+        invalidRequestThreshold: 10,
+        invalidRequestWindowMs: 60_000,
+        endpointRequestThreshold: 100,
+        endpointWindowMs: 60_000,
+        authFailureThreshold: 10,
+        authFailureWindowMs: 60_000,
+        expensivePathPrefixes: ["/v1/reports"],
+      };
+      const developerPolicy = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: developerCookie },
+        payload: policyPayload,
+      });
+      assert.equal(developerPolicy.statusCode, 200, developerPolicy.body);
+      const savedPolicy = developerPolicy.json<{ policy: { id: string; status: string; version: number } }>().policy;
+      assert.equal(savedPolicy.status, "PENDING");
+      assert.equal(savedPolicy.version, 1);
+      const ownerPolicyUpdate = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policyPayload, mode: "MONITOR" },
+      });
+      assert.equal(ownerPolicyUpdate.statusCode, 200, ownerPolicyUpdate.body);
+      assert.equal(ownerPolicyUpdate.json<{ policy: { version: number } }>().policy.version, 2);
+      const viewerPolicyRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/api-security/policies/${savedPolicy.id}/rollback/1?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: {},
+      });
+      assert.equal(viewerPolicyRollback.statusCode, 403);
+      const ownerPolicyRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/api-security/policies/${savedPolicy.id}/rollback/1?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {},
+      });
+      assert.equal(ownerPolicyRollback.statusCode, 200, ownerPolicyRollback.body);
+      assert.equal(ownerPolicyRollback.json<{ version: number }>().version, 3);
+      const viewerPolicy = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { ...policyPayload, enabled: false },
+      });
+      assert.equal(viewerPolicy.statusCode, 403);
+      const ownerHistory = await app.inject({
+        method: "GET",
+        url: `/api/v1/api-security/policies/${savedPolicy.id}/history?organizationId=${organizationId}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(ownerHistory.statusCode, 200);
+      assert.equal(ownerHistory.json<{ versions: unknown[] }>().versions.length, 3);
+      const crossTenantEvents = await app.inject({
+        method: "GET",
+        url: `${endpoint}/abuse-events?organizationId=${randomUUID()}`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(crossTenantEvents.statusCode, 404);
+      const storedPolicy = await prisma.apiSecurityPolicy.findUniqueOrThrow({
+        where: { id: savedPolicy.id },
+      });
+      assert.equal(storedPolicy.runtimeHash, null);
+      assert.equal(storedPolicy.status, "PENDING");
     });
 
     const createdKey = await app.inject({
@@ -2939,7 +3215,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         jwtSecret: config.jwtSecret,
         dnssecMasterKey: testDnssecMasterKey,
       } as const;
-      const workerBeforeCrash = startLocalSigningWorker({
+      const workerBeforeCrash = await startLocalSigningWorker(prisma, {
         ...localWorkerOptions,
         pauseAtFirstSign: true,
       });
@@ -2955,11 +3231,15 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         assert.ok(signingBeforeCrash.leaseUntil!.getTime() > Date.now());
         await killLocalSigningWorkerAbruptly(workerBeforeCrash.child);
       } finally {
-        if (
-          workerBeforeCrash.child.exitCode === null &&
-          workerBeforeCrash.child.signalCode === null
-        ) {
-          await killLocalSigningWorkerAbruptly(workerBeforeCrash.child);
+        try {
+          if (
+            workerBeforeCrash.child.exitCode === null &&
+            workerBeforeCrash.child.signalCode === null
+          ) {
+            await killLocalSigningWorkerAbruptly(workerBeforeCrash.child);
+          }
+        } finally {
+          await revokeQueueWorkerIdentity(prisma, workerBeforeCrash.workerId);
         }
       }
       let interruptedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
@@ -2995,10 +3275,10 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         where: { zoneId: importZoneId },
         data: { leaseUntil: new Date(Date.now() - 1) },
       });
-      const recoveryWorkers = [
-        startLocalSigningWorker(localWorkerOptions),
-        startLocalSigningWorker(localWorkerOptions),
-      ];
+      const recoveryWorkers = await Promise.all([
+        startLocalSigningWorker(prisma, localWorkerOptions),
+        startLocalSigningWorker(prisma, localWorkerOptions),
+      ]);
       const recoveryWorker = {
         child: recoveryWorkers[0]!.child,
         output: () => recoveryWorkers.map((worker) => worker.output()).join("\n"),
@@ -3011,11 +3291,19 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
           recoveryWorker,
         );
       } finally {
-        await Promise.all(
-          recoveryWorkers.map((worker) =>
-            stopLocalSigningWorker(worker.child)
-          ),
-        );
+        try {
+          await Promise.all(
+            recoveryWorkers.map((worker) =>
+              stopLocalSigningWorker(worker.child)
+            ),
+          );
+        } finally {
+          await Promise.all(
+            recoveryWorkers.map((worker) =>
+              revokeQueueWorkerIdentity(prisma, worker.workerId)
+            ),
+          );
+        }
       }
       interruptedSigning = await prisma.dnssecSigningJob.findUniqueOrThrow({
         where: { zoneId: importZoneId },
@@ -4139,6 +4427,48 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         status: "PENDING",
       },
     });
+    const apiSpecificationSource = JSON.stringify({
+      openapi: "3.0.3",
+      info: { title: "Runtime acknowledgement API", version: "1.0.0" },
+      paths: {
+        "/v1/items/{itemId}": {
+          get: {
+            parameters: [{
+              name: "itemId",
+              in: "path",
+              required: true,
+              schema: { type: "integer", minimum: 1 },
+            }],
+            responses: { "200": { description: "OK" } },
+          },
+        },
+      },
+    });
+    const parsedApiSpecification = parseOpenApiSpec(apiSpecificationSource, "JSON");
+    const apiSchema = await prisma.apiSchema.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        hostname: "versioned.example.test",
+        name: "Runtime acknowledgement API",
+        sourceFormat: "JSON",
+        specification: parsedApiSpecification.document as Prisma.InputJsonObject,
+        specificationHash: parsedApiSpecification.hash,
+        status: "PENDING",
+        mode: "ENFORCE",
+        enabled: true,
+      },
+    });
+    const apiSecurityPolicy = await prisma.apiSecurityPolicy.create({
+      data: {
+        organizationId: organization.id,
+        proxyApplicationId: application.id,
+        hostname: "versioned.example.test",
+        enabled: true,
+        mode: "ENFORCE",
+        status: "PENDING",
+      },
+    });
     const cacheSettingsUpdate = await app.inject({
       method: "PATCH",
       url: `/api/v1/proxy-applications/${application.id}`,
@@ -4325,6 +4655,12 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       assert.equal(firstManifest.applications.length, 1);
       assert.equal(firstManifest.applications[0]?.versionId, firstVersion.id);
       assert.equal(firstManifest.applications[0]?.configuration.routes[0]?.cache?.enabled, true);
+      assert.equal(firstManifest.applications[0]?.configuration.routes[0]?.apiSecurity?.enabled, true);
+      assert.equal(firstManifest.applications[0]?.configuration.routes[0]?.apiSecurity?.mode, "ENFORCE");
+      assert.deepEqual(
+        firstManifest.applications[0]?.configuration.routes[0]?.apiSchemaOperations?.map(({ path }) => path),
+        ["/v1/items/{itemId}"],
+      );
       await waitForProxySyncStatus(prisma, application.id, "RUNTIME_UNAVAILABLE");
 
       const unauthorizedCachePurge = await app.inject({
@@ -4397,6 +4733,22 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
           failureCode: null,
         },
       });
+      await prisma.apiSecurityPolicy.update({
+        where: { id: apiSecurityPolicy.id },
+        data: {
+          status: "PENDING",
+          desiredHash: thirdVersion.snapshotHash,
+          failureCode: null,
+        },
+      });
+      await prisma.apiSchema.update({
+        where: { id: apiSchema.id },
+        data: {
+          status: "PENDING",
+          desiredHash: thirdVersion.snapshotHash,
+          failureCode: null,
+        },
+      });
       const applicationMetadata = latestManifest.applications.map(
         ({ applicationId, organizationId, versionId, version, hash }) => ({
           applicationId,
@@ -4459,6 +4811,18 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         "PENDING",
         "a stale application acknowledgement must not activate a bot policy",
       );
+      assert.equal(
+        (await prisma.apiSecurityPolicy.findUniqueOrThrow({
+          where: { id: apiSecurityPolicy.id },
+        })).status,
+        "PENDING",
+        "a stale application acknowledgement must not activate an API policy",
+      );
+      assert.equal(
+        (await prisma.apiSchema.findUniqueOrThrow({ where: { id: apiSchema.id } })).status,
+        "PENDING",
+        "a stale application acknowledgement must not activate an API schema",
+      );
 
       await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
         schemaVersion: 1,
@@ -4485,6 +4849,18 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         "PENDING",
         "an empty application acknowledgement must not activate a bot policy",
       );
+      assert.equal(
+        (await prisma.apiSecurityPolicy.findUniqueOrThrow({
+          where: { id: apiSecurityPolicy.id },
+        })).status,
+        "PENDING",
+        "an empty application acknowledgement must not activate an API policy",
+      );
+      assert.equal(
+        (await prisma.apiSchema.findUniqueOrThrow({ where: { id: apiSchema.id } })).status,
+        "PENDING",
+        "an empty application acknowledgement must not activate an API schema",
+      );
 
       await writeProxySyncFile(syncDirectory, "acknowledgement.json", {
         schemaVersion: 1,
@@ -4509,6 +4885,28 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
           select: { status: true },
         }))?.status === "ACTIVE",
       "matching runtime acknowledgement did not activate the enabled bot policy");
+      await waitForCondition(async () =>
+        (await prisma.apiSecurityPolicy.findUnique({
+          where: { id: apiSecurityPolicy.id },
+          select: { status: true },
+        }))?.status === "ACTIVE",
+      "matching runtime acknowledgement did not activate the API policy");
+      await waitForCondition(async () =>
+        (await prisma.apiSchema.findUnique({
+          where: { id: apiSchema.id },
+          select: { status: true },
+        }))?.status === "ACTIVE",
+      "matching runtime acknowledgement did not activate the API schema");
+      const acknowledgedApiPolicy = await prisma.apiSecurityPolicy.findUniqueOrThrow({
+        where: { id: apiSecurityPolicy.id },
+      });
+      const acknowledgedApiSchema = await prisma.apiSchema.findUniqueOrThrow({
+        where: { id: apiSchema.id },
+      });
+      for (const acknowledged of [acknowledgedApiPolicy, acknowledgedApiSchema]) {
+        assert.equal(acknowledged.runtimeHash, thirdVersion.snapshotHash);
+        assert.equal(acknowledged.runtimeGeneration, latestManifest.generation);
+      }
       const synchronized = await prisma.proxySynchronization.findUniqueOrThrow({
         where: { proxyApplicationId: application.id },
       });
@@ -4541,6 +4939,20 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         })).status,
         "ACTIVE",
         "worker restart must preserve acknowledgement-backed bot activation",
+      );
+      assert.equal(
+        (await prisma.apiSecurityPolicy.findUniqueOrThrow({
+          where: { id: apiSecurityPolicy.id },
+          select: { status: true, runtimeHash: true, runtimeGeneration: true },
+        })).runtimeHash,
+        thirdVersion.snapshotHash,
+      );
+      assert.equal(
+        (await prisma.apiSchema.findUniqueOrThrow({
+          where: { id: apiSchema.id },
+          select: { runtimeGeneration: true },
+        })).runtimeGeneration,
+        latestManifestGeneration,
       );
     } finally {
       await restartedWorker.stop();
@@ -6318,5 +6730,9 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         "/api/v1/auth/register",
       ),
     );
+    markServerDraining(app);
+    const draining = await app.inject({ method: "GET", url: "/health/ready" });
+    assert.equal(draining.statusCode, 503);
+    assert.equal(draining.json<{ status: string }>().status, "draining");
   });
 });

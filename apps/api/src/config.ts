@@ -1,5 +1,7 @@
 import { isIP } from "node:net";
 import { isAbsolute } from "node:path";
+import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { z } from "zod";
 import {
   createTlsEncryptionKeyProvider,
@@ -33,12 +35,28 @@ const environmentSchema = z.object({
   CERTIFICATE_MASTER_KEY: z.string().trim().optional(),
   CERTIFICATE_KEYRING_JSON: z.string().trim().optional(),
   CERTIFICATE_ACTIVE_KEY_VERSION: z.coerce.number().int().positive().default(1),
-  SMTP_HOST: z.string().trim().optional(),
-  SMTP_PORT: z.coerce.number().int().min(1).max(65535).optional(),
-  SMTP_SECURE: z.enum(["true", "false"]).default("false"),
-  SMTP_USER: z.string().trim().optional(),
-  SMTP_PASS: z.string().optional(),
-  SMTP_FROM: z.string().trim().email().optional(),
+  EMAIL_ENCRYPTION_KEYRING_JSON: z.string().trim().optional(),
+  EMAIL_ACTIVE_KEY_VERSION: z.coerce.number().int().positive().default(1),
+  EMAIL_VERIFICATION_REQUIRED: z.enum(["true", "false"]).default("true"),
+  EMAIL_FROM_ADDRESS: z.string().trim().email().optional(),
+  SMTP_SUBMISSION_ENABLED: z.enum(["true", "false"]).default("false"),
+  SMTP_SUBMISSION_HOST: z.string().trim().min(1).default("127.0.0.1"),
+  SMTP_SUBMISSION_PORT: z.coerce.number().int().min(1).max(65535).default(1587),
+  SMTP_TLS_KEY_PATH: z.preprocess(
+    (value) => value === "" ? undefined : value,
+    z.string().trim().refine(isAbsolute, "SMTP_TLS_KEY_PATH must be an absolute path").optional(),
+  ),
+  SMTP_TLS_CERT_PATH: z.preprocess(
+    (value) => value === "" ? undefined : value,
+    z.string().trim().refine(isAbsolute, "SMTP_TLS_CERT_PATH must be an absolute path").optional(),
+  ),
+  SMTP_MAX_MESSAGE_BYTES: z.coerce.number().int().min(1_024).max(25 * 1024 * 1024).default(10 * 1024 * 1024),
+  SMTP_MAX_CLIENTS: z.coerce.number().int().min(1).max(500).default(50),
+  SMTP_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(120_000).default(30_000),
+  CLAMAV_HOST: z.string().trim().min(1).max(253).default("127.0.0.1"),
+  CLAMAV_PORT: z.coerce.number().int().min(1).max(65535).default(3310),
+  CLAMAV_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).default(10_000),
+  SUPPORT_BOOTSTRAP_ADMIN_EMAILS: z.string().trim().default(""),
   GITHUB_REPOSITORY: z.string().trim().optional(),
   GITHUB_DEPLOYMENT_ENABLED: z.enum(["true","false"]).default("false"),
   PRODUCTION_DATABASE_ENABLED: z.enum(["true","false"]).default("false"),
@@ -54,6 +72,16 @@ const environmentSchema = z.object({
   PORT: z.coerce.number().int().min(1).max(65535).default(3001),
   API_HOST: z.string().trim().min(1).optional(),
   API_PORT: z.coerce.number().int().min(1).max(65535).optional(),
+  INSTANCE_ID: z.string().trim().regex(/^[A-Za-z0-9._-]{1,128}$/).optional(),
+  DATABASE_POOL_MAX: z.coerce.number().int().min(1).max(100).default(10),
+  DATABASE_POOL_IDLE_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(300_000).default(30_000),
+  DATABASE_POOL_CONNECTION_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(5_000),
+  SERVER_DRAIN_DELAY_MS: z.coerce.number().int().min(0).max(60_000).default(3_000),
+  METRICS_ENABLED: z.enum(["true", "false"]).default("false"),
+  METRICS_HOST: z.string().trim().min(1).default("127.0.0.1"),
+  METRICS_PORT: z.coerce.number().int().min(1).max(65535).default(9090),
+  METRICS_TOKEN: z.string().regex(/^[A-Za-z0-9._~-]{32,256}$/).optional(),
+  METRICS_TOKEN_FILE: z.string().trim().optional(),
   WEB_URL: z.url().optional(),
   API_PUBLIC_URL: z.url().optional(),
   DOMAIN_VERIFICATION_BASE_URL: z.url().optional(),
@@ -61,6 +89,11 @@ const environmentSchema = z.object({
   WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(100).default(4),
   WORKER_POLL_INTERVAL: z.coerce.number().int().min(1_000).max(3600_000).default(30_000),
   WORKER_MAX_RETRIES: z.coerce.number().int().min(0).max(100).default(8),
+  QUEUE_WORKER_CONCURRENCY: z.coerce.number().int().min(1).max(8).default(2),
+  QUEUE_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(30_000).default(1_000),
+  QUEUE_JOB_LEASE_MS: z.coerce.number().int().min(5_000).max(300_000).default(60_000),
+  QUEUE_WORKER_ID: z.string().uuid().optional(),
+  QUEUE_WORKER_TOKEN: z.string().regex(/^[A-Za-z0-9_-]{43}$/).optional(),
   PROXY_SYNC_DIR: z.preprocess(
     (value) => value === "" ? undefined : value,
     z.string().trim().min(1)
@@ -87,6 +120,15 @@ export interface AppConfig {
   readonly host: string;
   readonly nodeEnv: "development" | "test" | "production";
   readonly port: number;
+  readonly instanceId: string;
+  readonly databasePoolMax: number;
+  readonly databasePoolIdleTimeoutMs: number;
+  readonly databasePoolConnectionTimeoutMs: number;
+  readonly serverDrainDelayMs: number;
+  readonly metricsEnabled: boolean;
+  readonly metricsHost: string;
+  readonly metricsPort: number;
+  readonly metricsToken: string | null;
   readonly deploymentEnvironment: "local_development"|"local_docker"|"test"|"staging"|"production";
   readonly deploymentEnabled: boolean;
   readonly remoteDeploymentEnabled: boolean;
@@ -125,6 +167,11 @@ export interface AppConfig {
   readonly workerConcurrency: number;
   readonly workerPollInterval: number;
   readonly workerMaxRetries: number;
+  readonly queueWorkerConcurrency: number;
+  readonly queuePollIntervalMs: number;
+  readonly queueJobLeaseMs: number;
+  readonly queueWorkerId: string | null;
+  readonly queueWorkerToken: string | null;
   readonly proxySyncDirectory: string | null;
   readonly proxyLocalDevelopmentOriginAddresses: readonly string[];
   readonly logLevel: "fatal"|"error"|"warn"|"info"|"debug"|"trace";
@@ -141,12 +188,21 @@ export interface AppConfig {
   readonly acmeDirectoryUrl: string | null;
   readonly acmeStagingDirectoryUrl: string | null;
   readonly tlsEncryptionKeyProvider: TlsEncryptionKeyProvider | null;
-  readonly smtpHost: string | null;
-  readonly smtpPort: number | null;
-  readonly smtpSecure: boolean;
-  readonly smtpUser: string | null;
-  readonly smtpPass: string | null;
-  readonly smtpFrom: string | null;
+  readonly emailEncryptionKeyProvider: TlsEncryptionKeyProvider | null;
+  readonly emailVerificationRequired: boolean;
+  readonly emailFromAddress: string | null;
+  readonly smtpSubmissionEnabled: boolean;
+  readonly smtpSubmissionHost: string;
+  readonly smtpSubmissionPort: number;
+  readonly smtpTlsKeyPath: string | null;
+  readonly smtpTlsCertPath: string | null;
+  readonly smtpMaxMessageBytes: number;
+  readonly smtpMaxClients: number;
+  readonly smtpConnectionTimeoutMs: number;
+  readonly clamAvHost: string;
+  readonly clamAvPort: number;
+  readonly clamAvTimeoutMs: number;
+  readonly supportBootstrapAdminEmails: readonly string[];
 }
 
 export function readConfig(
@@ -167,6 +223,32 @@ export function readConfig(
     DATABASE_URL: databaseUrl,
     JWT_SECRET: jwtSecret,
   } = parsed.data;
+  if (Boolean(parsed.data.QUEUE_WORKER_ID) !== Boolean(parsed.data.QUEUE_WORKER_TOKEN)) {
+    throw new Error("QUEUE_WORKER_ID and QUEUE_WORKER_TOKEN must be configured together");
+  }
+  if (
+    parsed.data.METRICS_TOKEN &&
+    parsed.data.METRICS_TOKEN_FILE
+  ) {
+    throw new Error("Configure only one of METRICS_TOKEN and METRICS_TOKEN_FILE");
+  }
+  let metricsToken = parsed.data.METRICS_TOKEN ?? null;
+  if (parsed.data.METRICS_TOKEN_FILE) {
+    if (!isAbsolute(parsed.data.METRICS_TOKEN_FILE)) {
+      throw new Error("METRICS_TOKEN_FILE must be an absolute path");
+    }
+    try {
+      metricsToken = readFileSync(parsed.data.METRICS_TOKEN_FILE, "utf8").trim();
+    } catch {
+      throw new Error("METRICS_TOKEN_FILE could not be read");
+    }
+    if (!/^[A-Za-z0-9._~-]{32,256}$/.test(metricsToken)) {
+      throw new Error("METRICS_TOKEN_FILE must contain a 32-256 character URL-safe token");
+    }
+  }
+  if (parsed.data.METRICS_ENABLED === "true" && !metricsToken) {
+    throw new Error("METRICS_TOKEN is required when METRICS_ENABLED=true");
+  }
   const host = parsed.data.API_HOST ?? parsed.data.HOST;
   const port = parsed.data.API_PORT ?? parsed.data.PORT;
   const rawOrigins =
@@ -378,6 +460,16 @@ export function readConfig(
       "PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES must contain unique IP addresses and is disabled in production",
     );
   }
+  const supportBootstrapAdminEmails = parsed.data.SUPPORT_BOOTSTRAP_ADMIN_EMAILS
+    .split(",")
+    .map((email) => email.trim().toLowerCase())
+    .filter(Boolean);
+  if (
+    supportBootstrapAdminEmails.some((email) => !z.email().safeParse(email).success) ||
+    new Set(supportBootstrapAdminEmails).size !== supportBootstrapAdminEmails.length
+  ) {
+    throw new Error("SUPPORT_BOOTSTRAP_ADMIN_EMAILS must contain unique valid email addresses");
+  }
   if (
     parsed.data.TLS_ENABLED === "true" &&
     parsed.data.TLS_MODE === "disabled"
@@ -389,6 +481,18 @@ export function readConfig(
     keyringJson: parsed.data.CERTIFICATE_KEYRING_JSON ?? null,
     activeKeyVersion: parsed.data.CERTIFICATE_ACTIVE_KEY_VERSION,
   });
+  const emailEncryptionKeyProvider = createTlsEncryptionKeyProvider({
+    keyringJson: parsed.data.EMAIL_ENCRYPTION_KEYRING_JSON ?? null,
+    activeKeyVersion: parsed.data.EMAIL_ACTIVE_KEY_VERSION,
+  });
+  if (
+    parsed.data.SMTP_SUBMISSION_ENABLED === "true" &&
+    (!parsed.data.SMTP_TLS_KEY_PATH || !parsed.data.SMTP_TLS_CERT_PATH)
+  ) {
+    throw new Error(
+      "SMTP submission requires absolute SMTP_TLS_KEY_PATH and SMTP_TLS_CERT_PATH values",
+    );
+  }
   if (
     parsed.data.TLS_ENABLED === "true" &&
     parsed.data.TLS_MODE === "acme" &&
@@ -411,6 +515,15 @@ export function readConfig(
     host,
     nodeEnv,
     port,
+    instanceId: parsed.data.INSTANCE_ID ?? randomUUID(),
+    databasePoolMax: parsed.data.DATABASE_POOL_MAX,
+    databasePoolIdleTimeoutMs: parsed.data.DATABASE_POOL_IDLE_TIMEOUT_MS,
+    databasePoolConnectionTimeoutMs: parsed.data.DATABASE_POOL_CONNECTION_TIMEOUT_MS,
+    serverDrainDelayMs: parsed.data.SERVER_DRAIN_DELAY_MS,
+    metricsEnabled: parsed.data.METRICS_ENABLED === "true",
+    metricsHost: parsed.data.METRICS_HOST,
+    metricsPort: parsed.data.METRICS_PORT,
+    metricsToken,
     deploymentEnvironment: parsed.data.DEPLOYMENT_ENVIRONMENT,
     deploymentEnabled: parsed.data.DEPLOYMENT_ENABLED === "true",
     remoteDeploymentEnabled: parsed.data.REMOTE_DEPLOYMENT_ENABLED === "true",
@@ -434,12 +547,21 @@ export function readConfig(
     acmeDirectoryUrl: parsed.data.ACME_DIRECTORY_URL ?? null,
     acmeStagingDirectoryUrl: parsed.data.ACME_STAGING_DIRECTORY_URL ?? null,
     tlsEncryptionKeyProvider,
-    smtpHost: parsed.data.SMTP_HOST || null,
-    smtpPort: parsed.data.SMTP_PORT ?? (parsed.data.SMTP_HOST ? 587 : null),
-    smtpSecure: parsed.data.SMTP_SECURE === "true",
-    smtpUser: parsed.data.SMTP_USER || null,
-    smtpPass: parsed.data.SMTP_PASS || null,
-    smtpFrom: parsed.data.SMTP_FROM || null,
+    emailEncryptionKeyProvider,
+    emailVerificationRequired: parsed.data.EMAIL_VERIFICATION_REQUIRED === "true",
+    emailFromAddress: parsed.data.EMAIL_FROM_ADDRESS ?? null,
+    smtpSubmissionEnabled: parsed.data.SMTP_SUBMISSION_ENABLED === "true",
+    smtpSubmissionHost: parsed.data.SMTP_SUBMISSION_HOST,
+    smtpSubmissionPort: parsed.data.SMTP_SUBMISSION_PORT,
+    smtpTlsKeyPath: parsed.data.SMTP_TLS_KEY_PATH ?? null,
+    smtpTlsCertPath: parsed.data.SMTP_TLS_CERT_PATH ?? null,
+    smtpMaxMessageBytes: parsed.data.SMTP_MAX_MESSAGE_BYTES,
+    smtpMaxClients: parsed.data.SMTP_MAX_CLIENTS,
+    smtpConnectionTimeoutMs: parsed.data.SMTP_CONNECTION_TIMEOUT_MS,
+    clamAvHost: parsed.data.CLAMAV_HOST,
+    clamAvPort: parsed.data.CLAMAV_PORT,
+    clamAvTimeoutMs: parsed.data.CLAMAV_TIMEOUT_MS,
+    supportBootstrapAdminEmails,
     githubRepository: parsed.data.GITHUB_REPOSITORY ?? null,
     githubDeploymentEnabled: parsed.data.GITHUB_DEPLOYMENT_ENABLED === "true",
     productionDatabaseEnabled: parsed.data.PRODUCTION_DATABASE_ENABLED === "true",
@@ -458,6 +580,11 @@ export function readConfig(
     workerConcurrency: parsed.data.WORKER_CONCURRENCY,
     workerPollInterval: parsed.data.WORKER_POLL_INTERVAL,
     workerMaxRetries: parsed.data.WORKER_MAX_RETRIES,
+    queueWorkerConcurrency: parsed.data.QUEUE_WORKER_CONCURRENCY,
+    queuePollIntervalMs: parsed.data.QUEUE_POLL_INTERVAL_MS,
+    queueJobLeaseMs: parsed.data.QUEUE_JOB_LEASE_MS,
+    queueWorkerId: parsed.data.QUEUE_WORKER_ID ?? null,
+    queueWorkerToken: parsed.data.QUEUE_WORKER_TOKEN ?? null,
     proxySyncDirectory: parsed.data.PROXY_SYNC_DIR ?? null,
     proxyLocalDevelopmentOriginAddresses,
     logLevel: parsed.data.LOG_LEVEL,

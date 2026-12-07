@@ -3,11 +3,13 @@ dist/
 .test-dist/
 .next/
 **/.next/
+**/.next-m17-acceptance/
 .turbo/
 coverage/
 .env
 .env.*
 !.env.example
 apps/api/src/generated/
+.m16-local/
 .DS_Store
 npm-debug.log*

@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { DashboardProvider, useDashboard } from "@/components/dashboard-context";
 import { apiJson, apiRequest } from "@/lib/api";
 
@@ -21,9 +21,22 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
     selectProject,
   } = useDashboard();
   const [logoutError, setLogoutError] = useState("");
+  const [supportStaff, setSupportStaff] = useState(false);
   const selectedOrganization = organizations.find(
     (organization) => organization.id === selectedOrganizationId,
   );
+
+  useEffect(() => {
+    let active = true;
+    if (!loading && user) {
+      void apiRequest("/support/internal/agents")
+        .then(() => { if (active) setSupportStaff(true); })
+        .catch(() => { if (active) setSupportStaff(false); });
+    } else {
+      setSupportStaff(false);
+    }
+    return () => { active = false; };
+  }, [loading, user]);
 
   async function logout() {
     setLogoutError("");
@@ -107,7 +120,12 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
           <Link href="/dashboard/ddos" aria-current={pathname.startsWith("/dashboard/ddos") ? "page" : undefined}>DDoS protection</Link>
           <Link href="/dashboard/bot-management" aria-current={pathname.startsWith("/dashboard/bot-management") ? "page" : undefined}>Bot management</Link>
           <Link href="/dashboard/firewall" aria-current={pathname.startsWith("/dashboard/firewall") ? "page" : undefined}>Advanced firewall</Link>
+          <Link href="/dashboard/api-security" aria-current={pathname.startsWith("/dashboard/api-security") ? "page" : undefined}>API security</Link>
           <Link href="/dashboard/analytics" aria-current={pathname.startsWith("/dashboard/analytics") ? "page" : undefined}>Analytics</Link>
+          <Link href="/dashboard/jobs" aria-current={pathname.startsWith("/dashboard/jobs") ? "page" : undefined}>Background jobs</Link>
+          <Link href="/dashboard/email" aria-current={pathname.startsWith("/dashboard/email") ? "page" : undefined}>Email</Link>
+          <Link href="/dashboard/support" aria-current={pathname.startsWith("/dashboard/support") && !pathname.startsWith("/dashboard/internal-support") ? "page" : undefined}>Support</Link>
+          {supportStaff && <Link href="/dashboard/internal-support" aria-current={pathname.startsWith("/dashboard/internal-support") ? "page" : undefined}>Staff support</Link>}
           <Link href="/dashboard/api-keys" aria-current={pathname === "/dashboard/api-keys" ? "page" : undefined}>API keys</Link>
           <Link href="/dashboard/settings" aria-current={pathname === "/dashboard/settings" ? "page" : undefined}>Account settings</Link>
           <Link href="/" className="dashboard-nav__public">Public website</Link>

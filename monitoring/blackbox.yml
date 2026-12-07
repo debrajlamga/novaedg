@@ -1,0 +1,11 @@
+modules:
+  http_ready:
+    prober: http
+    timeout: 5s
+    http:
+      method: GET
+      valid_status_codes: [200]
+      preferred_ip_protocol: ip4
+  tcp_connect:
+    prober: tcp
+    timeout: 3s

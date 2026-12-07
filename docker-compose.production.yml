@@ -1,6 +1,64 @@
 name: novaedge-production
 
 services:
+  clamav-bootstrap:
+    image: clamav/clamav:1.4
+    command:
+      - freshclam
+      - --foreground
+      - --stdout
+      - --log=/tmp/freshclam-bootstrap.log
+      - --config-file=/etc/clamav/freshclam.conf
+      - --user=clamav
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+      - /run/clamav:rw,noexec,nosuid,size=16m
+      - /run/lock:rw,noexec,nosuid,size=16m
+    volumes:
+      - clamav-database-production:/var/lib/clamav
+    networks:
+      - internal
+    restart: "no"
+
+  clamav:
+    image: clamav/clamav:1.4
+    cpus: 1.0
+    mem_limit: 2g
+    pids_limit: 128
+    cap_drop: ["ALL"]
+    cap_add: ["CHOWN", "SETGID", "SETUID"]
+    security_opt: ["no-new-privileges:true"]
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+      - /run/clamav:rw,noexec,nosuid,size=16m
+      - /run/lock:rw,noexec,nosuid,size=16m
+      - /var/log/clamav:rw,noexec,nosuid,size=16m
+    volumes:
+      - clamav-database-production:/var/lib/clamav
+    depends_on:
+      clamav-bootstrap:
+        condition: service_completed_successfully
+    networks:
+      - internal
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - clamdscan
+        - --ping=1
+        - --wait
+        - --config-file=/etc/clamav/clamd.conf
+        - /etc/hostname
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 5m
+
   postgres:
     image: postgres:17-alpine
     environment:
@@ -53,9 +111,10 @@ services:
     build:
       context: .
       target: runtime
-    environment:
+    environment: &api-environment
       NODE_ENV: production
       DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-production}
+      INSTANCE_ID: ${API_INSTANCE_ID:-api-1}
       DEPLOYMENT_ENABLED: ${DEPLOYMENT_ENABLED:-false}
       REMOTE_DEPLOYMENT_ENABLED: ${REMOTE_DEPLOYMENT_ENABLED:-false}
       VPS_HOST: ${VPS_HOST:-}
@@ -85,6 +144,14 @@ services:
       MONITORING_PROVIDER: ${MONITORING_PROVIDER:-}
       API_HOST: 0.0.0.0
       API_PORT: ${API_PORT:-3001}
+      DATABASE_POOL_MAX: ${API_DATABASE_POOL_MAX:-10}
+      DATABASE_POOL_IDLE_TIMEOUT_MS: ${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
+      DATABASE_POOL_CONNECTION_TIMEOUT_MS: ${DATABASE_POOL_CONNECTION_TIMEOUT_MS:-5000}
+      SERVER_DRAIN_DELAY_MS: ${SERVER_DRAIN_DELAY_MS:-3000}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: ${METRICS_PORT:-9090}
+      METRICS_TOKEN_FILE: ${METRICS_TOKEN_FILE:-}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS}
@@ -95,14 +162,57 @@ services:
       DOMAIN_VERIFICATION_RESOLVERS: ${DOMAIN_VERIFICATION_RESOLVERS:?Set DOMAIN_VERIFICATION_RESOLVERS}
       DOMAIN_VERIFICATION_TIMEOUT_MS: ${DOMAIN_VERIFICATION_TIMEOUT_MS:-2000}
       DOMAIN_VERIFICATION_TTL_HOURS: ${DOMAIN_VERIFICATION_TTL_HOURS:-24}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      CLAMAV_TIMEOUT_MS: ${CLAMAV_TIMEOUT_MS:-10000}
       WORKER_ENABLED: false
       LOG_LEVEL: ${LOG_LEVEL:-info}
     depends_on:
       migrate:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
     networks:
       - internal
     restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
+
+  api-2:
+    build:
+      context: .
+      target: runtime
+    environment:
+      <<: *api-environment
+      INSTANCE_ID: ${API_2_INSTANCE_ID:-api-2}
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
+    networks:
+      - internal
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3001/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
 
   web:
     build:
@@ -114,7 +224,7 @@ services:
       NEXT_PUBLIC_SITE_URL: ${WEB_URL:?Set WEB_URL}
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
     networks:
       - internal
     restart: unless-stopped
@@ -128,12 +238,14 @@ services:
       - "80:80"
       - "443:443"
     volumes:
-      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./Caddyfile.production:/etc/caddy/Caddyfile:ro
       - novaedge-caddy-data:/data
       - novaedge-caddy-config:/config
     depends_on:
       api:
-        condition: service_started
+        condition: service_healthy
+      api-2:
+        condition: service_healthy
       web:
         condition: service_started
     networks:
@@ -147,9 +259,17 @@ services:
       target: worker
     environment:
       NODE_ENV: production
-      API_HOST: 127.0.0.1
+      INSTANCE_ID: ${WORKER_INSTANCE_ID:-worker-1}
+      API_HOST: 0.0.0.0
       API_PORT: ${WORKER_HEALTH_PORT:-3002}
       DATABASE_URL: ${DATABASE_URL:?Set DATABASE_URL}
+      DATABASE_POOL_MAX: ${WORKER_DATABASE_POOL_MAX:-5}
+      DATABASE_POOL_IDLE_TIMEOUT_MS: ${DATABASE_POOL_IDLE_TIMEOUT_MS:-30000}
+      DATABASE_POOL_CONNECTION_TIMEOUT_MS: ${DATABASE_POOL_CONNECTION_TIMEOUT_MS:-5000}
+      METRICS_ENABLED: ${METRICS_ENABLED:-false}
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: ${METRICS_PORT:-9090}
+      METRICS_TOKEN_FILE: ${METRICS_TOKEN_FILE:-}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       CORS_ORIGINS: ${CORS_ORIGINS:?Set CORS_ORIGINS}
       DNSSEC_MASTER_KEY: ${DNSSEC_MASTER_KEY:-}
@@ -159,6 +279,9 @@ services:
       DOMAIN_VERIFICATION_RESOLVERS: ${DOMAIN_VERIFICATION_RESOLVERS:?Set DOMAIN_VERIFICATION_RESOLVERS}
       DOMAIN_VERIFICATION_TIMEOUT_MS: ${DOMAIN_VERIFICATION_TIMEOUT_MS:-2000}
       DOMAIN_VERIFICATION_TTL_HOURS: ${DOMAIN_VERIFICATION_TTL_HOURS:-24}
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: 3310
+      CLAMAV_TIMEOUT_MS: ${CLAMAV_TIMEOUT_MS:-10000}
       WORKER_ENABLED: true
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-4}
       WORKER_POLL_INTERVAL: ${WORKER_POLL_INTERVAL:-30000}
@@ -167,10 +290,22 @@ services:
     depends_on:
       migrate:
         condition: service_completed_successfully
+      clamav:
+        condition: service_healthy
     networks:
       - internal
     restart: unless-stopped
     stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - -e
+        - "fetch('http://127.0.0.1:3002/health/ready').then((r) => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
 
 networks:
   internal:
@@ -179,5 +314,6 @@ networks:
 
 volumes:
   novaedge-postgres-production:
+  clamav-database-production:
   novaedge-caddy-data:
   novaedge-caddy-config:

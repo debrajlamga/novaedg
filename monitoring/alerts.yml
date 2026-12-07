@@ -1,0 +1,304 @@
+groups:
+  - name: novaedge-service
+    rules:
+      - alert: NovaedgeApiUnavailable
+        expr: up{job="novaedge-api"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          source: prometheus-scrape
+        annotations:
+          summary: "NOVAEDGE API metrics endpoint unavailable"
+          description: "API scrape target {{ $labels.instance }} has been unavailable for 2 minutes. Check the API process, network, and metrics bearer-token configuration."
+
+      - alert: NovaedgeApiReadinessFailed
+        expr: probe_success{job="novaedge-readiness", instance=~"http://api(-2)?:3001/health/ready"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          source: api-readiness-probe
+        annotations:
+          summary: "NOVAEDGE API readiness probe failed"
+          description: "Readiness target {{ $labels.instance }} is failing. Check PostgreSQL and attachment-scanner health before restoring traffic."
+
+      - alert: NovaedgeIngressUnavailable
+        expr: probe_success{job="novaedge-ingress"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          source: caddy-ingress-probe
+        annotations:
+          summary: "NOVAEDGE API is unavailable through Caddy"
+          description: "The internal TLS probe through Caddy failed for {{ $labels.instance }}. Check Caddy health, certificate validity, upstream health, and API readiness."
+
+      - alert: NovaedgeProxyErrors
+        expr: max by (service) (novaedge_proxy_requests_recent{status_class="5xx"}) > 50
+        for: 2m
+        labels:
+          severity: warning
+          source: persisted-proxy-analytics
+        annotations:
+          summary: "Persisted NOVAEDGE proxy traffic has elevated 5xx responses"
+          description: "More than 50 proxy 5xx responses were recorded in the rolling five-minute window. Check origin health and proxy runtime synchronization."
+
+      - alert: NovaedgeApiErrorsRepeated
+        expr: |
+          (
+            sum by (service) (rate(novaedge_http_requests_total{service="api", status_class="5xx"}[5m]))
+            /
+            clamp_min(sum by (service) (rate(novaedge_http_requests_total{service="api"}[5m])), 1)
+          ) > 0.05
+          and
+          sum by (service) (rate(novaedge_http_requests_total{service="api", status_class="5xx"}[5m])) > 0.05
+        for: 5m
+        labels:
+          severity: warning
+          source: api-http-metrics
+        annotations:
+          summary: "Repeated NOVAEDGE API server errors"
+          description: "API 5xx ratio is {{ $value | humanizePercentage }} for {{ $labels.service }}. Inspect recent redacted application logs and dependency health."
+
+      - alert: NovaedgeApiHighLatency
+        expr: histogram_quantile(0.95, sum by (le, service) (rate(novaedge_http_request_duration_seconds_bucket{service="api"}[5m]))) > 1.5
+        for: 5m
+        labels:
+          severity: warning
+          source: api-http-metrics
+        annotations:
+          summary: "NOVAEDGE API p95 latency is high"
+          description: "API p95 latency is {{ $value }} seconds. Check database pool pressure, query latency, and worker contention."
+
+      - alert: NovaedgeDatabaseUnavailable
+        expr: min by (service) (novaedge_database_ready) == 0
+        for: 1m
+        labels:
+          severity: critical
+          source: api-database-probe
+        annotations:
+          summary: "NOVAEDGE database connectivity check failed"
+          description: "A {{ $labels.service }} process cannot complete its database probe. Check PostgreSQL availability, pool exhaustion, and network connectivity."
+
+      - alert: NovaedgeWorkerUnavailable
+        expr: min by (service) (novaedge_queue_workers{service="worker", state="running"}) < 1
+        for: 2m
+        labels:
+          severity: critical
+          source: worker-heartbeat
+        annotations:
+          summary: "No healthy NOVAEDGE queue worker is reporting"
+          description: "The worker heartbeat count is below one. Check worker process health, authentication, PostgreSQL access, and scanner readiness."
+
+      - alert: NovaedgeQueueBacklog
+        expr: max by (service) (novaedge_queue_jobs{status="QUEUED"}) > 1000
+        for: 10m
+        labels:
+          severity: warning
+          source: persistent-job-queue
+        annotations:
+          summary: "NOVAEDGE queue backlog is growing"
+          description: "Queued jobs exceed 1000. Check worker throughput, job retries, database pool saturation, and poison jobs."
+
+      - alert: NovaedgeQueueOldJobs
+        expr: max by (service) (novaedge_queue_oldest_queued_job_age_seconds) > 300
+        for: 5m
+        labels:
+          severity: warning
+          source: persistent-job-queue
+        annotations:
+          summary: "NOVAEDGE queued jobs are waiting too long"
+          description: "The oldest queued job is {{ $value }} seconds old. Check worker heartbeat and queue attempt outcomes."
+
+      - alert: NovaedgeWorkerReadinessFailed
+        expr: probe_success{job="novaedge-readiness", instance="http://worker:3002/health/ready"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          source: worker-readiness-probe
+        annotations:
+          summary: "NOVAEDGE worker readiness probe failed"
+          description: "Worker readiness is failing. Inspect heartbeat, active jobs, PostgreSQL, and attachment-scanner health."
+
+      - alert: NovaedgeScannerUnavailable
+        expr: min by (service) (novaedge_attachment_scanner_ready) == 0
+        for: 1m
+        labels:
+          severity: critical
+          source: clamav-ping-pong-probe
+        annotations:
+          summary: "NOVAEDGE attachment scanner is unavailable"
+          description: "An API or worker cannot complete a ClamAV PING/PONG probe. Restore scanner health; customer attachment handling should remain fail-closed."
+
+      - alert: NovaedgeProxyOriginUnhealthy
+        expr: max by (service) (novaedge_proxy_origins{state="UNHEALTHY"}) > 0
+        for: 2m
+        labels:
+          severity: warning
+          source: persisted-origin-health
+        annotations:
+          summary: "NOVAEDGE has an unhealthy monitored origin"
+          description: "At least one enabled origin has persisted UNHEALTHY status. Check origin reachability, health-check configuration, and eligible load-balancer targets."
+
+      - alert: NovaedgeProxyCachePurgeFailed
+        expr: max by (service) (novaedge_proxy_cache_purges_recent{status="FAILED"}) > 0
+        for: 1m
+        labels:
+          severity: warning
+          source: persisted-cache-purge
+        annotations:
+          summary: "NOVAEDGE cache purge failed"
+          description: "A cache purge failed in the rolling 15-minute window. Check runtime synchronization and the persisted purge error code."
+
+      - alert: NovaedgeAuthoritativeDnsUnavailable
+        expr: novaedge_authoritative_dns_listening == 0
+        for: 1m
+        labels:
+          severity: critical
+          source: authoritative-dns-runtime
+        annotations:
+          summary: "NOVAEDGE authoritative DNS listener is unavailable"
+          description: "An enabled authoritative DNS runtime is not listening. Check API process lifecycle and UDP/TCP bind configuration."
+
+      - alert: NovaedgeMetricsCollectorFailed
+        expr: novaedge_metrics_collector_success == 0
+        for: 2m
+        labels:
+          severity: warning
+          source: metrics-collector
+        annotations:
+          summary: "A NOVAEDGE metrics collector is failing"
+          description: "Collector {{ $labels.collector }} failed on {{ $labels.service }} instance {{ $labels.instance_id }}. Check database connectivity and the collector's source tables."
+
+      - alert: NovaedgeEmailDeliveryFailures
+        expr: sum(novaedge_email_delivery_attempts_recent{status=~"FAILED|BOUNCED"}) > 5
+        for: 5m
+        labels:
+          severity: warning
+          source: email-delivery-attempts
+        annotations:
+          summary: "NOVAEDGE email delivery failures increased"
+          description: "More than five failed or bounced delivery attempts were recorded in the rolling 15-minute window. Inspect redacted delivery error codes and MX connectivity."
+
+      - alert: NovaedgeSecurityEventsElevated
+        expr: novaedge_security_events_recent{category=~"waf_block|firewall_block|rate_limit|ddos_detection"} > 100
+        for: 1m
+        labels:
+          severity: warning
+          source: persisted-security-events
+        annotations:
+          summary: "NOVAEDGE security event volume is elevated"
+          description: "{{ $labels.category }} recorded {{ $value }} events in the rolling five-minute window. Review the protected security event dashboards and verify policy behavior."
+
+      - alert: NovaedgeHostDiskPressure
+        expr: |
+          (
+            node_filesystem_avail_bytes{mountpoint="/", fstype!~"tmpfs|overlay"}
+            /
+            node_filesystem_size_bytes{mountpoint="/", fstype!~"tmpfs|overlay"}
+          ) < 0.10
+        for: 10m
+        labels:
+          severity: critical
+          source: node-exporter
+        annotations:
+          summary: "NOVAEDGE host disk space is critically low"
+          description: "Root filesystem free space is {{ $value | humanizePercentage }} on {{ $labels.instance }}. Check logs, database growth, and volume retention before cleanup."
+
+      - alert: NovaedgeHostMemoryPressure
+        expr: node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes < 0.10
+        for: 5m
+        labels:
+          severity: warning
+          source: node-exporter
+        annotations:
+          summary: "NOVAEDGE host memory is under pressure"
+          description: "Available host memory is {{ $value | humanizePercentage }} on {{ $labels.instance }}. Check process RSS, scanner memory, and container limits."
+
+      - alert: NovaedgeBackupTooOld
+        expr: up{job="novaedge-backup"} == 1 and novaedge_backup_enabled == 1 and time() - novaedge_backup_last_success_timestamp_seconds > 129600
+        for: 10m
+        labels:
+          severity: critical
+          source: postgres-backup-agent
+        annotations:
+          summary: "NOVAEDGE verified backup is overdue"
+          description: "No successful full backup has completed within 36 hours. Check the backup agent, PostgreSQL replication role, encryption recipient, and storage."
+
+      - alert: NovaedgeBackupAgentUnavailable
+        expr: up{job="novaedge-backup"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          source: postgres-backup-agent
+        annotations:
+          summary: "NOVAEDGE backup agent metrics are unavailable"
+          description: "Prometheus cannot scrape the protected backup agent. Check its process, internal network and bearer-token configuration; verify PostgreSQL archiving and recent backup state."
+
+      - alert: NovaedgeBackupFailed
+        expr: increase(novaedge_backup_failures_total[1h]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          source: postgres-backup-agent
+        annotations:
+          summary: "NOVAEDGE PostgreSQL full backup failed"
+          description: "The backup agent recorded a failed full backup in the last hour. Inspect sanitized agent status and PostgreSQL/storage availability; preserve the prior verified backup."
+
+      - alert: NovaedgeBackupStorageUnavailable
+        expr: novaedge_backup_enabled == 1 and novaedge_backup_storage_available == 0
+        for: 5m
+        labels:
+          severity: critical
+          source: backup-storage-adapter
+        annotations:
+          summary: "NOVAEDGE backup storage is unavailable"
+          description: "The configured local or S3 storage adapter cannot verify availability. Check credentials, bucket versioning, network and free space; WAL remains queued for retry."
+
+      - alert: NovaedgeWalArchiveFailures
+        expr: increase(novaedge_wal_archive_failures_total[15m]) > 0
+        for: 1m
+        labels:
+          severity: critical
+          source: postgres-wal-archive
+        annotations:
+          summary: "NOVAEDGE WAL archive delivery failed"
+          description: "Encrypted PostgreSQL WAL files failed storage delivery in the last 15 minutes. Check the backup adapter and encrypted spool; do not remove pending files."
+
+      - alert: NovaedgeWalArchiveBacklog
+        expr: novaedge_wal_archive_backlog_files > 10
+        for: 10m
+        labels:
+          severity: warning
+          source: postgres-wal-archive
+        annotations:
+          summary: "NOVAEDGE WAL archive backlog is growing"
+          description: "{{ $value }} encrypted WAL segments are awaiting verified storage. Check backup-agent health, storage connectivity and spool capacity."
+
+      - alert: NovaedgeRestoreTestOverdue
+        expr: novaedge_backup_enabled == 1 and time() - novaedge_backup_last_restore_test_timestamp_seconds > 2592000
+        for: 10m
+        labels:
+          severity: warning
+          source: backup-restore-test
+        annotations:
+          summary: "NOVAEDGE restore verification is overdue"
+          description: "No successful isolated restore test has been recorded in 30 days. Verify a recent base backup in a separately identified disposable PostgreSQL instance."
+
+      - alert: NovaedgeRestoreTestFailed
+        expr: novaedge_backup_enabled == 1 and novaedge_backup_restore_test_success == 0
+        for: 1m
+        labels:
+          severity: critical
+          source: backup-restore-test
+        annotations:
+          summary: "NOVAEDGE isolated restore test failed"
+          description: "The latest isolated PostgreSQL restore test failed. Preserve the source backup, inspect sanitized evidence, and do not claim recovery readiness."
+
+      - alert: NovaedgePitrRestoreTestFailed
+        expr: novaedge_backup_enabled == 1 and novaedge_backup_pitr_test_success == 0
+        for: 1m
+        labels:
+          severity: critical
+          source: backup-pitr-restore-test
+        annotations:
+          summary: "NOVAEDGE point-in-time recovery test failed"
+          description: "The latest isolated PITR test did not recover the expected before/after state. Preserve WAL and base backups; inspect the target time, archive continuity and sanitized recovery evidence."

@@ -410,6 +410,40 @@ const firewallSettingsSchema = z.object({
   }
 });
 
+const apiSchemaOperationSchema = z.object({
+  method: z.enum(["GET","POST","PUT","PATCH","DELETE","HEAD","OPTIONS"]),
+  path: z.string().min(1).max(2048),
+  parameters: z.array(z.object({
+    name: z.string().min(1).max(100),
+    in: z.enum(["path","query","header","cookie"]),
+    required: z.boolean(),
+    schema: z.record(z.string(), z.unknown()).optional(),
+  }).strict()).max(200).default([]),
+  requestContentTypes: z.array(z.string().min(1).max(128)).max(20).default([]),
+  requestBodyRequired: z.boolean().default(false),
+  requestBodySchema: z.record(z.string(), z.unknown()).nullable().default(null),
+  responses: z.record(z.string(), z.unknown()).optional(),
+}).strict();
+
+const apiSecuritySettingsSchema = z.object({
+  enabled: z.boolean(),
+  organizationId: z.uuid(),
+  proxyApplicationId: z.uuid(),
+  hostname: z.string().min(1).max(maximumHostnameLength),
+  mode: z.enum(["MONITOR","ENFORCE"]),
+  maxRequestBodyBytes: z.number().int().min(1024).max(262144),
+  invalidRequestThreshold: z.number().int().min(1).max(100000),
+  invalidRequestWindowMs: z.number().int().min(1000).max(3600000),
+  endpointRequestThreshold: z.number().int().min(1).max(100000),
+  endpointWindowMs: z.number().int().min(1000).max(3600000),
+  authFailureThreshold: z.number().int().min(1).max(100000),
+  authFailureWindowMs: z.number().int().min(1000).max(3600000),
+  expensivePathPrefixes: z.array(z.string().min(1).max(512)).max(100).default([]),
+  policyId: z.uuid(),
+  policyVersion: z.number().int().positive(),
+  operations: z.array(apiSchemaOperationSchema).max(1000).default([]),
+}).strict();
+
 function validateRateLimitRouteIdentity(
   route: {
     readonly applicationId?: string | undefined;
@@ -419,10 +453,27 @@ function validateRateLimitRouteIdentity(
     readonly ddosProtection?: z.infer<typeof ddosProtectionRuntimeSchema> | undefined;
     readonly botManagement?: z.infer<typeof botManagementRuntimeSchema> | undefined;
     readonly firewall?: z.infer<typeof firewallSettingsSchema> | undefined;
+    readonly apiSecurity?: z.infer<typeof apiSecuritySettingsSchema> | undefined;
   },
   context: z.RefinementCtx,
 ): void {
   const seen = new Set<string>();
+  if (
+    route.apiSecurity &&
+    (
+      !route.applicationId ||
+      !route.organizationId ||
+      route.apiSecurity.proxyApplicationId !== route.applicationId ||
+      route.apiSecurity.organizationId !== route.organizationId ||
+      route.apiSecurity.hostname !== route.hostname
+    )
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["apiSecurity"],
+      message: "API security policy scope does not match the route",
+    });
+  }
   for (const [index, policy] of (route.rateLimits ?? []).entries()) {
     if (
       !route.applicationId ||
@@ -548,6 +599,8 @@ const legacyRouteSchema = z.object({
   ddosProtection: ddosProtectionRuntimeSchema.optional(),
   botManagement: botManagementRuntimeSchema.optional(),
   firewall: firewallSettingsSchema.optional(),
+  apiSecurity: apiSecuritySettingsSchema.optional(),
+  apiSchemaOperations: z.array(apiSchemaOperationSchema).max(1000).optional(),
 }).strict().superRefine(validateRateLimitRouteIdentity);
 
 const multiOriginRouteSchema = z.object({
@@ -564,6 +617,8 @@ const multiOriginRouteSchema = z.object({
   ddosProtection: ddosProtectionRuntimeSchema.optional(),
   botManagement: botManagementRuntimeSchema.optional(),
   firewall: firewallSettingsSchema.optional(),
+  apiSecurity: apiSecuritySettingsSchema.optional(),
+  apiSchemaOperations: z.array(apiSchemaOperationSchema).max(1000).optional(),
 }).strict().superRefine((route, context) => {
   validateRateLimitRouteIdentity(route, context);
   const originIds = new Set<string>();
@@ -828,6 +883,7 @@ export type ProxyRouteRateLimit = z.infer<typeof rateLimitRuleRuntimeSchema>;
 export type ProxyRouteDdosProtection = z.infer<typeof ddosProtectionRuntimeSchema>;
 export type ProxyRouteBotManagement = z.infer<typeof botManagementRuntimeSchema>;
 export type ProxyRouteFirewall = z.infer<typeof firewallSettingsSchema>;
+export type ProxyRouteApiSecurity = z.infer<typeof apiSecuritySettingsSchema>;
 
 export function getProxyRouteRateLimits(
   route: ProxyRouteConfiguration,
@@ -851,6 +907,12 @@ export function getProxyRouteFirewall(
   route: ProxyRouteConfiguration,
 ): ProxyRouteFirewall | undefined {
   return route.firewall;
+}
+
+export function getProxyRouteApiSecurity(
+  route: ProxyRouteConfiguration,
+): ProxyRouteApiSecurity | undefined {
+  return route.apiSecurity;
 }
 
 export function getProxyRouteWafSettings(

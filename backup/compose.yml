@@ -1,0 +1,139 @@
+services:
+  postgres:
+    image: ${NOVAEDGE_BACKUP_POSTGRES_IMAGE:-novaedge-postgres-backup:local}
+    build:
+      context: .
+      target: postgres-backup
+    command:
+      - postgres
+      - -c
+      - wal_level=replica
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_timeout=${BACKUP_WAL_ARCHIVE_TIMEOUT:-300}
+      - -c
+      - archive_command=/usr/local/bin/archive-wal.sh %p %f
+    environment:
+      BACKUP_AGE_RECIPIENT_FILE: /run/secrets/m22_age_recipient
+      BACKUP_WAL_DIRECTORY: /var/lib/novaedge-wal
+    secrets:
+      - m22_age_recipient
+    volumes:
+      - novaedge-backup-wal:/var/lib/novaedge-wal
+    tmpfs:
+      - /run/novaedge-backup-secrets:rw,noexec,nosuid,size=1m
+
+  backup-agent:
+    image: ${NOVAEDGE_BACKUP_AGENT_IMAGE:-novaedge-backup-agent:local}
+    build:
+      context: .
+      target: backup-agent
+    environment:
+      BACKUP_ENABLED: "true"
+      BACKUP_STORAGE_PROVIDER: ${BACKUP_STORAGE_PROVIDER:-local}
+      BACKUP_LOCAL_DIRECTORY: /var/lib/novaedge-backups
+      BACKUP_STATE_DIRECTORY: /var/lib/novaedge-backup-state
+      BACKUP_WORK_DIRECTORY: /var/lib/novaedge-backup-work
+      BACKUP_WAL_DIRECTORY: /var/lib/novaedge-wal
+      BACKUP_AGE_RECIPIENT_FILE: /run/secrets/m22_age_recipient
+      BACKUP_DATABASE_PASSWORD_FILE: /run/secrets/m22_database_password
+      BACKUP_INTERVAL_SECONDS: ${BACKUP_INTERVAL_SECONDS:-86400}
+      BACKUP_RETENTION_DAYS: ${BACKUP_RETENTION_DAYS:-30}
+      BACKUP_RETENTION_INTERVAL_SECONDS: ${BACKUP_RETENTION_INTERVAL_SECONDS:-3600}
+      BACKUP_WAL_SYNC_INTERVAL_SECONDS: ${BACKUP_WAL_SYNC_INTERVAL_SECONDS:-5}
+      BACKUP_METRICS_PORT: 9200
+      METRICS_TOKEN_FILE: /run/secrets/m22_metrics_token
+      PGHOST: postgres
+      PGPORT: 5432
+      PGUSER: ${BACKUP_DATABASE_USER:-novaedge_backup}
+      PGDATABASE: postgres
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-novaedge}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/m22_s3_credentials
+    secrets:
+      - m22_age_recipient
+      - m22_database_password
+      - m22_metrics_token
+      - m22_s3_credentials
+    volumes:
+      - novaedge-backup-repository:/var/lib/novaedge-backups
+      - novaedge-backup-state:/var/lib/novaedge-backup-state
+      - novaedge-backup-work:/var/lib/novaedge-backup-work
+      - novaedge-backup-wal:/var/lib/novaedge-wal
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - internal
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    cap_add: ["DAC_OVERRIDE", "SETUID", "SETGID"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped
+    stop_grace_period: 60s
+
+  backup-restore:
+    image: ${NOVAEDGE_BACKUP_AGENT_IMAGE:-novaedge-backup-agent:local}
+    build:
+      context: .
+      target: backup-agent
+    profiles: ["restore"]
+    environment:
+      BACKUP_STORAGE_PROVIDER: ${BACKUP_STORAGE_PROVIDER:-local}
+      BACKUP_LOCAL_DIRECTORY: /var/lib/novaedge-backups
+      BACKUP_STATE_DIRECTORY: /var/lib/novaedge-backup-state
+      BACKUP_AGE_IDENTITY_FILE: /run/secrets/m22_age_identity
+      BACKUP_DATABASE_PASSWORD_FILE: /run/secrets/m22_database_password
+      PGHOST: 127.0.0.1
+      PGPORT: 5432
+      PGUSER: ${BACKUP_DATABASE_USER:-novaedge_backup}
+      PGDATABASE: postgres
+      BACKUP_S3_BUCKET: ${BACKUP_S3_BUCKET:-}
+      BACKUP_S3_REGION: ${BACKUP_S3_REGION:-}
+      BACKUP_S3_PREFIX: ${BACKUP_S3_PREFIX:-novaedge}
+      BACKUP_S3_ENDPOINT: ${BACKUP_S3_ENDPOINT:-}
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/m22_restore_s3_credentials
+      BACKUP_STORAGE_READ_ONLY: "true"
+      TMPDIR: /var/lib/novaedge-restore-work
+    secrets:
+      - m22_age_identity
+      - m22_database_password
+      - m22_restore_s3_credentials
+    volumes:
+      - novaedge-backup-repository:/var/lib/novaedge-backups:ro
+      - novaedge-backup-state:/var/lib/novaedge-backup-state
+      - novaedge-backup-restore-work:/var/lib/novaedge-restore-work
+    networks:
+      - internal
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop: ["ALL"]
+    cap_add: ["DAC_OVERRIDE", "SETUID", "SETGID"]
+    security_opt: ["no-new-privileges:true"]
+
+secrets:
+  m22_age_recipient:
+    file: ${BACKUP_AGE_RECIPIENT_FILE:?Set BACKUP_AGE_RECIPIENT_FILE to the public age recipient file}
+  m22_age_identity:
+    file: ${BACKUP_AGE_IDENTITY_FILE:?Set BACKUP_AGE_IDENTITY_FILE to the separately protected age identity}
+  m22_database_password:
+    file: ${BACKUP_DATABASE_PASSWORD_FILE:?Set BACKUP_DATABASE_PASSWORD_FILE to the dedicated backup-role password}
+  m22_metrics_token:
+    file: ${METRICS_TOKEN_FILE:?Set METRICS_TOKEN_FILE to the protected Prometheus bearer token}
+  m22_s3_credentials:
+    file: ${BACKUP_AWS_CREDENTIALS_FILE:-/dev/null}
+  m22_restore_s3_credentials:
+    file: ${BACKUP_RESTORE_AWS_CREDENTIALS_FILE:-/dev/null}
+
+volumes:
+  novaedge-backup-repository:
+  novaedge-backup-state:
+  novaedge-backup-work:
+  novaedge-backup-wal:
+  novaedge-backup-restore-work:

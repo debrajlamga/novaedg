@@ -1,0 +1,108 @@
+services:
+  api:
+    environment:
+      METRICS_ENABLED: "true"
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: 9090
+      METRICS_TOKEN_FILE: /run/secrets/m20_metrics_token
+    secrets:
+      - m20_metrics_token
+
+  proxy:
+    networks:
+      internal:
+        aliases:
+          - ${NOVAEDGE_API_DOMAIN:?Set NOVAEDGE_API_DOMAIN}
+
+  api-2:
+    environment:
+      METRICS_ENABLED: "true"
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: 9090
+      METRICS_TOKEN_FILE: /run/secrets/m20_metrics_token
+    secrets:
+      - m20_metrics_token
+
+  worker:
+    environment:
+      METRICS_ENABLED: "true"
+      METRICS_HOST: 0.0.0.0
+      METRICS_PORT: 9090
+      METRICS_TOKEN_FILE: /run/secrets/m20_metrics_token
+    secrets:
+      - m20_metrics_token
+
+  prometheus:
+    image: ${PROMETHEUS_IMAGE:?Set PROMETHEUS_IMAGE to a digest-pinned image}
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --config.expand-env
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+    environment:
+      NOVAEDGE_API_DOMAIN: ${NOVAEDGE_API_DOMAIN:?Set NOVAEDGE_API_DOMAIN}
+    ports:
+      - "127.0.0.1:9091:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./monitoring/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - novaedge-prometheus-data:/prometheus
+    secrets:
+      - m20_metrics_token
+    networks:
+      - internal
+    restart: unless-stopped
+
+  blackbox-exporter:
+    image: ${BLACKBOX_EXPORTER_IMAGE:?Set BLACKBOX_EXPORTER_IMAGE to a digest-pinned image}
+    command:
+      - --config.file=/etc/blackbox_exporter/blackbox.yml
+    volumes:
+      - ./monitoring/blackbox.yml:/etc/blackbox_exporter/blackbox.yml:ro
+    networks:
+      - internal
+    restart: unless-stopped
+
+  node-exporter:
+    image: ${NODE_EXPORTER_IMAGE:?Set NODE_EXPORTER_IMAGE to a digest-pinned image}
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      - --path.rootfs=/host/rootfs
+      - --collector.filesystem.mount-points-exclude=^/(dev|proc|sys|var/lib/docker/.+|var/lib/containers/storage/.+)($|/)
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/rootfs:ro,rslave
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    networks:
+      - internal
+    restart: unless-stopped
+
+  grafana:
+    image: ${GRAFANA_IMAGE:?Set GRAFANA_IMAGE to a digest-pinned image}
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:?Set GRAFANA_ADMIN_PASSWORD}
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    ports:
+      - "127.0.0.1:3005:3000"
+    volumes:
+      - novaedge-grafana-data:/var/lib/grafana
+      - ./monitoring/grafana:/etc/grafana/provisioning:ro
+    depends_on:
+      prometheus:
+        condition: service_started
+    networks:
+      - internal
+    restart: unless-stopped
+
+secrets:
+  m20_metrics_token:
+    file: ${METRICS_TOKEN_FILE:?Set METRICS_TOKEN_FILE to a protected token file}
+
+volumes:
+  novaedge-prometheus-data:
+  novaedge-grafana-data:

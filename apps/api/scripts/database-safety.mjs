@@ -126,6 +126,11 @@ export function getDisposableDatabaseTarget(environment) {
     systemIdentifierKey: "TEST_DATABASE_SYSTEM_IDENTIFIER",
     expectedEnvironmentKey: "TEST_DATABASE_ENVIRONMENT",
   });
+  const serverPortText = environment.TEST_DATABASE_SERVER_PORT?.trim();
+  const serverPort = serverPortText ? Number(serverPortText) : target.port;
+  if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535) {
+    throw new Error("TEST_DATABASE_SERVER_PORT must be a valid PostgreSQL listener port");
+  }
   const runId = requiredValue(environment, "TEST_DATABASE_RUN_ID");
   if (!runIdentifierPattern.test(runId)) {
     throw new Error("TEST_DATABASE_RUN_ID must be a unique identifier");
@@ -145,7 +150,7 @@ export function getDisposableDatabaseTarget(environment) {
     throw new Error("Test target must be a uniquely named disposable local database");
   }
   assertApplicationDatabaseUrlMatches(environment, target);
-  return { ...target, runId, disposable: true };
+  return { ...target, serverPort, runId, disposable: true };
 }
 
 export function getDisposableShadowDatabaseTarget(environment, primaryTarget) {
@@ -158,6 +163,11 @@ export function getDisposableShadowDatabaseTarget(environment, primaryTarget) {
     systemIdentifierKey: "TEST_SHADOW_DATABASE_SYSTEM_IDENTIFIER",
     expectedEnvironmentKey: "TEST_SHADOW_DATABASE_ENVIRONMENT",
   });
+  const serverPortText = environment.TEST_SHADOW_DATABASE_SERVER_PORT?.trim();
+  const serverPort = serverPortText ? Number(serverPortText) : target.port;
+  if (!Number.isInteger(serverPort) || serverPort < 1 || serverPort > 65535) {
+    throw new Error("TEST_SHADOW_DATABASE_SERVER_PORT must be a valid PostgreSQL listener port");
+  }
   if (target.expectedEnvironment !== "test") {
     throw new Error("TEST_SHADOW_DATABASE_ENVIRONMENT must be test");
   }
@@ -173,7 +183,7 @@ export function getDisposableShadowDatabaseTarget(environment, primaryTarget) {
   ) {
     throw new Error("Shadow target must be a distinct disposable database for this test run");
   }
-  return { ...target, runId: primaryTarget.runId, disposable: true };
+  return { ...target, serverPort, runId: primaryTarget.runId, disposable: true };
 }
 
 export function getDevelopmentDatabaseTarget(environment) {
@@ -264,8 +274,8 @@ export function assertDatabaseIdentity(target, actual) {
   if (!actual.serverAddress || isIP(actual.serverAddress) === 0) {
     throw new Error("Connected PostgreSQL server address could not be verified");
   }
-  if (!Number.isInteger(actual.serverPort) || actual.serverPort < 1 || actual.serverPort > 65535) {
-    throw new Error("Connected PostgreSQL server port could not be verified");
+  if (actual.serverPort !== (target.serverPort ?? target.port)) {
+    throw new Error("Connected PostgreSQL listener port does not match the explicit target");
   }
 }
 
@@ -370,12 +380,17 @@ export function buildTestProcessEnvironment(environment, target) {
     TEST_DATABASE_NAME: target.databaseName,
     TEST_DATABASE_HOST: target.host,
     TEST_DATABASE_PORT: String(target.port),
+    TEST_DATABASE_SERVER_PORT: String(target.serverPort),
     TEST_DATABASE_SYSTEM_IDENTIFIER: target.systemIdentifier,
     TEST_DATABASE_ENVIRONMENT: "test",
     TEST_DATABASE_DISPOSABLE: "true",
     TEST_DATABASE_RUN_ID: target.runId,
     NODE_ENV: "test",
   });
+  if (environment.TEST_SHADOW_DATABASE_SERVER_PORT) {
+    childEnvironment.TEST_SHADOW_DATABASE_SERVER_PORT =
+      environment.TEST_SHADOW_DATABASE_SERVER_PORT;
+  }
   return childEnvironment;
 }
 

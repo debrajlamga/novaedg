@@ -1185,6 +1185,48 @@ async function runSweep(
             },
           });
         }
+        const apiSecurityPolicies = await transaction.apiSecurityPolicy.findMany({
+          where: {
+            organizationId: application.organizationId,
+            proxyApplicationId: application.applicationId,
+            desiredHash: application.hash,
+            hostname: { in: [...eligibleHostnames] },
+          },
+          select: { id: true, enabled: true },
+        });
+        for (const policy of apiSecurityPolicies) {
+          await transaction.apiSecurityPolicy.update({
+            where: { id: policy.id },
+            data: {
+              status: policy.enabled ? "ACTIVE" : "DISABLED",
+              runtimeHash: application.hash,
+              runtimeGeneration: generation,
+              activatedAt: new Date(),
+              failureCode: null,
+            },
+          });
+        }
+        const apiSchemas = await transaction.apiSchema.findMany({
+          where: {
+            organizationId: application.organizationId,
+            proxyApplicationId: application.applicationId,
+            desiredHash: application.hash,
+            hostname: { in: [...eligibleHostnames] },
+          },
+          select: { id: true, enabled: true },
+        });
+        for (const schema of apiSchemas) {
+          await transaction.apiSchema.update({
+            where: { id: schema.id },
+            data: {
+              status: schema.enabled ? "ACTIVE" : "ROLLED_BACK",
+              runtimeHash: application.hash,
+              runtimeGeneration: generation,
+              activatedAt: schema.enabled ? new Date() : null,
+              failureCode: null,
+            },
+          });
+        }
       }
       await updatePerApplicationState(
         transaction,
@@ -1261,6 +1303,30 @@ async function runSweep(
           failureCode: acknowledgement.errorCode,
         },
       });
+      await transaction.apiSecurityPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
+      await transaction.apiSchema.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: {
+          status: "FAILED",
+          failureCode: acknowledgement.errorCode,
+        },
+      });
       await transaction.rateLimitPolicy.updateMany({
         where: {
           organizationId: { in: applications.map((application) => application.organizationId) },
@@ -1324,13 +1390,32 @@ async function runSweep(
       return;
     }
     if (!changed && state.attemptCount >= maxRetries) {
+      const failureCode = acknowledgement?.errorCode ?? "synchronization_retries_exhausted";
+      await transaction.apiSecurityPolicy.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: { status: "FAILED", failureCode },
+      });
+      await transaction.apiSchema.updateMany({
+        where: {
+          organizationId: { in: applications.map((application) => application.organizationId) },
+          proxyApplicationId: { in: applications.map((application) => application.applicationId) },
+          status: "PENDING",
+          desiredHash: { in: applications.map((application) => application.hash) },
+        },
+        data: { status: "FAILED", failureCode },
+      });
       await updatePerApplicationState(
         transaction,
         acknowledgement,
         generation,
         manifestHash,
         "FAILED",
-        acknowledgement?.errorCode ?? "synchronization_retries_exhausted",
+        failureCode,
         null,
         null,
         null,
@@ -1344,7 +1429,7 @@ async function runSweep(
           generation,
           manifestHash,
           "FAILED",
-          acknowledgement?.errorCode ?? "synchronization_retries_exhausted",
+          failureCode,
         )),
       );
       return;

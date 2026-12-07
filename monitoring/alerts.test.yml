@@ -1,0 +1,99 @@
+rule_files:
+  - alerts.yml
+evaluation_interval: 15s
+tests:
+  - name: api outage fires and recovers
+    interval: 15s
+    input_series:
+      - series: 'up{job="novaedge-api", instance="api:9090"}'
+        values: "0+0x8 1+0x16"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NovaedgeApiUnavailable
+        exp_alerts:
+          - exp_labels:
+              instance: api:9090
+              job: novaedge-api
+              severity: critical
+              source: prometheus-scrape
+            exp_annotations:
+              summary: "NOVAEDGE API metrics endpoint unavailable"
+              description: "API scrape target api:9090 has been unavailable for 2 minutes. Check the API process, network, and metrics bearer-token configuration."
+      - eval_time: 4m
+        alertname: NovaedgeApiUnavailable
+        exp_alerts: []
+
+  - name: database connectivity failure is actionable
+    interval: 15s
+    input_series:
+      - series: 'novaedge_database_ready{service="api", instance_id="api-1"}'
+        values: "0+0x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NovaedgeDatabaseUnavailable
+        exp_alerts:
+          - exp_labels:
+              service: api
+              severity: critical
+              source: api-database-probe
+            exp_annotations:
+              summary: "NOVAEDGE database connectivity check failed"
+              description: "A api process cannot complete its database probe. Check PostgreSQL availability, pool exhaustion, and network connectivity."
+
+  - name: elevated security event category is retained
+    interval: 15s
+    input_series:
+      - series: 'novaedge_security_events_recent{service="api", instance_id="api-1", category="waf_block"}'
+        values: "101+0x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NovaedgeSecurityEventsElevated
+        exp_alerts:
+          - exp_labels:
+              service: api
+              instance_id: api-1
+              category: waf_block
+              severity: warning
+              source: persisted-security-events
+            exp_annotations:
+              summary: "NOVAEDGE security event volume is elevated"
+              description: "waf_block recorded 101 events in the rolling five-minute window. Review the protected security event dashboards and verify policy behavior."
+
+  - name: failed PITR recovery is actionable
+    interval: 15s
+    input_series:
+      - series: 'novaedge_backup_enabled'
+        values: "1+0x8"
+      - series: 'novaedge_backup_pitr_test_success'
+        values: "0+0x8"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: NovaedgePitrRestoreTestFailed
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              source: backup-pitr-restore-test
+            exp_annotations:
+              summary: "NOVAEDGE point-in-time recovery test failed"
+              description: "The latest isolated PITR test did not recover the expected before/after state. Preserve WAL and base backups; inspect the target time, archive continuity and sanitized recovery evidence."
+
+  - name: backup agent outage is distinct from stale backup
+    interval: 15s
+    input_series:
+      - series: 'up{job="novaedge-backup", instance="backup-agent:9200"}'
+        values: "0+0x8"
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: NovaedgeBackupAgentUnavailable
+        exp_alerts:
+          - exp_labels:
+              instance: backup-agent:9200
+              job: novaedge-backup
+              severity: critical
+              source: postgres-backup-agent
+            exp_annotations:
+              summary: "NOVAEDGE backup agent metrics are unavailable"
+              description: "Prometheus cannot scrape the protected backup agent. Check its process, internal network and bearer-token configuration; verify PostgreSQL archiving and recent backup state."
+      - eval_time: 4m
+        alertname: NovaedgeBackupTooOld
+        exp_alerts: []

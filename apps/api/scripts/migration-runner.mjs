@@ -28,6 +28,17 @@ function prismaArguments(operation) {
       "--exit-code",
     ];
   }
+  if (operation === "script") {
+    return [
+      "migrate",
+      "diff",
+      "--from-migrations",
+      "prisma/migrations",
+      "--to-schema",
+      "prisma/schema.prisma",
+      "--script",
+    ];
+  }
   throw new Error("Unsupported verified Prisma migration operation");
 }
 
@@ -94,7 +105,9 @@ export async function runSafeMigration({
   stdout = process.stdout,
   stderr = process.stderr,
 }) {
-  const supportedOperations = mode === "test" ? ["deploy", "status", "diff"] : ["deploy", "status"];
+  const supportedOperations = mode === "test"
+    ? ["deploy", "status", "diff", "script"]
+    : ["deploy", "status"];
   if (!supportedOperations.includes(operation)) {
     throw new Error("This wrapper does not permit the requested Prisma migration operation");
   }
@@ -102,7 +115,7 @@ export async function runSafeMigration({
   const identity = await inspectIdentity(target);
   assertDatabaseIdentity(target, identity);
   let shadowTarget;
-  if (operation === "diff") {
+  if (operation === "diff" || operation === "script") {
     shadowTarget = getDisposableShadowDatabaseTarget(environment, target);
     const shadowIdentity = await inspectIdentity(shadowTarget);
     assertDatabaseIdentity(shadowTarget, shadowIdentity);
@@ -118,7 +131,7 @@ export async function runSafeMigration({
   const childEnvironment = buildPrismaChildEnvironment(
     environment,
     target,
-    operation,
+    operation === "script" ? "diff" : operation,
     shadowTarget,
   );
   await executePrisma(operation, childEnvironment, spawnProcess, stdout, stderr);

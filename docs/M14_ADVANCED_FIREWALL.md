@@ -2,7 +2,12 @@
 
 ## Status
 
-**INCOMPLETE — firewall checks pass locally; the database incident remains unresolved and full acceptance gates were not run.**
+**PASS — all required M14 local acceptance criteria verified.**
+
+Public firewall activation, ASN/GeoIP enforcement and historical database
+recovery remain separately blocked or unverified. No public runtime
+acknowledgement exists, and no authoritative ASN/GeoIP provider is configured.
+The M14 database incident remains **UNKNOWN / INSUFFICIENT EVIDENCE**.
 
 M14 implements IPv4/IPv6 and CIDR/IP access-control policies. ASN and GeoIP
 enforcement are intentionally unavailable because no authoritative provider or
@@ -62,15 +67,17 @@ had zero rows; this is not a before/after comparison and does not establish
 that pre-incident data was unaffected. Other existing-row impact is therefore
 unverified.
 
-**Incident classification:** MIGRATION HISTORY CHANGED + SCHEMA CHANGED +
-APPLICATION DATA AFFECTED (six managed-WAF seed rows); impact to any
-pre-existing application data is unverified. No rollback, restoration, reset,
+**Historical incident classification:** **UNKNOWN / INSUFFICIENT EVIDENCE**.
+Read-only inspection recorded migration-history and schema changes plus six
+managed-WAF seed rows, but it did not establish whether pre-incident
+application data was lost or preserved. No rollback, restoration, reset,
 truncate or other write was attempted or authorized. No usable backup/dump or
 restore metadata was found in the repository or local backup search. Recovery
 requires an operator to locate and verify an authoritative pre-incident backup
 or point-in-time recovery source, restore it to an isolated clone, compare it
 with preserved incident evidence, and obtain explicit authorization before
-any change to the development database. The database is not declared safe.
+any change to the development database. The database is not declared safe or
+recovered.
 
 ### M14.2 backup discovery and recovery assessment
 
@@ -381,5 +388,154 @@ the residual uncertainty is explicitly accepted by the incident owner.
   historical incident: application-data impact remains
   **UNKNOWN / INSUFFICIENT EVIDENCE**, and backup/recovery uncertainty remains.
   M15 was not started.
+
+### M14.5.2 schema drift resolution and gate recovery
+
+- The M14.5.1 diff was produced by comparing the live schema created by the
+  original migration history with Prisma's inferred constraint/index names and
+  schema declarations. It did not indicate that the applied database lacked
+  those Bot Management, DDoS, firewall, rate-limit or TLS indexes/constraints.
+  The Bot policy scope unique constraint and TLS certificate replacement and
+  DNS challenge indexes were present in their original migrations but absent
+  from the Prisma declarations. Those declarations are now explicit.
+- Legacy migration object names differ from Prisma's inferred defaults.
+  Composite relation foreign-key names and index names are now mapped to their
+  existing migration names. PostgreSQL truncates identifiers beyond 63 bytes;
+  mapped names use the actual truncated identifiers. This accounts for the
+  Bot Management, DDoS, firewall, rate-limit, WAF and TLS name-only
+  differences. No foreign key, index, uniqueness rule or migration file was
+  renamed or removed.
+- M10's WAF SQL explicitly gives `updatedAt` a `CURRENT_TIMESTAMP` default.
+  Prisma previously had `@updatedAt` without `@default(now())` on
+  `WafPolicy`, `WafManagedRule` and `WafCustomRule`. Since `@updatedAt` alone
+  is Prisma-client behavior and not a database default, the schema declarations
+  now express the already-existing database default. This is a schema
+  definition mismatch, not a PostgreSQL-version behavior. No corrective
+  migration was needed.
+- A new isolated PostgreSQL 17.12 environment was created for run
+  `m1452_60afd4b7880212b0`: unique primary and shadow databases on loopback
+  port `56109`, both in system `7715804010619834402`. The verified primary
+  name was `novaedge_m1452_60afd4b7880212b0_test`; environment `test`,
+  disposable designation and run ID were explicit. A dedicated volume,
+  network and container were label-verified. Credentials are not recorded.
+- The guarded wrapper applied **30/30** existing migrations; guarded status
+  confirmed current. The guarded schema diff returned **No difference
+  detected**. A repeat guarded deploy reported no pending migrations. No new
+  migration was added and no applied migration history was changed.
+- Full API database tests passed **218/218**, zero skipped. The database
+  safety suite passed **12/12**, zero skipped. This includes the WAF/API
+  database coverage in the full API suite. API typecheck/lint, workspace
+  `npm run check` (API 218/218, Web 10/10; no skipped tests or build errors),
+  Prisma validation, both Compose config checks and `git diff --check` passed.
+- Registry DNS resolved for npm and Docker Hub; HTTPS probes returned HTTP
+  200 for npm's ping endpoint and Docker Hub's expected unauthenticated 401.
+  `npm audit --audit-level=low` passed with **0 vulnerabilities**. One
+  Docker runtime image build reached the registry but `npm ci` failed fetching
+  `yaml-2.9.1.tgz` with `ECONNRESET` before TLS establishment. Per the no-repeat
+  rule, Docker builds were not retried; worker and web image builds were not
+  run after the shared dependency stage failed.
+- Consequently Gate #1 did **not** fully pass: Docker image builds remain
+  unverified/blocked by package-registry transfer failure. Gate #2 was
+  withheld. No gate was weakened.
+- The primary and shadow identities were rechecked before removing only this
+  run's labeled container, volume, network, and private temporary environment
+  files. `novaedge_m2_dev` was never contacted or modified. External backup
+  discovery and historical application-data impact remain separate and
+  unresolved: **UNKNOWN / INSUFFICIENT EVIDENCE**. M15 was not started.
+
+### M14.5.3 Docker build recovery and final gates
+
+- The previous `yaml-2.9.1.tgz` `ECONNRESET` was a transient registry transfer
+  failure, not a TLS-validation or lockfile-integrity failure. In this run,
+  registry DNS resolved; npm registry HTTPS returned 200 and Docker Hub returned
+  its expected unauthenticated 401. A Docker bridge request to npm returned
+  200, and the YAML 2.9.1 tarball was fetched and its SHA-512 matched the
+  `package-lock.json` integrity value. One Docker `npm ci` attempt timed out
+  while reading from the registry (`ETIMEDOUT`); a subsequent bounded build
+  completed its production install (289 packages) and full install (403
+  packages), both reporting zero vulnerabilities.
+- Once dependencies completed, the runtime image build exposed a deterministic
+  Dockerfile omission: `prisma.config.ts` imports
+  `apps/api/scripts/database-safety.mjs`, but the build stage had not copied
+  that file. Added the single required `COPY` to the build stage. No
+  application source, dependency manifest, lockfile, Prisma schema, migration,
+  DNS/firewall setting, or TLS verification setting was changed.
+- After that fix, all Docker targets passed: API runtime
+  (`novaedge:m14.5.3-runtime`), worker (`novaedge:m14.5.3-worker`), Web
+  (`novaedge:m14.5.3-web`) and migration/build
+  (`novaedge:m14.5.3-migrate`). The Web image build compiled successfully and
+  generated all 83 pages. The migration stage generated Prisma Client and
+  compiled the API.
+- A new disposable PostgreSQL 17.12 run `m1453_24496e4cd826c0fb` used primary
+  database `novaedge_m1453_24496e4cd826c0fb_test`, shadow database
+  `novaedge_m1453_24496e4cd826c0fb_shadow_test`, loopback port `32768`, and
+  system identifier `7715821952522690593`. Both targets had explicit test
+  environment, disposable designation and run ID. The guarded wrapper applied
+  all 30 migrations; status was current and guarded diff returned
+  **No difference detected**.
+- The first full check attempt stopped because the temporary test container
+  listened internally on port 5432 while its explicit target port was 32768.
+  The worker identity guard correctly rejected that mismatch before test
+  writes. The disposable container was reconfigured to listen on the verified
+  target port; no identity assertion was changed or weakened.
+- Following that correction, Gate #1 and Gate #2 passed consecutively without
+  source changes between them. Each full `npm run check` passed typecheck,
+  lint, database-safety tests **12/12**, API tests **218/218**, Web tests
+  **10/10**, and API/Web production builds; no tests were skipped. Each
+  `npm audit --audit-level=low` reported **0 vulnerabilities**. Existing
+  Prisma validation and Compose configuration results were reused because
+  those inputs were unchanged; guarded migration status/diff and Prisma
+  generation were also verified in this run.
+- Primary and shadow identities, migration status and schema diff were checked
+  again before removing only this run's labeled container, volume, network and
+  private environment files. Cleanup was verified. `novaedge_m2_dev` was
+  never contacted or modified. The historical M14 incident remains
+  **UNKNOWN / INSUFFICIENT EVIDENCE**; no backup recovery or absence of data
+  loss is claimed. M15 was not started.
+
+### M14.6 final evidence review
+
+- **IMPLEMENTED AND VERIFIED:** IPv4/IPv6 addresses and CIDR normalization,
+  malformed/ambiguous CIDR rejection, priority and deterministic rule evaluation,
+  schedules, tenant and RBAC enforcement, normalized duplicate-rule rejection,
+  policy version history, rollback, HMAC source identities, event persistence,
+  analytics, proxy pipeline placement, acknowledgement-state fields and
+  spoofed-forwarded-header isolation.
+- **IMPLEMENTED AND VERIFIED:** Runtime configuration generation includes
+  application/hostname scope, only enabled policies/rules and bounded
+  200-rule runtime / 100-policy persistence limits. Runtime snapshots reject
+  mismatched tenant/application or duplicate scopes. Proxy enforcement fails
+  closed if firewall identity or enforcement state is unavailable.
+- **IMPLEMENTED AND VERIFIED:** The API-backed dashboard exposes policy
+  management, activation pending/error states, history, rollback confirmation,
+  events, analytics and unavailable ASN/GeoIP status. Prior authenticated
+  browser acceptance used persisted data and verified create/update/rollback,
+  pending activation, six responsive widths and Viewer write denial in the API.
+- **IMPLEMENTED BUT NOT VERIFIED AS PUBLICLY ACTIVE:** Public firewall activation
+  has no eligible verified hostname or runtime acknowledgement evidence in the
+  M14 review. It remains configuration-only/PENDING rather than a public
+  protection claim.
+- **BLOCKED BY EXTERNAL INFRASTRUCTURE:** ASN filtering and GeoIP filtering
+  require an authoritative provider or genuine data product; no provider is
+  configured or verified.
+- **BLOCKED BY EXTERNAL INFRASTRUCTURE:** Public network deployment,
+  production firewall effectiveness and external customer traffic validation
+  require eligible DNS/hosting and authorized runtime infrastructure.
+- No confirmed M14 source defect was found, so no application source or migration
+  was changed during M14.6. The only milestone source change already verified
+  before this review was M14.5.3's Docker build-stage copy.
+- A live M14.6 browser recheck could render the firewall route shell, but the
+  API at `127.0.0.1:3001` was not running and returned no data. It could not
+  repeat authenticated CRUD/activation verification in this session. The prior
+  persisted-data browser evidence remains valid only for unchanged M14 source,
+  configuration and dependencies.
+- Final local Gate #1 and consecutive Gate #2 passed after M14.5.3:
+  database-safety 12/12, API 218/218, Web 10/10, no skips; runtime, worker,
+  Web and migration/build Docker targets passed; npm audit reported zero
+  vulnerabilities. These gates are reused rather than repeated because M14
+  implementation and dependencies are unchanged.
+- The historical database incident remains **UNKNOWN / INSUFFICIENT EVIDENCE**.
+  `novaedge_m2_dev` was not contacted or modified during M14.6. No recovery,
+  backup recovery or absence-of-data-loss claim is made. M15 was not started.
 
 M9A, M12.1 and M13 limitations remain unchanged.

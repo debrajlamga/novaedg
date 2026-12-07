@@ -64,6 +64,7 @@ import {
   getProxyRouteRateLimits,
   getProxyRouteBotManagement,
   getProxyRouteFirewall,
+  getProxyRouteApiSecurity,
 } from "./proxy-config.js";
 import {
   evaluateRateLimit,
@@ -75,6 +76,13 @@ import type { DdosProtectionStorage } from "./ddos-protection.js";
 import type { BotManagementEngine } from "./bot-management.js";
 import { evaluateFirewall } from "./firewall-engine.js";
 import { normalizeFirewallNetwork } from "./firewall-ip.js";
+import {
+  apiSourceIdentityHash,
+  findApiOperation,
+  matchApiPath,
+  normalizeObservedRoute,
+  validateApiRequest,
+} from "./api-security.js";
 
 export type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
 
@@ -184,6 +192,43 @@ export interface ProxyFirewallEventSink {
   }) => void;
 }
 
+export interface ProxyApiSecurityEventSink {
+  readonly record: (event: {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly policyId: string;
+    readonly hostname: string;
+    readonly endpointPattern: string;
+    readonly category: string;
+    readonly action: "MONITOR" | "ENFORCE";
+    readonly method: string;
+    readonly sourceIdentityHash: string;
+    readonly windowMs: number;
+  }) => Promise<number>;
+  readonly count: (event: {
+    readonly policyId: string;
+    readonly hostname: string;
+    readonly endpointPattern: string;
+    readonly category: string;
+    readonly sourceIdentityHash: string;
+    readonly windowMs: number;
+  }) => Promise<number>;
+}
+
+export interface ProxyApiDiscoverySink {
+  readonly record: (event: {
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly hostname: string;
+    readonly method: string;
+    readonly routePattern: string;
+    readonly requestContentType: string | null;
+    readonly responseContentType: string | null;
+    readonly statusCode: number;
+    readonly verifiedSchema: boolean;
+  }) => void;
+}
+
 export interface ProxyRuntimeOptions {
   readonly resolver?: OriginAddressResolver;
   readonly logger?: ProxyRuntimeLogger;
@@ -202,6 +247,9 @@ export interface ProxyRuntimeOptions {
   readonly botManagement?: BotManagementEngine;
   readonly firewallSecret?: string;
   readonly firewallEvents?: ProxyFirewallEventSink;
+  readonly apiSecurityEvents?: ProxyApiSecurityEventSink;
+  readonly apiDiscovery?: ProxyApiDiscoverySink;
+  readonly apiSecuritySecret?: string;
 }
 
 export interface StartedProxyRuntime {
@@ -989,6 +1037,79 @@ export async function createProxyHttpServer(
         if (counted) activeRequests -= 1;
         const completedStatusCode = statusCode || response.statusCode;
         const durationMs = Math.max(0, Date.now() - startedAt);
+        if (route?.applicationId && route.organizationId && options.apiDiscovery) {
+          try {
+            const pathname = new URL(request.url ?? "/", "http://proxy.invalid").pathname;
+            const requestContentType = request.headers["content-type"];
+            const responseContentType = response.getHeader("content-type");
+            const requestType = typeof requestContentType === "string" ? requestContentType : null;
+            const responseType = typeof responseContentType === "string" ? responseContentType : null;
+            const isApiTraffic =
+              /^\/(?:api|v[0-9]+)(?:\/|$)/i.test(pathname) ||
+              /(?:^|\/|\+)json(?:;|$)/i.test(requestType ?? "") ||
+              /(?:^|\/|\+)json(?:;|$)/i.test(responseType ?? "");
+            if (isApiTraffic) {
+              const operations = route.apiSchemaOperations ?? [];
+              const operation = operations.find((candidate) =>
+                candidate.method === request.method && matchApiPath(candidate.path, pathname),
+              ) ?? null;
+              options.apiDiscovery.record({
+                organizationId: route.organizationId,
+                applicationId: route.applicationId,
+                hostname: route.hostname,
+                method: (request.method ?? "OTHER").slice(0, 10),
+                routePattern: operation?.path ?? normalizeObservedRoute(pathname),
+                requestContentType: requestType?.split(";", 1)[0]?.slice(0, 128) ?? null,
+                responseContentType: responseType?.split(";", 1)[0]?.slice(0, 128) ?? null,
+                statusCode: completedStatusCode,
+                verifiedSchema: operation !== null,
+              });
+            }
+          } catch (error) {
+            logger.error("API discovery event could not be recorded", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+          }
+        }
+        const apiSecurity = route ? getProxyRouteApiSecurity(route) : undefined;
+        if (
+          apiSecurity?.enabled &&
+          (completedStatusCode === 401 || completedStatusCode === 403) &&
+          options.apiSecurityEvents &&
+          options.apiSecuritySecret &&
+          request.socket.remoteAddress
+        ) {
+          try {
+            const pathname = new URL(request.url ?? "/", "http://proxy.invalid").pathname;
+            const operation = findApiOperation(apiSecurity, request.method ?? "", pathname);
+            void options.apiSecurityEvents.record({
+              organizationId: apiSecurity.organizationId,
+              applicationId: apiSecurity.proxyApplicationId,
+              policyId: apiSecurity.policyId,
+              hostname: apiSecurity.hostname,
+              endpointPattern: operation?.path ?? normalizeObservedRoute(pathname),
+              category: "auth_failure",
+              action: apiSecurity.mode,
+              method: (request.method ?? "OTHER").slice(0, 10),
+              sourceIdentityHash: apiSourceIdentityHash(
+                request.socket.remoteAddress,
+                options.apiSecuritySecret,
+              ),
+              windowMs: apiSecurity.authFailureWindowMs,
+            }).catch((error: unknown) => {
+              logger.error("API authentication failure event persistence failed safely", {
+                requestId,
+                errorType: error instanceof Error ? error.name : "UnknownError",
+              });
+            });
+          } catch (error) {
+            logger.error("API authentication failure could not be recorded", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+          }
+        }
         if (
           activeBotPolicyId &&
           activeBotSourceKey &&
@@ -1418,69 +1539,6 @@ export async function createProxyHttpServer(
           }
         }
 
-        const firewallSettings = getProxyRouteFirewall(selectedRoute);
-        if (firewallSettings?.enabled) {
-          const sourceIp = request.socket.remoteAddress;
-          if (!sourceIp) {
-            statusCode = 503;
-            errorCategory = "firewall_identity_unavailable";
-            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
-            drainRequestBody();
-            return;
-          }
-          try {
-            const decision = evaluateFirewall(firewallSettings, sourceIp, new Date());
-            if (
-              options.firewallEvents &&
-              (decision.ruleId !== null || decision.action !== "ALLOW")
-            ) {
-              if (!options.firewallSecret) {
-                throw new Error("firewall_event_identity_secret_unavailable");
-              }
-              const normalizedSource = normalizeFirewallNetwork(sourceIp).value;
-              const sourceIdentityHash = createHmac(
-                "sha256",
-                options.firewallSecret,
-              )
-                .update("novaedge:firewall:source:v1\0")
-                .update(normalizedSource)
-                .digest("hex");
-              options.firewallEvents.record({
-                organizationId: firewallSettings.organizationId,
-                applicationId: firewallSettings.proxyApplicationId,
-                policyId: decision.policyId,
-                hostname: selectedRoute.hostname,
-                ruleId: decision.ruleId,
-                policyVersion: decision.policyVersion,
-                action: decision.action,
-                sourceIdentityHash,
-                ipFamily: decision.sourceFamily,
-                matchedNetwork: decision.matchedNetwork,
-                method: (request.method ?? "OTHER").slice(0, 10),
-                normalizedPath: normalizedRequestPath.slice(0, 512),
-                correlationId: requestId.slice(0, 100),
-              });
-            }
-            if (decision.action === "BLOCK") {
-              statusCode = 403;
-              errorCategory = "firewall_blocked";
-              sendProxyError(response, requestId, statusCode, "firewall_blocked", addOutgoingBytes);
-              drainRequestBody();
-              return;
-            }
-          } catch (error) {
-            logger.error("Proxy firewall enforcement failed closed", {
-              requestId,
-              errorType: error instanceof Error ? error.name : "UnknownError",
-            });
-            statusCode = 503;
-            errorCategory = "firewall_unavailable";
-            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
-            drainRequestBody();
-            return;
-          }
-        }
-
         if (!supportedMethods.has(request.method ?? "")) {
           statusCode = 405;
           errorCategory = "unsupported_method";
@@ -1666,6 +1724,310 @@ export async function createProxyHttpServer(
             sendProxyError(response, requestId, statusCode, "waf_blocked", addOutgoingBytes);
             if (!request.readableEnded) drainRequestBody();
             return;
+          }
+        }
+
+        const firewallSettings = getProxyRouteFirewall(selectedRoute);
+        if (firewallSettings?.enabled) {
+          const sourceIp = request.socket.remoteAddress;
+          if (!sourceIp) {
+            statusCode = 503;
+            errorCategory = "firewall_identity_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          try {
+            const decision = evaluateFirewall(firewallSettings, sourceIp, new Date());
+            if (
+              options.firewallEvents &&
+              (decision.ruleId !== null || decision.action !== "ALLOW")
+            ) {
+              if (!options.firewallSecret) {
+                throw new Error("firewall_event_identity_secret_unavailable");
+              }
+              const normalizedSource = normalizeFirewallNetwork(sourceIp).value;
+              const sourceIdentityHash = createHmac(
+                "sha256",
+                options.firewallSecret,
+              )
+                .update("novaedge:firewall:source:v1\0")
+                .update(normalizedSource)
+                .digest("hex");
+              options.firewallEvents.record({
+                organizationId: firewallSettings.organizationId,
+                applicationId: firewallSettings.proxyApplicationId,
+                policyId: decision.policyId,
+                hostname: selectedRoute.hostname,
+                ruleId: decision.ruleId,
+                policyVersion: decision.policyVersion,
+                action: decision.action,
+                sourceIdentityHash,
+                ipFamily: decision.sourceFamily,
+                matchedNetwork: decision.matchedNetwork,
+                method: (request.method ?? "OTHER").slice(0, 10),
+                normalizedPath: normalizedRequestPath.slice(0, 512),
+                correlationId: requestId.slice(0, 100),
+              });
+            }
+            if (decision.action === "BLOCK") {
+              statusCode = 403;
+              errorCategory = "firewall_blocked";
+              sendProxyError(response, requestId, statusCode, "firewall_blocked", addOutgoingBytes);
+              drainRequestBody();
+              return;
+            }
+          } catch (error) {
+            logger.error("Proxy firewall enforcement failed closed", {
+              requestId,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            statusCode = 503;
+            errorCategory = "firewall_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+        }
+
+        const apiSecurity = getProxyRouteApiSecurity(selectedRoute);
+        if (apiSecurity?.enabled) {
+          const method = request.method ?? "UNKNOWN";
+          const pathname = new URL(requestTarget, "http://proxy.invalid").pathname;
+          const parsedTarget = new URL(requestTarget, "http://proxy.invalid");
+          const operation = findApiOperation(apiSecurity, method, pathname);
+          const sourceIp = request.socket.remoteAddress;
+          const sourceIdentityHash = sourceIp && options.apiSecuritySecret
+            ? apiSourceIdentityHash(sourceIp, options.apiSecuritySecret)
+            : null;
+          const hasRequestBody = (contentLength ?? 0) > 0 ||
+            request.headers["transfer-encoding"] !== undefined;
+          const canInspectBody = operation !== null &&
+            (operation.requestBodyRequired || operation.requestBodySchema !== null ||
+              operation.requestContentTypes.length > 0) &&
+            !capturedRequestBody &&
+            hasRequestBody;
+          const mustCaptureForLimit = operation !== null &&
+            apiSecurity.mode === "ENFORCE" &&
+            !capturedRequestBody &&
+            hasRequestBody;
+          let apiBodyTooLarge = contentLength !== null &&
+            contentLength > apiSecurity.maxRequestBodyBytes;
+          const shouldCaptureBody = (canInspectBody || mustCaptureForLimit) &&
+            ((contentLength !== null && contentLength <= apiSecurity.maxRequestBodyBytes) ||
+              (contentLength === null && apiSecurity.mode === "ENFORCE"));
+          if (shouldCaptureBody) {
+            const chunks: Buffer[] = [];
+            let receivedBytes = 0;
+            const bodyCollected = await new Promise<"collected" | "too_large" | "aborted">(
+              (resolveBody) => {
+                let settled = false;
+                const finish = (value: "collected" | "too_large" | "aborted"): void => {
+                  if (settled) return;
+                  settled = true;
+                  resolveBody(value);
+                };
+                request.on("data", (chunk: Buffer) => {
+                  receivedBytes += chunk.length;
+                  if (receivedBytes > apiSecurity.maxRequestBodyBytes) {
+                    chunks.length = 0;
+                    finish("too_large");
+                    return;
+                  }
+                  chunks.push(Buffer.from(chunk));
+                });
+                request.once("end", () => finish("collected"));
+                request.once("aborted", () => finish("aborted"));
+              },
+            );
+            if (bodyCollected === "aborted") {
+              statusCode = 400;
+              errorCategory = "client_disconnected";
+              drainRequestBody();
+              return;
+            }
+            if (bodyCollected === "collected") {
+              capturedRequestBody = Buffer.concat(chunks, receivedBytes);
+            } else {
+              apiBodyTooLarge = true;
+              if (apiSecurity.mode === "ENFORCE") {
+                statusCode = 413;
+                errorCategory = "api_request_body_too_large";
+                sendProxyError(response, requestId, statusCode, "request_body_too_large", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+            }
+          }
+
+          const validation = validateApiRequest(
+            apiSecurity,
+            method,
+            pathname,
+            parsedTarget.searchParams,
+            request.headers,
+            capturedRequestBody,
+          );
+          const eventBase = {
+            organizationId: apiSecurity.organizationId,
+            applicationId: apiSecurity.proxyApplicationId,
+            policyId: apiSecurity.policyId,
+            hostname: apiSecurity.hostname,
+            endpointPattern: operation?.path ?? normalizeObservedRoute(pathname),
+            action: apiSecurity.mode,
+            method: method.slice(0, 10),
+            sourceIdentityHash: sourceIdentityHash ?? "",
+          } as const;
+          if (
+            apiSecurity.mode === "ENFORCE" &&
+            (!options.apiSecurityEvents || !sourceIdentityHash)
+          ) {
+            statusCode = 503;
+            errorCategory = "api_security_storage_unavailable";
+            sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+            drainRequestBody();
+            return;
+          }
+          if (options.apiSecurityEvents && sourceIdentityHash) {
+            try {
+              await options.apiSecurityEvents.record({
+                ...eventBase,
+                category: "endpoint_access",
+                windowMs: apiSecurity.endpointWindowMs,
+              });
+              const endpointCount = apiSecurity.mode === "ENFORCE"
+                ? await options.apiSecurityEvents.count({
+                  policyId: apiSecurity.policyId,
+                  hostname: apiSecurity.hostname,
+                  endpointPattern: eventBase.endpointPattern,
+                  category: "endpoint_access",
+                  sourceIdentityHash,
+                  windowMs: apiSecurity.endpointWindowMs,
+                })
+                : 0;
+              if (
+                apiSecurity.mode === "ENFORCE" &&
+                endpointCount > apiSecurity.endpointRequestThreshold
+              ) {
+                statusCode = 429;
+                errorCategory = "api_endpoint_threshold";
+                response.setHeader("Retry-After", String(Math.max(1, Math.ceil(apiSecurity.endpointWindowMs / 1000))));
+                sendProxyError(response, requestId, statusCode, "api_request_limited", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+              const authFailures = await options.apiSecurityEvents.count({
+                policyId: apiSecurity.policyId,
+                hostname: apiSecurity.hostname,
+                endpointPattern: eventBase.endpointPattern,
+                category: "auth_failure",
+                sourceIdentityHash,
+                windowMs: apiSecurity.authFailureWindowMs,
+              });
+              if (
+                apiSecurity.mode === "ENFORCE" &&
+                authFailures >= apiSecurity.authFailureThreshold
+              ) {
+                statusCode = 429;
+                errorCategory = "api_auth_failure_threshold";
+                response.setHeader("Retry-After", String(Math.max(1, Math.ceil(apiSecurity.authFailureWindowMs / 1000))));
+                sendProxyError(response, requestId, statusCode, "api_request_limited", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+            } catch (error) {
+              logger.error("API abuse state lookup failed", {
+                requestId,
+                errorType: error instanceof Error ? error.name : "UnknownError",
+              });
+              if (apiSecurity.mode === "ENFORCE") {
+                statusCode = 503;
+                errorCategory = "api_security_storage_unavailable";
+                sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+            }
+          }
+          if (!validation.valid || apiBodyTooLarge) {
+            let invalidRequestCount = 0;
+            if (options.apiSecurityEvents && sourceIdentityHash) {
+              try {
+                await options.apiSecurityEvents.record({
+                  ...eventBase,
+                  category: apiBodyTooLarge ? "request_body_too_large" : "invalid_schema_request",
+                  windowMs: apiSecurity.invalidRequestWindowMs,
+                });
+                invalidRequestCount = await options.apiSecurityEvents.count({
+                  policyId: apiSecurity.policyId,
+                  hostname: apiSecurity.hostname,
+                  endpointPattern: eventBase.endpointPattern,
+                  category: apiBodyTooLarge ? "request_body_too_large" : "invalid_schema_request",
+                  sourceIdentityHash,
+                  windowMs: apiSecurity.invalidRequestWindowMs,
+                });
+                if (apiBodyTooLarge) {
+                  invalidRequestCount += await options.apiSecurityEvents.count({
+                    policyId: apiSecurity.policyId,
+                    hostname: apiSecurity.hostname,
+                    endpointPattern: eventBase.endpointPattern,
+                    category: "invalid_schema_request",
+                    sourceIdentityHash,
+                    windowMs: apiSecurity.invalidRequestWindowMs,
+                  });
+                } else {
+                  invalidRequestCount += await options.apiSecurityEvents.count({
+                    policyId: apiSecurity.policyId,
+                    hostname: apiSecurity.hostname,
+                    endpointPattern: eventBase.endpointPattern,
+                    category: "request_body_too_large",
+                    sourceIdentityHash,
+                    windowMs: apiSecurity.invalidRequestWindowMs,
+                  });
+                }
+              } catch (error) {
+                logger.error("API schema violation event persistence failed safely", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
+                if (apiSecurity.mode === "ENFORCE") {
+                  statusCode = 503;
+                  errorCategory = "api_security_storage_unavailable";
+                  sendProxyError(response, requestId, statusCode, "protection_unavailable", addOutgoingBytes);
+                  if (!request.readableEnded) drainRequestBody();
+                  return;
+                }
+              }
+            }
+            if (apiSecurity.mode === "ENFORCE") {
+              if (invalidRequestCount >= apiSecurity.invalidRequestThreshold) {
+                statusCode = 429;
+                errorCategory = "api_invalid_request_threshold";
+                response.setHeader("Retry-After", String(Math.max(1, Math.ceil(apiSecurity.invalidRequestWindowMs / 1000))));
+                sendProxyError(response, requestId, statusCode, "api_request_limited", addOutgoingBytes);
+                if (!request.readableEnded) drainRequestBody();
+                return;
+              }
+              statusCode = apiBodyTooLarge || validation.reason === "request_body_too_large" ? 413 : 400;
+              errorCategory = "api_schema_violation";
+              sendProxyError(response, requestId, statusCode, "api_schema_violation", addOutgoingBytes);
+              if (!request.readableEnded) drainRequestBody();
+              return;
+            }
+          }
+          if (apiSecurity.expensivePathPrefixes.some((prefix) => pathname.startsWith(prefix))) {
+            if (options.apiSecurityEvents && sourceIdentityHash) {
+              void options.apiSecurityEvents.record({
+                ...eventBase,
+                category: "expensive_endpoint",
+                windowMs: apiSecurity.endpointWindowMs,
+              }).catch((error: unknown) => {
+                logger.error("API expensive endpoint event persistence failed safely", {
+                  requestId,
+                  errorType: error instanceof Error ? error.name : "UnknownError",
+                });
+              });
+            }
           }
         }
 

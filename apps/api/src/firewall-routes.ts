@@ -175,9 +175,10 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
       pipeline: [
         "DDOS",
         "BOT_MANAGEMENT",
-        "ADVANCED_FIREWALL",
         "RATE_LIMITING",
         "WAF",
+        "ADVANCED_FIREWALL",
+        "API_SECURITY",
         "CACHE",
         "ORIGIN",
       ],

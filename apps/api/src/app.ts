@@ -37,12 +37,28 @@ import { registerRateLimitRoutes } from "./rate-limit-routes.js";
 import { registerDdosRoutes } from "./ddos-routes.js";
 import { registerBotManagementRoutes } from "./bot-management-routes.js";
 import { registerFirewallRoutes } from "./firewall-routes.js";
+import { registerApiSecurityRoutes } from "./api-security-routes.js";
+import { registerJobQueueRoutes } from "./job-queue-routes.js";
+import { registerEmailRoutes } from "./email-routes.js";
+import { registerSupportRoutes } from "./support-routes.js";
 import { resolveAuthentication } from "./auth.js";
 import { evaluateRateLimit, PostgresRateLimitStorage, type RateLimitPolicyConfig } from "./rate-limit-engine.js";
+import {
+  createServiceMetrics,
+  instrumentFastifyServer,
+} from "./metrics.js";
+import { isClamAvReady } from "./support-attachment-scanner.js";
+
+const drainingServers = new WeakSet<FastifyInstance>();
+
+export function markServerDraining(server: FastifyInstance): void {
+  drainingServers.add(server);
+}
 
 export function createAppServer(
   config: AppConfig,
   prisma: PrismaClient,
+  service: "api" | "worker" = "api",
 ): FastifyInstance {
   const server = Fastify({
     trustProxy: false,
@@ -63,7 +79,10 @@ export function createAppServer(
           "req.body.newPassword",
           "req.body.refreshToken",
           "req.body.token",
+          "req.body.code",
           "req.body.apiKey",
+          "req.body.smtpPassword",
+          "req.body.otp",
           "req.body.zoneFile",
           "req.body.content",
         ],
@@ -71,7 +90,6 @@ export function createAppServer(
       },
     },
   });
-
   server.decorate("prisma", prisma);
   server.decorate("appConfig", config);
   const authoritativeZoneManager =
@@ -83,6 +101,21 @@ export function createAppServer(
     config.authoritativeDnsPort,
     config.authoritativeDnsPort,
   );
+  if (config.metricsEnabled) {
+    instrumentFastifyServer(
+      server,
+      createServiceMetrics(service, config.instanceId, prisma, {
+        attachmentScannerReady: () => isClamAvReady({
+          host: config.clamAvHost,
+          port: config.clamAvPort,
+          timeoutMs: Math.min(config.clamAvTimeoutMs, 1_000),
+        }),
+        authoritativeDnsStatus: () => config.authoritativeDnsEnabled
+          ? authoritativeDnsServer.getStatus()
+          : null,
+      }),
+    );
+  }
   server.decorate("authoritativeZoneManager", authoritativeZoneManager);
   server.decorate("authoritativeDnsServer", authoritativeDnsServer);
   server.decorateRequest("auth", null);
@@ -318,30 +351,66 @@ export function createAppServer(
   server.get(
     "/health/live",
     { schema: { hide: true } },
-    async () => ({ status: "ok" }),
+    async () => ({ status: "ok", instanceId: config.instanceId }),
   );
   server.get(
     "/api/v1/health/live",
     { schema: { tags: ["Health"], summary: "Check process liveness" } },
-    async () => ({ status: "ok" }),
+    async () => ({ status: "ok", instanceId: config.instanceId }),
   );
 
   const readinessHandler = async (
     _request: unknown,
     reply: import("fastify").FastifyReply,
-  ): Promise<{ status: string } | void> => {
+  ): Promise<{ status: string; instanceId: string; attachmentScanner?: string } | void> => {
+    if (drainingServers.has(server)) {
+      reply.code(503).send({ status: "draining", instanceId: config.instanceId });
+      return;
+    }
     try {
       await prisma.$queryRaw`SELECT 1`;
-      return { status: "ready" };
     } catch (error) {
       logSafeError(server, reply.request.id, error);
-      reply.code(503).send({ status: "not_ready" });
+      reply.code(503).send({
+        status: "not_ready",
+        instanceId: config.instanceId,
+        dependency: "database",
+      });
+      return;
+    }
+    try {
+      const attachmentScannerReady = await isClamAvReady({
+        host: config.clamAvHost,
+        port: config.clamAvPort,
+        timeoutMs: Math.min(config.clamAvTimeoutMs, 1_000),
+      });
+      if (attachmentScannerReady) {
+        return {
+          status: "ready",
+          instanceId: config.instanceId,
+          attachmentScanner: "ready",
+        };
+      }
+      reply.code(503).send({
+        status: "not_ready",
+        instanceId: config.instanceId,
+        dependency: "attachment_scanner",
+        attachmentScanner: "unavailable",
+      });
+    } catch (error) {
+      logSafeError(server, reply.request.id, error);
+      reply.code(503).send({
+        status: "not_ready",
+        instanceId: config.instanceId,
+        dependency: "attachment_scanner",
+        attachmentScanner: "unavailable",
+      });
     }
   };
   server.get("/health/ready", { schema: { hide: true } }, readinessHandler);
   server.get(
     "/api/v1/health/ready",
-    { schema: { tags: ["Health"], summary: "Check database readiness" } },
+    { schema: { tags: ["Health"], summary: "Check database and attachment scanner readiness" } },
     readinessHandler,
   );
   server.get(
@@ -374,6 +443,10 @@ export function createAppServer(
   server.register(registerDdosRoutes, { prefix: "/api/v1" });
   server.register(registerBotManagementRoutes, { prefix: "/api/v1" });
   server.register(registerFirewallRoutes, { prefix: "/api/v1" });
+  server.register(registerApiSecurityRoutes, { prefix: "/api/v1" });
+  server.register(registerJobQueueRoutes, { prefix: "/api/v1" });
+  server.register(registerEmailRoutes, { prefix: "/api/v1" });
+  server.register(registerSupportRoutes, { prefix: "/api/v1" });
   server.register(registerTlsCertificateRoutes);
 
   server.addHook("onReady", async () => {

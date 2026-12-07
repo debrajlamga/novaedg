@@ -341,6 +341,45 @@ Protect customer accounts, domain control, provider credentials, origin systems,
   was withheld. Docker builds and npm audit were additionally blocked by
   package/container registry network resolution or connection errors. These
   environmental failures were not bypassed.
+- M14.5.2 resolved the observed diff by mapping Prisma relations/indexes to
+  their existing migration-created names, including PostgreSQL's 63-byte
+  identifier truncation, declaring the existing Bot/TLS indexes and Bot policy
+  uniqueness, and expressing M10's existing WAF `CURRENT_TIMESTAMP` defaults
+  with `@default(now())`. It did not alter existing migration files or add
+  database DDL. A fresh PostgreSQL 17.12 instance applied all 30 migrations;
+  guarded status was current and guarded diff reported no differences.
+- M14.5.2 registry checks resolved npm/Docker Hub DNS and HTTPS connectivity;
+  npm audit passed with zero vulnerabilities. The runtime Docker build still
+  failed because downloading `yaml-2.9.1.tgz` ended with `ECONNRESET`.
+  Registry-dependent image builds remain a Gate #1 blocker; Gate #2 was not
+  run. Do not retry repeatedly or relax verification.
+- M14.5.3 recovered the package transfer and independently verified
+  `yaml-2.9.1.tgz` against the lockfile SHA-512. A bounded Docker install
+  attempt also reported `ETIMEDOUT` while reading from the registry; a later
+  normal build completed both npm install stages with zero vulnerabilities.
+  The remaining deterministic failure was a missing build-context copy of
+  `apps/api/scripts/database-safety.mjs`, imported by Prisma config. The
+  Dockerfile now copies that exact script; no TLS verification, dependency
+  integrity or network security setting was bypassed. Runtime, worker, Web and
+  migration targets all built.
+- M14.5.3 used a fresh labeled PostgreSQL 17.12 disposable instance and
+  guarded migration deploy/status/diff. Both consecutive full workspace gates
+  passed (API 218/218, Web 10/10, database safety 12/12, no skips; npm audit
+  zero vulnerabilities). An initial disposable-container port mismatch was
+  rejected by the existing identity guard before writes; correcting only the
+  run's container listener configuration made the full checks pass. The
+  database identity was rechecked before removing this run's container,
+  volume, network and private environment files. No changes were made to
+  database safety assertions.
+- M14.6 source/test review found no confirmed firewall defect. Existing
+  evidence verifies IPv4/IPv6 and CIDR normalization, deterministic priorities,
+  tenant/RBAC and cross-tenant isolation, history/rollback, privacy-safe event
+  persistence/analytics, runtime snapshots and hash/generation acknowledgement
+  state, fail-closed proxy enforcement, cache/origin ordering and spoofed
+  forwarded-header isolation. No M14 application or migration source was
+  changed during M14.6. The live API was stopped during the browser recheck,
+  so authenticated browser CRUD/activation could not be repeated; prior
+  unchanged-code evidence is reused, not extended.
 - Safe local workflow: provision a unique disposable PostgreSQL test database
   per run; read its system identifier from a read-only identity query; export
   matching `TEST_DATABASE_*` metadata and set `DATABASE_URL` to the same test
@@ -349,5 +388,105 @@ Protect customer accounts, domain control, provider credentials, origin systems,
   raw `prisma migrate` or `prisma db` commands.
 - Preserve the M14 application-data impact as **UNKNOWN / INSUFFICIENT
   EVIDENCE**. These safeguards prevent future ambiguous selection; they do not
-  recover or establish the pre-incident data state. M14.5.1 did not contact or
-  modify `novaedge_m2_dev`; M15 remains unstarted.
+  recover or establish the pre-incident data state. M14.5.1, M14.5.2 and
+  M14.5.3 did not contact or modify `novaedge_m2_dev`; that M14.6 checkpoint
+  preceded M15 implementation.
+
+## M15 API Security
+
+- Preserve the mandatory order: DDoS -> Bot Management -> Rate Limiting -> WAF
+  -> Advanced Firewall -> API Security -> Cache -> Origin. API validation must
+  run before cache lookup and origin forwarding; no existing protection may be
+  bypassed.
+- Discovery records only genuine completed proxy traffic. Bound route counts,
+  retained content types/status buckets, cleanup batches and retention. Keep
+  discovery tenant/application scoped; distinguish observed endpoints from
+  endpoints matched by an enabled, acknowledged OpenAPI schema.
+- Limit OpenAPI source size, operation count, structural depth and reference
+  expansion. Reject external references and unsafe regular expressions. Do not
+  claim complete OpenAPI or JSON Schema conformance unless the supported
+  keywords and semantics are implemented and tested.
+- Bound request-body inspection and preserve streaming where inspection is not
+  required. Validate methods, paths/parameters, content type and only supported
+  JSON constraints. Malformed/oversized requests must not bypass enforcement
+  or reach cache/origin when enforcement is acknowledged. Monitoring must not
+  be presented as blocking.
+- Scope counters/events by organization, application, policy, endpoint and
+  HMAC-derived source identity; never persist raw IP addresses, authorization
+  material, cookies or request bodies. Bound event cardinality and retention;
+  enforce deterministically and fail closed when enforcement state is
+  unavailable.
+- Audit policy/schema writes and rollback; rollback creates a new pending
+  version. Persist ACTIVE state only after the actual runtime acknowledges the
+  exact desired generation and application hash. Stale, empty or failed
+  acknowledgements must not activate state.
+- The local M15 implementation has focused API, proxy, tenant/RBAC, rollback,
+  stale/matching acknowledgement, worker-restart, dashboard and responsive
+  tests. A focused review found and the implementation corrected incomplete
+  header/cookie enum, numeric-bound and string-constraint validation, and an
+  enforcement-mode chunked-body size-limit gap for matched operations without
+  a declared body schema. Regression tests cover both fixes. The 2026-12-05
+  local recheck passed proxy/API-security 140/140,
+  Web 11/11, database-safety 12/12, API/Web typecheck, lint and builds, Prisma
+  validation, Compose validation and `npm audit` (0 vulnerabilities). The
+  database-backed API 226/226 and disposable-migration evidence is from the
+  previously recorded isolated run, not this recheck. M15.2 Gate #1 and
+  consecutive Gate #2 passed locally with no source changes: API 228/228,
+  Web 11/11, database-safety 12/12 and proxy/API-security 140/140, with
+  migration, build, lint, audit and Compose checks passing. No eligible
+  verified hostname or deployed runtime was available for live activation;
+  local acknowledgement tests are not live runtime acknowledgement, public
+  activation or external verification.
+
+## M17.1 Worker Authentication and Queue Reliability
+
+- Authenticate each worker with its own high-entropy credential before
+  privileged queue operations. A caller-supplied worker ID or persisted
+  heartbeat alone is not authentication. Store only a cryptographic digest of
+  the secret; never expose tokens in logs or queue APIs.
+- Permit bounded credential rotation overlap and explicit credential or worker
+  revocation. Reject missing, expired, invalid, or revoked credentials
+  fail-closed. Recheck authentication transactionally with privileged queue
+  state changes so concurrent revocation cannot authorize a stale operation.
+- Fence job completion, failure and lease renewal with the active lease token
+  and expiry. Database errors must not produce success-shaped job state; retry
+  only bounded transient failures, then preserve state for lease recovery.
+- M17.1 locally verified credential lifecycle, independent process crash and
+  lease recovery, stale-result rejection, disposable PostgreSQL outage recovery,
+  two-process claims, worker-specific heartbeats, and bounded per-process
+  resource measurements. Two consecutive full workspace gates passed.
+- This establishes neither per-worker PostgreSQL roles nor cross-region/global
+  queue consistency. Only two worker processes and one local disposable
+  PostgreSQL instance were tested; no production or 50–70 million customer
+  capacity is claimed.
+
+## M18 Native Email
+
+- SMTP submission is not an open relay: require STARTTLS before AUTH, require
+  an active tenant credential and verified sender domain, and reject
+  unauthenticated or cross-tenant sender use. Bound clients, command/header
+  lengths, recipients, message size, parsing time and tenant/domain quotas.
+- Parse MIME with a maintained parser, reject unsafe header injection and
+  unsupported attachments, and rebuild outbound mail from validated fields.
+  Do not fetch message-supplied URLs. Redact authentication material, tokens,
+  message content and DKIM private keys from logs and API responses.
+- Store message content and DKIM private keys only as authenticated,
+  versioned-encryption ciphertext. Store SMTP credentials as password hashes
+  and account verification/OTP/reset/email-change tokens as protected,
+  single-use values with explicit expiry and bounded attempts.
+- Queue submission atomically with the persistent job. Enforce tenant and
+  recipient-domain quotas, idempotency, bounded retries, lease fencing and
+  safe retry/dead-letter semantics. A queue response means only persisted
+  acceptance; remote MX acceptance does not prove inbox delivery.
+- Direct-MX delivery must resolve MX preference order, reject unsafe/private
+  destinations, pin the selected public address, require STARTTLS and validate
+  the certificate chain and MX hostname. DNS and connection retries must be
+  bounded. Do not retry permanent SMTP failures as transient.
+- SPF/DKIM/DMARC status must reflect observed DNS records. Syntax checks and
+  alignment diagnostics are not full SPF evaluation, aggregate DMARC
+  processing, public-domain activation or deliverability evidence.
+- Keep email verification email-only. Never add mandatory phone collection,
+  SMS delivery or mobile OTP.
+- Local M18 tests use only controlled SMTP fixtures and guarded disposable
+  PostgreSQL. No Internet email, production sender domain, reverse DNS, mail
+  IP reputation or inbox placement is implied by these tests.
