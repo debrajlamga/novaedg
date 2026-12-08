@@ -35,8 +35,10 @@ test("persistent queue claims are atomic, idempotent, retryable, and recover exp
   const organizationId = randomUUID();
   const otherOrganizationId = randomUUID();
   const runId = randomUUID();
+  const globalWorkerId = `m23-global-${runId.slice(0, 8)}`;
   let organizationCreated = false;
   let otherOrganizationCreated = false;
+  let globalWorkerCreated = false;
   let userId: string | undefined;
   let app: ReturnType<typeof createAppServer> | undefined;
   let queueWorker: ReturnType<typeof startPersistentQueueWorker> | undefined;
@@ -264,19 +266,35 @@ test("persistent queue claims are atomic, idempotent, retryable, and recover exp
         ({ id }) => id === retryable.job.id,
       ),
     );
+    await verifyTestDatabaseIdentity(primary, databaseUrl);
+    await primary.queueWorkerHeartbeat.create({
+      data: {
+        id: globalWorkerId,
+        concurrency: 4,
+        activeJobs: 3,
+        processId: 23,
+      },
+    });
+    globalWorkerCreated = true;
     const overviewResponse = await app.inject({
       method: "GET",
       url: `/api/v1/organizations/${organizationId}/jobs/overview`,
       headers,
     });
     assert.equal(overviewResponse.statusCode, 200);
-    const counts = overviewResponse.json<{ counts: Record<string, number> }>().counts;
+    const overview = overviewResponse.json<{
+      counts: Record<string, number>;
+      workers?: unknown;
+    }>();
+    const counts = overview.counts;
     assert.equal(Object.keys(counts).length, 7);
     assert.equal(counts.QUEUED, 0);
     assert.equal(counts.RUNNING, 0);
     assert.equal(counts.RETRY_SCHEDULED, 0);
     assert.equal(counts.FAILED, 0);
     assert.equal(counts.CANCELLED, 0);
+    assert.equal("workers" in overview, false);
+    assert.equal(JSON.stringify(overview).includes(globalWorkerId), false);
     assert.equal(
       (await app.inject({
         method: "GET",
@@ -460,6 +478,12 @@ test("persistent queue claims are atomic, idempotent, retryable, and recover exp
   } finally {
     try {
       if (queueWorker) await queueWorker.stop();
+      if (globalWorkerCreated) {
+        await verifyTestDatabaseIdentity(primary, databaseUrl);
+        await primary.queueWorkerHeartbeat.delete({
+          where: { id: globalWorkerId },
+        });
+      }
       if (queueWorkerId) {
         await verifyTestDatabaseIdentity(primary, databaseUrl);
         await revokeQueueWorkerIdentity(primary, queueWorkerId);

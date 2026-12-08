@@ -30,6 +30,7 @@
 | M20 | Multi-server infrastructure and high-availability foundation | two independent API processes, shared guarded state, health-aware ingress failover/no unsafe replay, explicit pool/drain controls, protected metrics, release-manifest validation, architecture/runbooks, guarded database and two consecutive workspace gates; no public HA/capacity claim |
 | M21 | Production observability and monitoring foundation | real API/database/queue/email/proxy/security/DNS/scanner/host signals; protected Prometheus/Grafana provisioning; service/readiness probes and actionable Prometheus alerts; bounded cardinality; locally validated without production deployment |
 | M22 | Backup, disaster recovery and database resilience | PostgreSQL-native scheduled full backups, age encryption, WAL archiving, configurable retention, protected local/S3 adapters, verified isolated restore/PITR, failure/retry/retention and cleanup evidence; no off-site or production-recovery claim without a configured verified destination |
+| M23 | Production security hardening and zero-trust foundation | Audit M0–M22 security controls, remediate confirmed tenant/auth/service-boundary issues, add focused regressions and two guarded local gates; production security and independent penetration testing remain separate acceptance |
 | Post-M15 | Production hardening, backup/restore, load/security tests, DR, release | readiness checklist signed off; no unverified claims |
 | Expansion A | Load balancing, advanced WAF/bots, waiting room, tunnel, Zero Trust | module-specific design/security/infra gate |
 | Expansion B | Workers, workflows, containers/sandboxes, Pages/hosting | secure multi-tenant runtime and isolation gate |
@@ -512,3 +513,22 @@
   `novaedge_m2_dev` was not contacted or modified; M23 was not started. See
   [M22 architecture](docs/M22_BACKUP_DISASTER_RECOVERY.md) and
   [restore guide](backup/RESTORE.md).
+
+- **M23 — Production security hardening and zero-trust foundation: PARTIAL.**
+  A defensive M0–M22 review confirmed one MEDIUM tenant exposure: the
+  organization jobs overview returned global worker identifiers and
+  heartbeats. The route and customer UI now omit global worker telemetry; the
+  guarded queue integration regression proves a global worker identifier is
+  absent from a member's response. Focused integration passed 1/1; Gate #1 and
+  immediate unchanged-source Gate #2 each passed API 270/270, release-manifest
+  4/4, Web 11/11 and database-safety 12/12 with zero skips, typecheck/lint and
+  builds; both disposable primary/shadow pairs had 36 migrations and clean
+  schema diffs. `npm audit --audit-level=low` reported zero known npm
+  vulnerabilities at check time. This scoped review does not certify all
+  M0–M22 code: MFA, independent penetration testing, production TLS/secret
+  custody, signed supply-chain provenance, off-site recovery and external
+  network protections remain incomplete or unverified. M14 remains
+  **UNKNOWN / INSUFFICIENT EVIDENCE**; `novaedge_m2_dev` was not contacted or
+  modified. See [M23 security architecture](docs/M23_SECURITY_ARCHITECTURE.md),
+  [audit](docs/M23_SECURITY_AUDIT.md), [threat model](docs/M23_THREAT_MODEL.md)
+  and [test report](docs/M23_SECURITY_TEST_REPORT.md). M23 is not complete.

@@ -3,6 +3,25 @@
 Changes are recorded by milestone. This changelog does not imply a production
 release or availability of product infrastructure.
 
+## 2026-12-07 — M23 local security hardening (partial)
+
+- A defensive M0–M22 review confirmed one MEDIUM tenant exposure: organization
+  members could view fleet-global queue-worker identifiers, status and
+  heartbeat/capacity details in their jobs overview.
+- Removed global worker telemetry from the tenant overview and dashboard.
+  Added a guarded PostgreSQL regression that verifies an existing global
+  heartbeat identifier is not present in the organization response.
+- Focused queue integration passed 1/1. Gate #1 and immediate unchanged-source
+  Gate #2 each passed API 270/270, release-manifest 4/4, Web 11/11 and
+  database-safety 12/12, zero skips; typecheck, lint, builds, 36 migrations
+  and clean guarded schema diffs passed. `npm audit --audit-level=low`
+  reported zero known vulnerabilities at check time.
+- M23 remains PARTIAL. No production deployment or independent penetration
+  test occurred; MFA, production key custody, signed build provenance,
+  off-site recovery and external network defenses remain incomplete or
+  unverified. M14 remains UNKNOWN / INSUFFICIENT EVIDENCE; `novaedge_m2_dev`
+  was not contacted or modified. No commit or push was performed.
+
 ## 2026-12-08 — M22 local backup and recovery acceptance
 
 - Verified an age-encrypted PostgreSQL-native full backup with

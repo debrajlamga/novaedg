@@ -60,25 +60,11 @@ export async function registerJobQueueRoutes(
         request.params.organizationId,
       );
       if (!member) return;
-      const [grouped, workers] = await Promise.all([
-        server.prisma.persistentJob.groupBy({
-          by: ["status"],
-          where: { organizationId: request.params.organizationId },
-          _count: { _all: true },
-        }),
-        server.prisma.queueWorkerHeartbeat.findMany({
-          orderBy: [{ lastHeartbeatAt: "desc" }, { id: "asc" }],
-          take: 100,
-          select: {
-            id: true,
-            status: true,
-            concurrency: true,
-            activeJobs: true,
-            startedAt: true,
-            lastHeartbeatAt: true,
-          },
-        }),
-      ]);
+      const grouped = await server.prisma.persistentJob.groupBy({
+        by: ["status"],
+        where: { organizationId: request.params.organizationId },
+        _count: { _all: true },
+      });
       const counts = {
         QUEUED: 0,
         RUNNING: 0,
@@ -91,17 +77,8 @@ export async function registerJobQueueRoutes(
       for (const { status, _count } of grouped) {
         counts[status] = _count._all;
       }
-      const healthyWorkers = workers.map((worker) => ({
-        ...worker,
-        health:
-          worker.status !== "STOPPED" &&
-          Date.now() - worker.lastHeartbeatAt.getTime() <= 90_000
-            ? "HEALTHY"
-            : "STALE",
-      }));
       return reply.send({
         counts,
-        workers: healthyWorkers,
         updatedAt: new Date(),
       });
     },

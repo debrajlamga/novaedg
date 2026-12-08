@@ -254,3 +254,32 @@ in [M1_TASKS.md](M1_TASKS.md), [M1_DECISIONS.md](M1_DECISIONS.md) and
   consecutively with no source changes between them: API 176/176, Web 10/10,
   proxy/WAF 98/98, 79 routes and zero audit vulnerabilities. Public deployment
   and external attack certification remain out of scope.
+
+## M23 — Production Security Hardening & Zero Trust Foundation
+
+**Status: PARTIAL — local finding fixed and gates passed; production security
+and independent penetration testing remain outstanding.**
+
+A defensive M0–M22 review confirmed one MEDIUM tenant exposure: organization
+members could see fleet-global worker identifiers, status, concurrency, active
+jobs and heartbeat times in the organization jobs overview. The endpoint and
+customer dashboard no longer expose worker fleet data. A guarded PostgreSQL
+regression inserts a global heartbeat and verifies that the tenant overview
+does not return worker data or its identifier. The focused queue integration
+passed 1/1.
+
+Gate #1 and immediate unchanged-source Gate #2 each passed `npm run check`:
+API 270/270, release-manifest 4/4, Web 11/11, database-safety 12/12, zero
+skips; typecheck, lint and production builds passed. Each isolated primary/
+shadow pair had 36 migrations current and a clean guarded schema diff.
+`npm audit --audit-level=low` reported zero known npm vulnerabilities at the
+time of the check.
+
+This scoped review is not a full formal verification of M0–M22. Customer and
+staff MFA, independent penetration testing, production secret/key custody,
+signed supply-chain provenance, off-site backup, external TLS/network
+verification and L3/L4 DDoS remain incomplete or unverified. No production
+deployment occurred. M14 remains **UNKNOWN / INSUFFICIENT EVIDENCE**;
+`novaedge_m2_dev` was not contacted or modified. See [M23 architecture](M23_SECURITY_ARCHITECTURE.md),
+[audit](M23_SECURITY_AUDIT.md), [threat model](M23_THREAT_MODEL.md) and
+[security test report](M23_SECURITY_TEST_REPORT.md).

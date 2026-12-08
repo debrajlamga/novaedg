@@ -44,15 +44,6 @@ interface QueueAttempt {
 
 interface QueueOverview {
   readonly counts: Partial<Record<JobStatus, number>>;
-  readonly workers: readonly {
-    readonly id: string;
-    readonly status: string;
-    readonly concurrency: number;
-    readonly activeJobs: number;
-    readonly startedAt: string;
-    readonly lastHeartbeatAt: string;
-    readonly health: "HEALTHY" | "STALE";
-  }[];
 }
 
 function canWriteJobs(role: string | undefined): boolean {
@@ -164,7 +155,7 @@ export function BackgroundJobsDashboard() {
         <div>
           <p className="eyebrow">Operations</p>
           <h1>Background jobs</h1>
-          <p>Persisted queue state, worker heartbeats, and bounded execution history.</p>
+          <p>Organization-scoped queue state and bounded execution history.</p>
         </div>
         <button className="button button--outline" type="button" onClick={() => void load()}>
           Refresh
@@ -182,26 +173,6 @@ export function BackgroundJobsDashboard() {
             </article>
           ))}
         </div>
-      </section>
-
-      <section className="dashboard-card" aria-label="Background workers">
-        <div className="dashboard-card__heading"><h2>Workers</h2></div>
-        {!overview ? (
-          <p>Loading worker health...</p>
-        ) : overview.workers.length === 0 ? (
-          <p>No worker heartbeat has been recorded.</p>
-        ) : (
-          <ul>
-            {overview.workers.map((worker) => (
-              <li key={worker.id}>
-                <strong>{worker.id.slice(0, 8)}</strong>
-                {" — "}{worker.health.toLowerCase()} / {worker.status.toLowerCase()}
-                {" · "}{worker.activeJobs}/{worker.concurrency} active
-                {" · heartbeat "}{formatDate(worker.lastHeartbeatAt)}
-              </li>
-            ))}
-          </ul>
-        )}
       </section>
 
       <section className="dashboard-card" aria-label="Job list">
