@@ -44,6 +44,7 @@ function startInstance(
         NODE_ENV: "test",
         DEPLOYMENT_ENVIRONMENT: "test",
         DATABASE_URL: databaseUrl,
+        TEST_DATABASE_URL: databaseUrl,
         JWT_SECRET: jwtSecret,
         CORS_ORIGINS: origin,
         EMAIL_VERIFICATION_REQUIRED: "false",

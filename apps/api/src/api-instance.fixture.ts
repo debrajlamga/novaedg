@@ -22,6 +22,7 @@ async function main(): Promise<void> {
   process.once("SIGTERM", shutdown);
 }
 
-main().catch(() => {
+main().catch((error: unknown) => {
+  process.stderr.write(`fixture startup failed: ${error instanceof Error ? error.message : String(error)}\n`);
   process.exitCode = 1;
 });
