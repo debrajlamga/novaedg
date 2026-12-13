@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { execFileSync } from "node:child_process";
 import { spawn, type ChildProcess } from "node:child_process";
 import { createInterface } from "node:readline";
 import { setTimeout as delay } from "node:timers/promises";
@@ -52,40 +51,93 @@ interface ThrottledRelay {
 
 const queueTypeFilter = { jobTypes: ["NATIVE_STORAGE_REPLICATION"] as const };
 
-function stopNativePostgres(databaseUrl: string): void {
-  const parsedUrl = new URL(databaseUrl);
-  const databaseName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
-  execFileSync(
-    "psql",
-    [
-      "-h", parsedUrl.hostname,
-      "-p", parsedUrl.port || "5432",
-      "-U", decodeURIComponent(parsedUrl.username),
-      "-d", databaseName,
-      "-v", "ON_ERROR_STOP=1",
-      "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid();",
-    ],
-    { stdio: "ignore" },
-  );
+async function stopNativePostgres(
+  adminDatabaseUrl: string,
+  outageUser: string,
+): Promise<void> {
+  // Simulate a database outage for the test database user: refuse new
+  // logins for that user and terminate its live backends. Runs over a
+  // dedicated admin connection so the test process can restore access.
+  // Uses the pg driver instead of psql/pg_isready binaries so the test
+  // also runs on CI runners without PostgreSQL client tools.
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: adminDatabaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(`ALTER USER "${outageUser.replaceAll('"', '""')}" NOLOGIN`);
+    await client.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+      [outageUser],
+    );
+  } finally {
+    await client.end();
+  }
+}
+
+async function restoreNativePostgres(
+  adminDatabaseUrl: string,
+  outageUser: string,
+): Promise<void> {
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: adminDatabaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(`ALTER USER "${outageUser.replaceAll('"', '""')}" LOGIN`);
+  } finally {
+    await client.end();
+  }
+}
+
+async function createOutageAdmin(
+  databaseUrl: string,
+  runId: string,
+): Promise<{ user: string; databaseUrl: string }> {
+  const { Client } = await import("pg");
+  const user = `outage_admin_${runId.replaceAll("-", "").slice(0, 12)}`;
+  const password = "outage-admin-test-password";
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(
+      `CREATE USER "${user}" WITH PASSWORD '${password.replaceAll("'", "''")}' LOGIN SUPERUSER`,
+    );
+    const parsed = new URL(databaseUrl);
+    parsed.username = user;
+    parsed.password = password;
+    return { user, databaseUrl: parsed.toString() };
+  } finally {
+    await client.end();
+  }
+}
+
+async function dropOutageAdmin(databaseUrl: string, user: string): Promise<void> {
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+      [user],
+    );
+    await client.query(`DROP USER IF EXISTS "${user.replaceAll('"', '""')}"`);
+  } finally {
+    await client.end();
+  }
 }
 
 async function waitForNativePostgres(databaseUrl: string): Promise<void> {
-  const parsedUrl = new URL(databaseUrl);
-  const databaseName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
+  // Poll with the pg driver instead of the pg_isready binary so the
+  // test also runs on CI runners without PostgreSQL client tools.
+  const { Client } = await import("pg");
   for (let attempt = 0; attempt < 30; attempt += 1) {
+    const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 1_000 });
     try {
-      execFileSync(
-        "pg_isready",
-        [
-          "-h", parsedUrl.hostname,
-          "-p", parsedUrl.port || "5432",
-          "-U", decodeURIComponent(parsedUrl.username),
-          "-d", databaseName,
-        ],
-        { stdio: "ignore" },
-      );
+      await client.connect();
+      await client.query("SELECT 1");
+      await client.end();
       return;
     } catch {
+      await client.end().catch(() => undefined);
       await delay(500);
     }
   }
@@ -436,6 +488,8 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
   );
   let organizationCreated = false;
   let databaseConnectionRefreshed = true;
+  const outageAdmin = await createOutageAdmin(databaseUrl, runId);
+  const outageUser = decodeURIComponent(new URL(databaseUrl).username);
   let nodeA: RunningNode | undefined;
   let nodeB: RunningNode | undefined;
   let transferRelay: ThrottledRelay | undefined;
@@ -463,6 +517,7 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
     throw new Error("PostgreSQL identity verification timed out after restart");
   };
   t.after(async () => {
+    await restoreNativePostgres(outageAdmin.databaseUrl, outageUser).catch(() => undefined);
     if (transferRelay) {
       await transferRelay.close();
       transferRelay = undefined;
@@ -478,6 +533,7 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
     await revokeQueueWorkerIdentity(primary, dbWorker.workerId);
     await revokeQueueWorkerIdentity(primary, scopedWorker.workerId);
     await Promise.all([primary.$disconnect(), secondary.$disconnect()]);
+    await dropOutageAdmin(databaseUrl, outageAdmin.user).catch(() => undefined);
     await rm(nodeRoot, { recursive: true, force: true });
   });
 
@@ -650,7 +706,7 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
   );
   assert.equal(activeOutageOwner?.id, activeOutageJob.job.id);
   assert.ok(activeOutageOwner?.leaseToken);
-  stopNativePostgres(databaseUrl);
+  await stopNativePostgres(outageAdmin.databaseUrl, outageUser);
   let activeLeaseDatabaseStopped = true;
   databaseConnectionRefreshed = false;
   try {
@@ -664,11 +720,13 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
       ),
     );
     activeLeaseDatabaseStopped = false;
+    await restoreNativePostgres(outageAdmin.databaseUrl, outageUser);
     await waitForNativePostgres(databaseUrl);
     await refreshDatabaseConnection();
   } finally {
     if (activeLeaseDatabaseStopped) {
       activeLeaseDatabaseStopped = false;
+      await restoreNativePostgres(outageAdmin.databaseUrl, outageUser).catch(() => undefined);
     }
     if (!databaseConnectionRefreshed) await refreshDatabaseConnection();
   }
@@ -777,7 +835,7 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
   await stopNode(nodeB);
   nodeB = undefined;
   const uploadPath = "/v1/objects";
-  stopNativePostgres(databaseUrl);
+  await stopNativePostgres(outageAdmin.databaseUrl, outageUser);
   let databaseStopped = true;
   databaseConnectionRefreshed = false;
   let outboxRequestId: string | undefined;
@@ -840,11 +898,13 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
   );
   assert.notEqual(workerRestartDuringDatabaseOutage.child.exitCode, 0);
   databaseStopped = false;
+  await restoreNativePostgres(outageAdmin.databaseUrl, outageUser);
   await waitForNativePostgres(databaseUrl);
   await refreshDatabaseConnection();
   } finally {
     if (databaseStopped) {
       databaseStopped = false;
+      await restoreNativePostgres(outageAdmin.databaseUrl, outageUser).catch(() => undefined);
     }
     if (!databaseConnectionRefreshed) await refreshDatabaseConnection();
   }
@@ -1081,7 +1141,7 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
   let destinationHiddenDuringOutage = false;
   let interruptedTemporaryFilesCleaned = false;
   try {
-    stopNativePostgres(databaseUrl);
+    await stopNativePostgres(outageAdmin.databaseUrl, outageUser);
     transferDatabaseStopped = true;
     databaseConnectionRefreshed = false;
 
@@ -1165,11 +1225,13 @@ test("PostgreSQL coordinates native replication claims, fencing, retries, and pr
     await stopNode(nodeA);
     nodeA = undefined;
     transferDatabaseStopped = false;
+    await restoreNativePostgres(outageAdmin.databaseUrl, outageUser);
     await waitForNativePostgres(databaseUrl);
     await refreshDatabaseConnection();
   } finally {
     if (transferDatabaseStopped) {
       transferDatabaseStopped = false;
+      await restoreNativePostgres(outageAdmin.databaseUrl, outageUser).catch(() => undefined);
     }
     if (!databaseConnectionRefreshed) await refreshDatabaseConnection();
   }

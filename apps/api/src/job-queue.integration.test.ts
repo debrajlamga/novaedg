@@ -406,14 +406,18 @@ test("persistent queue claims are atomic, idempotent, retryable, and recover exp
     await verifyTestDatabaseIdentity(primary, databaseUrl);
     await primary.queueWorkerHeartbeat.delete({ where: { id: workerCredentials!.workerId } });
 
+    const crashedMonitoringJobId = randomUUID();
     const crashed = await enqueuePersistentJob(primary, {
       organizationId,
       jobType: "DOMAIN_MONITOR",
-      payload: { monitoringJobId: randomUUID() },
+      payload: { monitoringJobId: crashedMonitoringJobId },
       idempotencyKey: `m17:${runId}:crash`,
       maxAttempts: 3,
     });
-    const crashedAttempt = await claimNextPersistentJob(primary, workerCredentials!, 30_000);
+    // Worker sweeps may have queued their own jobs meanwhile; claim this
+    // exact job by payload so the assertion stays deterministic.
+    const crashedFilter = { payloadContains: { monitoringJobId: crashedMonitoringJobId } };
+    const crashedAttempt = await claimNextPersistentJob(primary, workerCredentials!, 30_000, crashedFilter);
     assert.equal(crashedAttempt?.id, crashed.job.id);
     await verifyTestDatabaseIdentity(primary, databaseUrl);
     await primary.persistentJob.update({
@@ -433,7 +437,7 @@ test("persistent queue claims are atomic, idempotent, retryable, and recover exp
       where: { id: crashed.job.id },
       data: { availableAt: new Date(Date.now() - 1_000) },
     });
-    const recoveredClaim = await claimNextPersistentJob(primary, workerCredentials!, 30_000);
+    const recoveredClaim = await claimNextPersistentJob(primary, workerCredentials!, 30_000, crashedFilter);
     assert.equal(recoveredClaim?.id, crashed.job.id);
     assert.equal(await completePersistentJob(primary, workerCredentials!, recoveredClaim!, { recovered: true }), true);
 

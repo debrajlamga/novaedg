@@ -56,6 +56,73 @@ function capture(stream, chunks) {
   return () => ({ text: Buffer.concat(chunks).toString("utf8"), truncated });
 }
 
+async function truncateAllTables(connectionString) {
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString, connectionTimeoutMillis: 5000 });
+  await client.connect();
+  try {
+    const result = await client.query(
+      "SELECT tablename FROM pg_tables WHERE schemaname = 'public' AND tablename <> '_prisma_migrations'",
+    );
+    const tables = result.rows.map((row) => `"${row.tablename}"`);
+    if (tables.length > 0) {
+      await client.query(`TRUNCATE ${tables.join(", ")} RESTART IDENTITY CASCADE`);
+    }
+    // TRUNCATE also removes migration-seeded rows that tests and queue
+    // sweeps depend on; restore them exactly as the migrations seed them:
+    // the system organization (M18), billing plans (M24) and managed
+    // WAF rules (M10).
+    await client.query(`
+      INSERT INTO "Organization" ("id", "name", "slug", "createdAt", "updatedAt")
+      VALUES (
+        '00000000-0000-4000-8000-000000000018',
+        'NOVAEDGE System Mail',
+        'novaedge-system-mail',
+        CURRENT_TIMESTAMP,
+        CURRENT_TIMESTAMP
+      )
+      ON CONFLICT ("id") DO NOTHING
+    `);
+    await client.query(`
+      INSERT INTO "BillingPlan"
+        ("id", "code", "name", "description", "active", "currency",
+         "monthlyPriceMinor", "yearlyPriceMinor", "trialDays", "gracePeriodDays",
+         "entitlements", "limits", "updatedAt")
+      VALUES
+        ('10000000-0000-4000-8000-000000000001', 'FREE', 'Free',
+         'Free plan; prices, limits and entitlements require operator configuration.',
+         true, 'INR', 0, 0, 0, 7,
+         '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP),
+        ('10000000-0000-4000-8000-000000000002', 'PRO', 'Pro',
+         'Pro plan; prices, limits and entitlements require operator configuration.',
+         false, 'INR', 0, 0, 0, 7,
+         '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP),
+        ('10000000-0000-4000-8000-000000000003', 'BUSINESS', 'Business',
+         'Business plan; prices, limits and entitlements require operator configuration.',
+         false, 'INR', 0, 0, 0, 7,
+         '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP),
+        ('10000000-0000-4000-8000-000000000004', 'ENTERPRISE', 'Enterprise',
+         'Enterprise plan; prices, limits and entitlements require operator configuration.',
+         false, 'INR', 0, 0, 0, 7,
+         '{}'::jsonb, '{}'::jsonb, CURRENT_TIMESTAMP)
+      ON CONFLICT ("id") DO NOTHING
+    `);
+    await client.query(`
+      INSERT INTO "WafManagedRule" ("id","category","name","description","enabled","priority","action","sensitivity","version","literals")
+      VALUES
+       ('managed-sqli-1','SQLI','SQL injection literals','Blocks common SQL injection tokens and tautologies',true,100,'BLOCK','STANDARD',1,ARRAY[' union select ',' or 1=1',''' or ''1''=''1',' information_schema',' sleep(',' benchmark(',' drop table ',' insert into ']),
+       ('managed-xss-1','XSS','Cross-site scripting literals','Blocks common script and event-handler payloads',true,110,'BLOCK','STANDARD',1,ARRAY['<script','javascript:','onerror=','onload=','data:text/html','&#x3c;','&#60;']),
+       ('managed-traversal-1','PATH_TRAVERSAL','Path traversal literals','Blocks parent-directory traversal encodings',true,120,'BLOCK','STANDARD',1,ARRAY['../','..%2f','..\\\\','%2e%2e']),
+       ('managed-lfi-1','LFI','Local file inclusion literals','Blocks common local-file wrapper paths',true,130,'BLOCK','STANDARD',1,ARRAY['/etc/passwd','/proc/self/','php://filter','file://']),
+       ('managed-rfi-1','RFI','Remote file inclusion literals','Blocks include parameters with external schemes',true,140,'BLOCK','STANDARD',1,ARRAY['=http://','=https://','include=http','require=http']),
+       ('managed-command-1','COMMAND_INJECTION','Command injection literals','Blocks shell metacharacters with executable intent',true,150,'BLOCK','STANDARD',1,ARRAY[';cat ','|cat ','&&cat ',';wget ','|wget ','\`wget ','$(','&&whoami',';whoami'])
+      ON CONFLICT ("id") DO NOTHING
+    `);
+  } finally {
+    await client.end();
+  }
+}
+
 async function runTests(selection, environment) {
   const testFiles = selection === "all"
     ? (await readdir(`${apiDirectory}/.test-dist`))
@@ -65,6 +132,16 @@ async function runTests(selection, environment) {
     : testsBySelection[selection];
   if (!testFiles?.length) throw new Error("No database test files are configured for this selection");
 
+  // Each test file runs in its own process against a freshly truncated
+  // database so files cannot leak state (rate-limit buckets, queue jobs,
+  // storage rows) into one another.
+  for (const testFile of testFiles) {
+    await truncateAllTables(environment.DATABASE_URL);
+    await runTestFile(selection, testFile, environment);
+  }
+}
+
+async function runTestFile(selection, testFile, environment) {
   await new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
@@ -74,7 +151,7 @@ async function runTests(selection, environment) {
         ...(selection === "server-membership"
           ? ["--test-name-pattern=M2 API authentication, tenant authorization and API-key integration|organization role checks, project isolation and API-key lifecycle|organization invitations, membership permissions and ownership transfer"]
           : []),
-        ...testFiles,
+        testFile,
       ],
       {
         cwd: apiDirectory,

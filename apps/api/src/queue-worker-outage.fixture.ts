@@ -88,11 +88,17 @@ async function main(): Promise<void> {
       { maxAttempts: 5, baseDelayMs: 100, maxDelayMs: 500 },
     );
   } catch (error) {
-    completionError = error instanceof Error ? error.name : "UnknownError";
+    const code = (error as { code?: unknown })?.code;
+    const metaCode = (error as { meta?: { code?: unknown } })?.meta?.code;
+    completionError = `${error instanceof Error ? error.name : "UnknownError"}:${String(code ?? metaCode ?? "none")}`;
   }
   reportProgress("completion-retries-finished");
   await new Promise((resolve) => setTimeout(resolve, 5_000));
   reportProgress("resume-probe-started");
+  // The outage terminated this process's pooled backends; rebuild the
+  // pool so the probe uses fresh connections like a restarted worker.
+  await prisma.$disconnect().catch(() => undefined);
+  await prisma.$connect();
   const resumedAfterRestore = await withQueueDatabaseRetry(
     async () => {
       await prisma.$queryRaw`SELECT 1`;

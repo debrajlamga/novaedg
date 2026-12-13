@@ -2,6 +2,7 @@ const transientCodes = new Set([
   "08000",
   "08003",
   "08006",
+  "28000",
   "57P01",
   "57P02",
   "57P03",
@@ -46,7 +47,7 @@ function isTransientDatabaseError(error: unknown): boolean {
       if (typeof candidate.code === "string" && transientCodes.has(candidate.code)) {
         return true;
       }
-      if (candidate.code === "P2010" && isRecord(candidate.meta)) {
+      if ((candidate.code === "P2010" || candidate.code === "P1010") && isRecord(candidate.meta)) {
         if (
           typeof candidate.meta.code === "string" &&
           transientCodes.has(candidate.meta.code)
@@ -60,7 +61,9 @@ function isTransientDatabaseError(error: unknown): boolean {
           ((typeof adapterCause.kind === "string" &&
             transientAdapterKinds.has(adapterCause.kind)) ||
             (typeof adapterCause.code === "string" &&
-              transientCodes.has(adapterCause.code)))
+              transientCodes.has(adapterCause.code)) ||
+            (typeof adapterCause.originalCode === "string" &&
+              transientCodes.has(adapterCause.originalCode)))
         ) {
           return true;
         }

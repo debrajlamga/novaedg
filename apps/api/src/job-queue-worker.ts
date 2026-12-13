@@ -1607,6 +1607,8 @@ export function startPersistentQueueWorker(
         }
         server.log.error({
           errorType: error instanceof Error ? error.name : "UnknownError",
+          errorCode: (error as { code?: string }).code ?? null,
+          errorMessage: error instanceof Error ? error.message.slice(0, 300) : null,
         }, "Persistent queue worker poll failed");
       } finally {
         pumping = null;

@@ -462,8 +462,30 @@ test("Phase 6 Step 5 storage health, integrity scanning and staff APIs", async (
     // Two generations of one key: v1 becomes superseded (isLatest=false,
     // deletedAt=null) with its native body still STORED and
     // rollback-able. The scan must verify it and count it separately.
-    const firstId = await putRealObject("versioned.txt", "generation-one-body");
-    const secondId = await putRealObject("versioned.txt", "generation-two-body-longer");
+    // Superseded (non-tombstoned) generations only exist when bucket
+    // versioning is enabled; without it the previous generation is
+    // tombstoned on overwrite.
+    const versionedBucketResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${organizationId}/storage/buckets`,
+      headers: { cookie: owner.cookie, origin },
+      payload: { name: "health-versioned", versioningEnabled: true },
+    });
+    assert.equal(versionedBucketResponse.statusCode, 201, versionedBucketResponse.body);
+    const versionedBucketId = ((versionedBucketResponse.json() as JsonBody).bucket as JsonBody).id as string;
+    async function putVersionedObject(body: string): Promise<string> {
+      const view = await app.customerStorage!.putObject({
+        organizationId,
+        bucketId: versionedBucketId,
+        key: "versioned.txt",
+        body: Readable.from([Buffer.from(body)]),
+        contentType: "text/plain",
+        requestId: `test-${randomUUID()}`,
+      });
+      return view.id;
+    }
+    const firstId = await putVersionedObject("generation-one-body");
+    const secondId = await putVersionedObject("generation-two-body-longer");
     assert.notEqual(firstId, secondId);
     const firstRow = await prisma.storageObject.findUniqueOrThrow({ where: { id: firstId } });
     assert.equal(firstRow.isLatest, false);
@@ -478,7 +500,7 @@ test("Phase 6 Step 5 storage health, integrity scanning and staff APIs", async (
     // generation with a superseded detail suffix (read-only, no repair).
     const firstMeta = await app.customerStorage!.store.get(
       organizationId,
-      bucketId,
+      versionedBucketId,
       firstRow.nativeObjectId,
     );
     assert.ok(firstMeta.bodyPath);
@@ -496,7 +518,7 @@ test("Phase 6 Step 5 storage health, integrity scanning and staff APIs", async (
 
     // Deleting the key tombstones every generation: scans count them
     // as tombstoned and never body-verify them.
-    await app.customerStorage!.deleteObject(organizationId, bucketId, "versioned.txt");
+    await app.customerStorage!.deleteObject(organizationId, versionedBucketId, "versioned.txt");
     const afterDelete = await runFullIntegrityScan(context, { trigger: "test", batchSize: 2 });
     assert.equal(afterDelete.status, "COMPLETED");
     assert.ok(afterDelete.tombstonedCount >= 2, `expected tombstoned counted, got ${JSON.stringify(afterDelete)}`);

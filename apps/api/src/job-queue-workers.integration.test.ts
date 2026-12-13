@@ -40,7 +40,10 @@ function assertOutageDatabaseTarget(input: {
   const databaseName = decodeURIComponent(databaseUrl.pathname.replace(/^\/+/, ""));
   assert.equal(databaseName, input.databaseName);
   assert.ok(databaseName.includes(input.runId));
-  assert.equal(databaseUrl.hostname, "127.0.0.1");
+  assert.ok(
+    databaseUrl.hostname === "127.0.0.1" || databaseUrl.hostname === "localhost",
+    "guarded test database must be on loopback",
+  );
   assert.ok(databaseUrl.port, "guarded test database URL must pin an explicit loopback port");
 }
 
@@ -219,7 +222,10 @@ function spawnFixture(credentials: QueueWorkerCredentials): ChildProcess {
   );
 }
 
-function spawnOutageFixture(credentials: QueueWorkerCredentials): ChildProcess {
+function spawnOutageFixture(
+  credentials: QueueWorkerCredentials,
+  outageDatabaseUrl?: string,
+): ChildProcess {
   const child = spawn(
     process.execPath,
     ["--import", "tsx", "src/queue-worker-outage.fixture.ts"],
@@ -227,6 +233,9 @@ function spawnOutageFixture(credentials: QueueWorkerCredentials): ChildProcess {
       cwd: fileURLToPath(new URL("..", import.meta.url)),
       env: {
         ...process.env,
+        ...(outageDatabaseUrl
+          ? { DATABASE_URL: outageDatabaseUrl, TEST_DATABASE_URL: outageDatabaseUrl }
+          : {}),
         QUEUE_WORKER_FIXTURE_ID: credentials.workerId,
         QUEUE_WORKER_FIXTURE_TOKEN: credentials.token,
       },
@@ -382,27 +391,26 @@ async function waitForDisposablePostgres(
   databaseUrl: string,
   prisma: ReturnType<typeof createPrismaClient>,
 ): Promise<void> {
-  const parsedUrl = new URL(databaseUrl);
-  const databaseName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
-  const databaseUser = decodeURIComponent(parsedUrl.username);
-  const host = parsedUrl.hostname;
-  const port = parsedUrl.port || "5432";
+  // Poll with the pg driver instead of the pg_isready binary so the
+  // test also runs on CI runners without PostgreSQL client tools.
+  const { Client } = await import("pg");
   const deadline = Date.now() + 20_000;
   let lastIdentityError: unknown;
   while (Date.now() < deadline) {
-    const result = spawnSync(
-      "pg_isready",
-      ["-h", host, "-p", port, "-U", databaseUser, "-d", databaseName],
-      { encoding: "utf8", timeout: 1_000 },
-    );
-    if (result.error) throw result.error;
-    if (result.status === 0) {
+    const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 1_000 });
+    try {
+      await client.connect();
+      await client.query("SELECT 1");
+      await client.end();
       try {
         await verifyTestDatabaseIdentity(prisma, databaseUrl);
         return;
       } catch (error) {
         lastIdentityError = error;
       }
+    } catch (error) {
+      lastIdentityError = error;
+      await client.end().catch(() => undefined);
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
@@ -412,22 +420,87 @@ async function waitForDisposablePostgres(
   throw new Error(`Disposable PostgreSQL host connection did not recover after restart${detail}`);
 }
 
-function stopNativePostgres(databaseUrl: string): void {
-  const parsedUrl = new URL(databaseUrl);
-  const databaseName = decodeURIComponent(parsedUrl.pathname.replace(/^\/+/, ""));
-  const result = spawnSync(
-    "psql",
-    [
-      "-h", parsedUrl.hostname,
-      "-p", parsedUrl.port || "5432",
-      "-U", decodeURIComponent(parsedUrl.username),
-      "-d", databaseName,
-      "-v", "ON_ERROR_STOP=1",
-      "-c", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid();",
-    ],
-    { encoding: "utf8", timeout: 10_000 },
-  );
-  assert.equal(result.status, 0, result.stderr);
+async function stopNativePostgres(
+  databaseUrl: string,
+  outageUser: string,
+): Promise<void> {
+  // Simulate a database outage for the worker fixture process only:
+  // terminate its backends and refuse new logins for its dedicated
+  // database user so reconnect attempts fail like a real outage.
+  // The test process keeps its own user and can restore access.
+  // Uses the pg driver instead of psql/pg_isready binaries so the
+  // test also runs on CI runners without PostgreSQL client tools.
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    // Refuse new logins first so the fixture cannot reconnect between
+    // the terminate and the login block, then kill its live backends.
+    await client.query(`ALTER USER "${outageUser.replaceAll('"', '""')}" NOLOGIN`);
+    await client.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1 AND pid <> pg_backend_pid()",
+      [outageUser],
+    );
+  } finally {
+    await client.end();
+  }
+}
+
+async function restoreNativePostgres(
+  databaseUrl: string,
+  outageUser: string,
+): Promise<void> {
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(`ALTER USER "${outageUser.replaceAll('"', '""')}" LOGIN`);
+  } finally {
+    await client.end();
+  }
+}
+
+async function createOutageUser(
+  databaseUrl: string,
+  runId: string,
+): Promise<{ user: string; databaseUrl: string }> {
+  const { Client } = await import("pg");
+  const user = `queue_outage_${runId.replaceAll("-", "").slice(0, 12)}`;
+  const password = "queue-outage-test-password";
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(
+      `CREATE USER "${user}" WITH PASSWORD '${password.replaceAll("'", "''")}' LOGIN`,
+    );
+    // The fixture runs the same Prisma queries as the test process, so
+    // grant it full access to the disposable test database schema.
+    await client.query(`GRANT ALL ON SCHEMA public TO "${user}"`);
+    await client.query(`GRANT ALL ON ALL TABLES IN SCHEMA public TO "${user}"`);
+    await client.query(`GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO "${user}"`);
+    const parsed = new URL(databaseUrl);
+    parsed.username = user;
+    parsed.password = password;
+    return { user, databaseUrl: parsed.toString() };
+  } finally {
+    await client.end();
+  }
+}
+
+async function dropOutageUser(databaseUrl: string, user: string): Promise<void> {
+  const { Client } = await import("pg");
+  const client = new Client({ connectionString: databaseUrl, connectionTimeoutMillis: 5_000 });
+  await client.connect();
+  try {
+    await client.query(
+      "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = $1",
+      [user],
+    );
+    await client.query(`DROP OWNED BY "${user.replaceAll('"', '""')}"`);
+    await client.query(`DROP USER IF EXISTS "${user.replaceAll('"', '""')}"`);
+  } finally {
+    await client.end();
+  }
 }
 
 test("independent workers survive crash, lease expiry, fencing and horizontal claim", {
@@ -688,6 +761,7 @@ test("database outage prevents false completion and resumes after lease recovery
   let outageChild: ChildProcess | undefined;
   let recoveryChild: ChildProcess | undefined;
   let outageSimulated = false;
+  let outageUser: string | undefined;
 
   try {
     await primary.$connect();
@@ -720,7 +794,9 @@ test("database outage prevents false completion and resumes after lease recovery
       workerId: workerB.workerId,
       token: workerB.token,
     };
-    outageChild = spawnOutageFixture(credentialsA);
+    const outageIdentity = await createOutageUser(databaseUrl, runId);
+    outageUser = outageIdentity.user;
+    outageChild = spawnOutageFixture(credentialsA, outageIdentity.databaseUrl);
     const claimReport = await readOutageClaim(outageChild);
     assert.equal(claimReport.claimed, true);
     assert.equal(claimReport.jobId, outageJob.job.id);
@@ -749,10 +825,12 @@ test("database outage prevents false completion and resumes after lease recovery
     // the worker's pooled connections fail exactly like a database outage.
     // The test process's own connection (primary) is excluded by
     // pg_terminate_backend's pid <> pg_backend_pid() guard.
-    stopNativePostgres(databaseUrl);
+    assert.ok(outageUser, "outage user must exist before the outage");
+    await stopNativePostgres(databaseUrl, outageUser);
     outageSimulated = true;
     await new Promise((resolve) => setTimeout(resolve, 8_000));
     outageSimulated = false;
+    await restoreNativePostgres(databaseUrl, outageUser);
     await waitForDisposablePostgres(databaseUrl, primary);
     const recoveryStartedAt = Date.now();
 
@@ -840,7 +918,13 @@ test("database outage prevents false completion and resumes after lease recovery
     if (outageChild && outageChild.exitCode === null) outageChild.kill("SIGKILL");
     if (recoveryChild && recoveryChild.exitCode === null) recoveryChild.kill("SIGKILL");
     void outageSimulated; // native outage needs no restart step
+    if (outageUser) {
+      await restoreNativePostgres(databaseUrl, outageUser).catch(() => undefined);
+    }
     await verifyTestDatabaseIdentity(primary, databaseUrl);
+    if (outageUser) {
+      await dropOutageUser(databaseUrl, outageUser).catch(() => undefined);
+    }
     if (workerA) await revokeQueueWorkerIdentity(primary, workerA.workerId);
     if (workerB) await revokeQueueWorkerIdentity(primary, workerB.workerId);
     if (organizationCreated) {
