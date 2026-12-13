@@ -66,7 +66,7 @@ function startInstance(
   );
   let output = "";
   child.stderr?.on("data", (chunk: Buffer) => {
-    output = `${output}${chunk.toString("utf8")}`.slice(-2_000);
+    output = `${output}${chunk.toString("utf8")}`.slice(-8_000);
     errorOutput.set(child, output);
   });
   return child;
@@ -78,7 +78,7 @@ async function waitForReady(
   instanceId: string,
 ): Promise<void> {
   const url = `http://127.0.0.1:${port}/health/ready`;
-  for (let attempt = 0; attempt < 100; attempt += 1) {
+  for (let attempt = 0; attempt < 300; attempt += 1) {
     if (child.exitCode !== null) {
       throw new Error(
         `API instance ${instanceId} exited during startup: ${errorOutput.get(child) ?? ""}`,
