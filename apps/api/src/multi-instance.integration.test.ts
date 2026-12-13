@@ -9,7 +9,7 @@ import { createPrismaClient } from "./database.js";
 import { getTestDatabaseUrl, verifyTestDatabaseIdentity } from "./test-database-safety.js";
 
 const apiDirectory = fileURLToPath(new URL("..", import.meta.url));
-const instanceFixture = ".test-dist/m20-api-instance.fixture.js";
+const instanceFixture = ".test-dist/api-instance.fixture.js";
 const origin = "http://localhost:3000";
 const jwtSecret = "m20-test-secret-that-is-at-least-32-bytes-long";
 const metricsToken = "f".repeat(64);
