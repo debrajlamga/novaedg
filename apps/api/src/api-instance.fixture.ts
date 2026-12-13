@@ -3,11 +3,8 @@ import { markServerDraining } from "./app.js";
 import { startServer } from "./server.js";
 
 async function main(): Promise<void> {
-  process.stderr.write("fixture: reading config\n");
   const config = readConfig();
-  process.stderr.write("fixture: config ok, starting server\n");
   const server = await startServer(config);
-  process.stderr.write("fixture: server started\n");
   process.stdout.write(`READY ${config.instanceId}\n`);
 
   let stopping = false;

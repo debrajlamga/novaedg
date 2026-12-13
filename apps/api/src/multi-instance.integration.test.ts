@@ -34,6 +34,13 @@ function startInstance(
   instanceId: string,
   databaseUrl: string,
 ): ChildProcess {
+  // CI PostgreSQL containers listen on IPv4 only; force 127.0.0.1 so
+  // the spawned process does not hang resolving localhost to ::1.
+  const loopbackUrl = new URL(databaseUrl);
+  if (loopbackUrl.hostname === "localhost") {
+    loopbackUrl.hostname = "127.0.0.1";
+  }
+  const loopbackDatabaseUrl = loopbackUrl.toString();
   const child = spawn(
     process.execPath,
     ["--env-file-if-exists=.env", instanceFixture],
@@ -43,8 +50,9 @@ function startInstance(
         ...process.env,
         NODE_ENV: "test",
         DEPLOYMENT_ENVIRONMENT: "test",
-        DATABASE_URL: databaseUrl,
-        TEST_DATABASE_URL: databaseUrl,
+        DATABASE_URL: loopbackDatabaseUrl,
+        TEST_DATABASE_URL: loopbackDatabaseUrl,
+        TEST_DATABASE_HOST: "127.0.0.1",
         JWT_SECRET: jwtSecret,
         CORS_ORIGINS: origin,
         EMAIL_VERIFICATION_REQUIRED: "false",
