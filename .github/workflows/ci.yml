@@ -17,6 +17,7 @@ jobs:
       TEST_DATABASE_NAME: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_test
       TEST_DATABASE_HOST: localhost
       TEST_DATABASE_PORT: "5432"
+      TEST_DATABASE_SERVER_PORT: "5432"
       TEST_DATABASE_SYSTEM_IDENTIFIER: "0000000000"
       TEST_DATABASE_ENVIRONMENT: test
       TEST_DATABASE_DISPOSABLE: "true"
@@ -24,6 +25,7 @@ jobs:
       TEST_SHADOW_DATABASE_NAME: novaedge_${{ github.run_id }}_${{ github.run_attempt }}_shadow_test
       TEST_SHADOW_DATABASE_HOST: localhost
       TEST_SHADOW_DATABASE_PORT: "5433"
+      TEST_SHADOW_DATABASE_SERVER_PORT: "5432"
       TEST_SHADOW_DATABASE_SYSTEM_IDENTIFIER: "0000000000"
       TEST_SHADOW_DATABASE_ENVIRONMENT: test
       TEST_SHADOW_DATABASE_DISPOSABLE: "true"
