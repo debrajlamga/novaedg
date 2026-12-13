@@ -131,6 +131,24 @@ jobs:
           NOVAEDGE_ARTIFACT_WEB: /opt/novaedge/apps/web/.next/standalone/server.js
           NOVAEDGE_ARTIFACT_WORKER: /opt/novaedge/apps/api/dist/worker.js
           NOVAEDGE_ARTIFACT_PROXY: /opt/novaedge/apps/api/dist/proxy-server.js
+          NOVAEDGE_API_CPUS: "1"
+          NOVAEDGE_API_MEMORY_LIMIT: 1g
+          NOVAEDGE_API_PIDS_LIMIT: "128"
+          NOVAEDGE_MIGRATION_CPUS: "1"
+          NOVAEDGE_MIGRATION_MEMORY_LIMIT: 1g
+          NOVAEDGE_MIGRATION_PIDS_LIMIT: "128"
+          NOVAEDGE_WEB_CPUS: "1"
+          NOVAEDGE_WEB_MEMORY_LIMIT: 1g
+          NOVAEDGE_WEB_PIDS_LIMIT: "128"
+          NOVAEDGE_WORKER_CPUS: "1"
+          NOVAEDGE_WORKER_MEMORY_LIMIT: 1g
+          NOVAEDGE_WORKER_PIDS_LIMIT: "128"
+          NOVAEDGE_POSTGRES_CPUS: "1"
+          NOVAEDGE_POSTGRES_MEMORY_LIMIT: 1g
+          NOVAEDGE_POSTGRES_PIDS_LIMIT: "128"
+          NOVAEDGE_PROXY_CPUS: "1"
+          NOVAEDGE_PROXY_MEMORY_LIMIT: 1g
+          NOVAEDGE_PROXY_PIDS_LIMIT: "128"
         run: node --input-type=module -e "import { validateDeploymentEnvironment } from './apps/api/scripts/deployment-preflight.mjs'; validateDeploymentEnvironment(process.env); console.log('native production environment valid')"
       - run: npm run db:deploy --workspace @novaedge/api
       - run: npm run check
