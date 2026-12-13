@@ -747,7 +747,7 @@ test("database outage prevents false completion and resumes after lease recovery
   const organizationId = randomUUID();
   const runId = randomUUID();
   const expectedRunId = process.env.TEST_DATABASE_RUN_ID;
-  assert.ok(expectedRunId && /^[A-Za-z0-9][A-Za-z0-9-]{0,80}$/u.test(expectedRunId));
+  assert.ok(expectedRunId && /^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$/u.test(expectedRunId));
   const expectedDatabaseName = process.env.TEST_DATABASE_NAME;
   assert.ok(expectedDatabaseName, "TEST_DATABASE_NAME must be explicitly configured");
   assertOutageDatabaseTarget({
