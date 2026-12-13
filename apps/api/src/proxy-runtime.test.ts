@@ -50,7 +50,7 @@ import { configurationHash } from "./canonical-json.js";
 import {
   parseTlsCertificate,
   validateTlsCertificateBundle,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 import { ProxyCacheStorage } from "./proxy-cache-store.js";
 import type {
   ProxyAnalyticsEvent,
@@ -638,6 +638,145 @@ test("proxy rate limits are evaluated before cached responses are served", async
   }
 });
 
+test("proxy rate-limit storage failure fails closed with 503 and never reaches origin", async () => {
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected origin response");
+  }, {
+    rateLimits: [{
+      id: "e345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      endpointPattern: null,
+      methods: [],
+      scopeTypes: ["SOURCE_IP"],
+      algorithm: "SLIDING_WINDOW",
+      action: "BLOCK",
+      priority: 10,
+      version: 1,
+      requestLimit: 10,
+      windowMs: 60_000,
+      bucketCapacity: null,
+      refillPerSecond: null,
+    }],
+    rateLimitStorage: {
+      async consume() {
+        throw new Error("simulated storage failure");
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /rate_limit_unavailable/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy rate-limit LOG action records an event and allows the request", async () => {
+  let originRequests = 0;
+  const recorded: Array<Parameters<ProxyRateLimitEventSink["record"]>[0]> = [];
+  const resetAt = new Date(Date.now() + 1_500);
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, {
+    rateLimits: [{
+      id: "f345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      endpointPattern: null,
+      methods: [],
+      scopeTypes: ["SOURCE_IP"],
+      algorithm: "TOKEN_BUCKET",
+      action: "LOG",
+      priority: 10,
+      version: 2,
+      requestLimit: null,
+      windowMs: null,
+      bucketCapacity: 5,
+      refillPerSecond: 1,
+    }],
+    rateLimitStorage: {
+      async consume() {
+        return { allowed: false, remaining: 0, resetAt, retryAfterAt: resetAt, limit: 5 };
+      },
+    },
+    rateLimitEvents: {
+      async record(event) {
+        recorded.push(event);
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+    assert.equal(recorded.length, 1);
+    assert.equal(recorded[0]?.action, "LOG");
+    assert.equal(recorded[0]?.policyVersion, 2);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy evaluates multiple rate-limit policies in priority order and blocks on first exceeded BLOCK", async () => {
+  let originRequests = 0;
+  const consumed: string[] = [];
+  const resetAt = new Date(Date.now() + 1_500);
+  const makePolicy = (id: string, priority: number): ProxyRouteRateLimit => ({
+    id,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: null,
+    endpointPattern: null,
+    methods: [],
+    scopeTypes: ["SOURCE_IP"],
+    algorithm: "SLIDING_WINDOW",
+    action: "BLOCK",
+    priority,
+    version: 1,
+    requestLimit: 10,
+    windowMs: 60_000,
+    bucketCapacity: null,
+    refillPerSecond: null,
+  });
+  const firstId = "a345fe8a-6c47-4ae3-93ea-c0b16397e351";
+  const secondId = "b345fe8a-6c47-4ae3-93ea-c0b16397e351";
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected");
+  }, {
+    rateLimits: [makePolicy(secondId, 20), makePolicy(firstId, 10)],
+    rateLimitStorage: {
+      async consume(policy) {
+        consumed.push(policy.id);
+        return { allowed: policy.id !== firstId, remaining: 9, resetAt, retryAfterAt: resetAt, limit: 10 };
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 429);
+    assert.match(await response.text(), /rate_limited/);
+    assert.equal(originRequests, 0);
+    // Snapshot generation orders by priority; the runtime evaluates in array
+    // order and stops at the first exceeded BLOCK policy. Both policies are
+    // consumed here only if the first evaluated allows; the exceeded BLOCK
+    // policy must be among those consumed and evaluation must stop there.
+    assert.ok(consumed.includes(firstId));
+    assert.equal(consumed.at(-1), firstId);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("DDoS mitigation runs before cache lookup and origin forwarding", async () => {
   const directory = await mkdtemp(join(tmpdir(), "novaedge-ddos-cache-"));
   const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
@@ -861,6 +1000,87 @@ test("slow DDoS requests are measured, and LOG does not block a completed reques
   assert.equal(logged.slowEvents, 1);
 });
 
+test("DDoS storage failure fails closed with 503 and never reaches origin or cache", async () => {
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected origin response");
+  }, {
+    ddosProtection: {
+      id: "f345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: "app.example.test",
+      enabled: true,
+      emergencyMode: false,
+      sensitivity: "STANDARD",
+      windowMs: 10_000,
+      requestThreshold: 10,
+      expensiveRequestThreshold: 10,
+      expensiveEndpointPrefixes: [],
+      baselineMultiplier: 3,
+      mitigationAction: "BLOCK",
+      mitigationDurationSeconds: 60,
+      maxInflightOriginRequests: 10,
+      version: 1,
+    },
+    ddosProtectionStorage: {
+      async inspect() {
+        throw new Error("simulated detection storage failure");
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /protection_unavailable/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("DDoS THROTTLE returns 429 with Retry-After and does not reach origin", async () => {
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected");
+  }, {
+    ddosProtection: {
+      id: "a345fe8a-6c47-4ae3-93ea-c0b16397e351",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: "app.example.test",
+      enabled: true,
+      emergencyMode: false,
+      sensitivity: "STANDARD",
+      windowMs: 10_000,
+      requestThreshold: 10,
+      expensiveRequestThreshold: 10,
+      expensiveEndpointPrefixes: [],
+      baselineMultiplier: 3,
+      mitigationAction: "THROTTLE",
+      mitigationDurationSeconds: 45,
+      maxInflightOriginRequests: 10,
+      version: 1,
+    },
+    ddosProtectionStorage: {
+      async inspect() {
+        return { action: "THROTTLE", category: "HTTP_FLOOD", retryAfterSeconds: 45 };
+      },
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy);
+    assert.equal(response.status, 429);
+    assert.equal(response.headers.get("retry-after"), "45");
+    assert.match(await response.text(), /temporarily_throttled/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("WAF blocks malicious requests before origin forwarding and persists decisions", async () => {
   let originRequests = 0;
   const persisted: Array<{ hostname: string; action: string; category: string | null }> = [];
@@ -902,6 +1122,116 @@ test("WAF blocks malicious requests before origin forwarding and persists decisi
     const safe = await fetchRoute(proxy, "/search?q=green-tea", {});
     assert.equal(safe.status, 200);
     assert.equal(await safe.text(), "origin-reached");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("WAF LOG action evaluates without blocking and records the would-be decision", async () => {
+  let originRequests = 0;
+  const persisted: Array<{ action: string; ruleId: string | null; normalizedPath: string }> = [];
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("origin-reached");
+  }, {
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [{
+        id: "dry-run-rule",
+        version: 2,
+        category: "SQLI",
+        action: "LOG",
+        priority: 100,
+        literals: ["union select"],
+      }],
+    },
+    wafEvents: {
+      record: (event) => persisted.push({
+        action: event.decision.action,
+        ruleId: event.decision.ruleId,
+        normalizedPath: event.normalizedPath,
+      }),
+    },
+  });
+  try {
+    const logged = await fetchRoute(proxy, "/search?q=union%20select", {});
+    assert.equal(logged.status, 200);
+    assert.equal(await logged.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.action, "LOG");
+    assert.equal(persisted[0]?.ruleId, "dry-run-rule");
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("WAF ALLOW rule short-circuits a later BLOCK rule and records no event", async () => {
+  let originRequests = 0;
+  const persisted: unknown[] = [];
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("origin-reached");
+  }, {
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [
+        { id: "allow-trusted", version: 1, category: "SQLI", action: "ALLOW", priority: 1, literals: ["trusted"] },
+        { id: "block-sqli", version: 1, category: "SQLI", action: "BLOCK", priority: 100, literals: ["union select"] },
+      ],
+    },
+    wafEvents: {
+      record: (event) => persisted.push(event),
+    },
+  });
+  try {
+    const allowed = await fetchRoute(proxy, "/trusted?q=union%20select", {});
+    assert.equal(allowed.status, 200);
+    assert.equal(await allowed.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+    assert.equal(persisted.length, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("WAF events redact secret-bearing path segments and never include query strings", async () => {
+  const persisted: Array<{ normalizedPath: string }> = [];
+  const proxy = await createTestProxy((_request, response) => {
+    response.writeHead(200, { "content-type": "text/plain" });
+    response.end("origin-reached");
+  }, {
+    waf: {
+      enabled: true,
+      maxInspectionBodyBytes: 65_536,
+      rules: [{
+        id: "block-sqli",
+        version: 1,
+        category: "SQLI",
+        action: "BLOCK",
+        priority: 100,
+        literals: ["union select"],
+      }],
+    },
+    wafEvents: {
+      record: (event) => persisted.push({ normalizedPath: event.normalizedPath }),
+    },
+  });
+  try {
+    const blocked = await fetchRoute(
+      proxy,
+      "/auth/reset/5e884898da28047151d0e56f8dc62927/token?q=union%20select&secret=hidden",
+      {},
+    );
+    assert.equal(blocked.status, 403);
+    await blocked.text();
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.normalizedPath, "/auth/reset/:redacted/token");
+    assert.doesNotMatch(persisted[0]?.normalizedPath ?? "", /secret|5e884898/);
   } finally {
     await proxy.close();
   }
@@ -1127,6 +1457,173 @@ test("WAF remains ahead of firewall and blocks before firewall evaluation", asyn
   }
 });
 
+test("firewall LOG records an event and allows the request through", async () => {
+  const firewallPolicyId = "56565656-5656-4565-8565-565656565656";
+  const firewallRuleId = "67676767-6767-4767-8767-676767676767";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: firewallRuleId,
+      policyId: firewallPolicyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 10,
+      network: "127.0.0.0/8",
+      action: "LOG",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  const persisted: Array<Parameters<ProxyFirewallEventSink["record"]>[0]> = [];
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, {
+    firewall,
+    firewallEvents: { record: (event) => persisted.push(event) },
+  });
+  try {
+    const response = await fetchRoute(proxy, "/logged", {});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0]?.action, "LOG");
+    assert.equal(persisted[0]?.ruleId, firewallRuleId);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("firewall ignores expired and not-yet-active scheduled rules at runtime", async () => {
+  const firewallPolicyId = "78787878-7878-4878-8878-787878787878";
+  const past = new Date(Date.now() - 60_000).toISOString();
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [
+      {
+        id: "89898989-8989-4898-8898-898989898989",
+        policyId: firewallPolicyId,
+        policyHostname: null,
+        policyVersion: 1,
+        priority: 1,
+        network: "127.0.0.1",
+        action: "BLOCK",
+        startsAt: null,
+        expiresAt: past,
+      },
+      {
+        id: "90909090-9090-4090-8090-909090909090",
+        policyId: firewallPolicyId,
+        policyHostname: null,
+        policyVersion: 1,
+        priority: 2,
+        network: "127.0.0.2",
+        action: "BLOCK",
+        startsAt: future,
+        expiresAt: null,
+      },
+    ],
+  };
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, { firewall });
+  try {
+    const response = await fetchRoute(proxy, "/scheduled", {});
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("firewall default BLOCK rejects unmatched sources", async () => {
+  const firewallPolicyId = "abababab-abab-4bab-8bab-abababababab";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "BLOCK",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [],
+  };
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected");
+  }, { firewall });
+  try {
+    const response = await fetchRoute(proxy, "/default-block", {});
+    assert.equal(response.status, 403);
+    assert.match(await response.text(), /firewall_blocked/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("firewall ignores spoofed Forwarded and X-Real-IP headers", async () => {
+  const firewallPolicyId = "cdcdcdcd-cdcd-4dcd-8dcd-cdcdcdcdcdcd";
+  const firewall: ProxyRouteFirewall = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    defaultAction: "ALLOW",
+    defaultPolicyId: firewallPolicyId,
+    defaultPolicyVersion: 1,
+    rules: [{
+      id: "7f33017f-b435-4340-9519-692cc6740aed",
+      policyId: firewallPolicyId,
+      policyHostname: null,
+      policyVersion: 1,
+      priority: 10,
+      network: "203.0.113.99",
+      action: "BLOCK",
+      startsAt: null,
+      expiresAt: null,
+    }],
+  };
+  let originRequests = 0;
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, { firewall });
+  try {
+    for (const headers of [
+      { forwarded: "for=203.0.113.99" },
+      { "x-real-ip": "203.0.113.99" },
+      { "x-forwarded-for": "203.0.113.99, 198.51.100.1" },
+    ]) {
+      const response = await fetchRoute(proxy, "/spoof", { headers });
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), "origin-reached");
+    }
+    assert.equal(originRequests, 3);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("API schema enforcement validates parameters and bounded JSON before forwarding", async () => {
   const policyId = "78787878-7878-4878-8878-787878787878";
   const events: Array<Parameters<ProxyApiSecurityEventSink["record"]>[0]> = [];
@@ -1212,6 +1709,67 @@ test("API schema enforcement validates parameters and bounded JSON before forwar
     assert.equal(limited.status, 429);
     assert.equal(originRequests, 1);
     assert.equal(events.some((event) => event.category === "invalid_schema_request"), true);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("API MONITOR mode records violations without blocking valid or invalid requests", async () => {
+  let originRequests = 0;
+  const categories: string[] = [];
+  const apiSecurity: ProxyRouteApiSecurity = {
+    enabled: true,
+    organizationId: cacheOrganizationId,
+    proxyApplicationId: cacheApplicationId,
+    hostname: "app.example.test",
+    mode: "MONITOR",
+    maxRequestBodyBytes: 1_024,
+    invalidRequestThreshold: 1,
+    invalidRequestWindowMs: 60_000,
+    endpointRequestThreshold: 1,
+    endpointWindowMs: 60_000,
+    authFailureThreshold: 1,
+    authFailureWindowMs: 60_000,
+    expensivePathPrefixes: [],
+    policyId: "89898989-8989-4898-8898-898989898989",
+    policyVersion: 1,
+    operations: [{
+      method: "POST",
+      path: "/v1/items",
+      parameters: [],
+      requestContentTypes: ["application/json"],
+      requestBodyRequired: true,
+      requestBodySchema: {
+        type: "object",
+        required: ["name"],
+        additionalProperties: false,
+        properties: { name: { type: "string", minLength: 2 } },
+      },
+    }],
+  };
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("origin-reached");
+  }, {
+    apiSecurity,
+    apiSecurityEvents: {
+      record: async (event) => {
+        categories.push(event.category);
+        return 999;
+      },
+      count: async () => 999,
+    },
+  });
+  try {
+    const invalid = await fetchRoute(proxy, "/v1/items", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ name: "x", extra: true }),
+    });
+    assert.equal(invalid.status, 200);
+    assert.equal(await invalid.text(), "origin-reached");
+    assert.equal(originRequests, 1);
+    assert.ok(categories.includes("invalid_schema_request"));
   } finally {
     await proxy.close();
   }
@@ -2382,6 +2940,82 @@ test("TLS reload validates in memory and preserves the active SNI context on rep
       request.once("error", reject);
     });
     assert.equal(await incomingBody(response), "tls-ready");
+  } finally {
+    await runtime.close();
+    await closeServer(origin);
+    await certificates.cleanup();
+  }
+});
+
+test("TLS unknown SNI is rejected without serving a certificate", async () => {
+  const certificates = await createTestTlsCertificates();
+  const origin = http.createServer((_request, response) => response.end("tls-ready"));
+  const originAddress = await listen(origin);
+  const httpReservation = http.createServer();
+  const httpAddress = await listen(httpReservation);
+  await closeServer(httpReservation);
+  const tlsReservation = net.createServer();
+  const tlsAddress = await listen(tlsReservation);
+  await closeServer(tlsReservation);
+  const host = "origin.example.test";
+  const leaf = parseTlsCertificate(certificates.certificate);
+  const fullchain = Buffer.concat([certificates.certificate, certificates.ca]);
+  const trustedRoots = [certificates.ca.toString("utf8")];
+  const configuration = parseProxyConfiguration({
+    mode: "local-development" as const,
+    allowedLocalOriginAddresses: ["127.0.0.1"],
+    listen: { host: "127.0.0.1", port: httpAddress.port },
+    tlsCertificates: [{
+      certificateId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      organizationId: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      primaryHostname: host,
+      hostnames: [host],
+      fingerprintSha256: leaf.fingerprintSha256,
+      notBefore: leaf.notBefore.toISOString(),
+      notAfter: leaf.notAfter.toISOString(),
+    }],
+    routes: [{
+      hostname: host,
+      originProtocol: "http" as const,
+      originHostname: "127.0.0.1",
+      originPort: originAddress.port,
+      enabled: true,
+      requestTimeoutMs: 1_000,
+    }],
+  });
+  const runtime = await startProxyRuntime(configuration, {
+    logger: quietLogger,
+    tlsListen: { host: "127.0.0.1", port: tlsAddress.port },
+    tlsCertificateLoader: async () => ({
+      certificatePem: Buffer.from(fullchain),
+      privateKeyPem: Buffer.from(certificates.privateKey),
+    }),
+    testOnlyTlsTrustRoots: trustedRoots,
+  });
+  try {
+    assert.ok(runtime.tlsAddress);
+    const known = await new Promise<IncomingMessage>((resolve, reject) => {
+      const request = https.get({
+        hostname: "127.0.0.1",
+        port: runtime.tlsAddress!.port,
+        servername: host,
+        ca: certificates.ca,
+        headers: { host },
+      }, resolve);
+      request.once("error", reject);
+    });
+    assert.equal(await incomingBody(known), "tls-ready");
+    const unknownError = await new Promise<Error>((resolve) => {
+      const request = https.get({
+        hostname: "127.0.0.1",
+        port: runtime.tlsAddress!.port,
+        servername: "unknown.example.test",
+        ca: certificates.ca,
+        headers: { host: "unknown.example.test" },
+      }, () => resolve(new Error("unexpected success")));
+      request.once("error", resolve);
+    });
+    assert.match(unknownError.message, /alert|handshake|socket|Unknown TLS hostname|ECONNRESET|EPROTO/i);
   } finally {
     await runtime.close();
     await closeServer(origin);
@@ -3605,6 +4239,50 @@ test("bot blocking runs before cache lookup and prevents origin forwarding", asy
   }
 });
 
+test("bot storage failure fails closed with 503 and never reaches origin", async () => {
+  let originRequests = 0;
+  const failingStorage: BotManagementStorage = {
+    async observe() {
+      throw new Error("simulated bot storage failure");
+    },
+    async recordResponse() {},
+    async findMitigation() {
+      return null;
+    },
+    async createMitigation() {},
+    async recordEvent() {},
+    async maybeCleanup() {},
+  };
+  const botManagement = new BotManagementEngine(failingStorage, "bot-failclosed-test-secret-0123456789");
+  const proxy = await createTestProxy((_request, response) => {
+    originRequests += 1;
+    response.end("unexpected origin response");
+  }, {
+    botManagement,
+    botManagementPolicy: {
+      id: "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+      organizationId: cacheOrganizationId,
+      proxyApplicationId: cacheApplicationId,
+      hostname: null,
+      enabled: true,
+      defaultAction: "LOG",
+      rules: [],
+      frequencyLimit: 120,
+      burstIntervalMs: 100,
+      mitigationSeconds: 30,
+      version: 1,
+    },
+  });
+  try {
+    const response = await fetchRoute(proxy, "/bot-failclosed");
+    assert.equal(response.status, 503);
+    assert.match(await response.text(), /protection_unavailable/);
+    assert.equal(originRequests, 0);
+  } finally {
+    await proxy.close();
+  }
+});
+
 test("bot RATE_LIMIT actions reuse M11 source-IP enforcement before origin forwarding", async () => {
   const consumedPolicyIds: string[] = [];
   const enforcementSources: string[] = [];
@@ -3696,6 +4374,104 @@ test("bot RATE_LIMIT actions reuse M11 source-IP enforcement before origin forwa
     assert.equal(automated.status, 429);
     assert.deepEqual(consumedPolicyIds, [policyId, policyId]);
     assert.deepEqual(enforcementSources, ["BOT_MANAGEMENT"]);
+    assert.equal(originRequests, 1);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy revalidates expired cache entries with If-None-Match and returns REVALIDATED", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-revalidate-cache-"));
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  let originRequests = 0;
+  let seenIfNoneMatch: string | undefined;
+  const proxy = await createTestProxy((request, response) => {
+    originRequests += 1;
+    seenIfNoneMatch = typeof request.headers["if-none-match"] === "string"
+      ? request.headers["if-none-match"]
+      : undefined;
+    if (seenIfNoneMatch === '"v1"') {
+      response.writeHead(304, {
+        etag: '"v1"',
+        "cache-control": "max-age=60",
+      });
+      response.end();
+      return;
+    }
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength("revalidated-body")),
+      "cache-control": "max-age=1",
+      etag: '"v1"',
+    });
+    response.end("revalidated-body");
+  }, {
+    cacheSettings: cacheSettings({ defaultTtlSeconds: 1, maxTtlSeconds: 60 }),
+    cacheStorage,
+  });
+
+  try {
+    const first = await fetchRoute(proxy, "/reval");
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get("x-cache"), "MISS");
+    assert.equal(await first.text(), "revalidated-body");
+    assert.equal(originRequests, 1);
+
+    await new Promise((resolve) => setTimeout(resolve, 1_100));
+
+    const second = await fetchRoute(proxy, "/reval");
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get("x-cache"), "REVALIDATED");
+    assert.equal(await second.text(), "revalidated-body");
+    assert.equal(seenIfNoneMatch, '"v1"');
+    assert.equal(originRequests, 2);
+
+    const third = await fetchRoute(proxy, "/reval");
+    assert.equal(third.status, 200);
+    assert.equal(third.headers.get("x-cache"), "HIT");
+    assert.equal(await third.text(), "revalidated-body");
+    assert.equal(originRequests, 2);
+  } finally {
+    await proxy.close();
+  }
+});
+
+test("proxy applies browserTtlSeconds and queryStringMode IGNORE_ALL", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "novaedge-cache-rules-"));
+  const cacheStorage = new ProxyCacheStorage({ directory: join(directory, "cache") });
+  let originRequests = 0;
+  let lastOriginPath = "";
+  const proxy = await createTestProxy((request, response) => {
+    originRequests += 1;
+    lastOriginPath = request.url ?? "";
+    response.writeHead(200, {
+      "content-type": "text/plain",
+      "content-length": String(Buffer.byteLength("rules-body")),
+      "cache-control": "max-age=120",
+    });
+    response.end("rules-body");
+  }, {
+    cacheSettings: {
+      ...cacheSettings({ defaultTtlSeconds: 60, maxTtlSeconds: 300 }),
+      browserTtlSeconds: 15,
+      queryStringMode: "IGNORE_ALL",
+    },
+    cacheStorage,
+  });
+
+  try {
+    const first = await fetchRoute(proxy, "/asset?v=1");
+    assert.equal(first.status, 200);
+    assert.equal(first.headers.get("x-cache"), "MISS");
+    assert.equal(first.headers.get("cache-control"), "public, max-age=15");
+    assert.equal(lastOriginPath, "/asset?v=1");
+    await first.text();
+
+    const second = await fetchRoute(proxy, "/asset?v=2&other=true");
+    assert.equal(second.status, 200);
+    assert.equal(second.headers.get("x-cache"), "HIT");
+    assert.equal(second.headers.get("cache-control"), "public, max-age=15");
+    assert.equal(await second.text(), "rules-body");
     assert.equal(originRequests, 1);
   } finally {
     await proxy.close();

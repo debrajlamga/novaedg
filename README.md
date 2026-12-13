@@ -3,7 +3,7 @@
 NOVAEDGE is an early-stage, independent cloud infrastructure project. The
 public website describes a product blueprint; it does not provide live DNS,
 CDN, TLS, firewall, analytics, billing or other cloud services. See
-[development status](docs/DEVELOPMENT_STATUS.md) for progress and limitations.
+[development status](docs/status.md) for progress and limitations.
 
 ## Local development
 
@@ -42,42 +42,45 @@ CDN. It requires an explicit validated route file and listens on
 PROXY_CONFIG_PATH=/absolute/path/to/proxy.local.json npm run dev:proxy
 ```
 
-See [the local proxy runtime guide](docs/M8.1_PROXY_RUNTIME_GUIDE.md) and
-[M8.1 acceptance report](docs/M8.1_ACCEPTANCE_REPORT.md). The latest
-[M8.1.1 implementation report](docs/M8.1.1_IMPLEMENTATION_REPORT.md) records
+See the local proxy runtime guide and
+M8.1 acceptance report. The latest
+M8.1.1 implementation report records
 the current gate results and remaining TCP timeout limitation. Do not expose
 the listener publicly.
 
-## Checks and container
+## Checks and native run
 
 ```sh
 npm run check
-docker compose up --build
+npm run build
+deploy/scripts/run-native.sh api    # or worker|web|proxy|smtp (after build)
 ```
 
-`npm run check` validates both workspaces. Docker Compose continues to publish
-the API on host loopback port `3001`; its health check uses `/health/ready`.
-Set `NEXT_PUBLIC_SITE_URL` to an absolute HTTPS origin only when a canonical
-public domain is configured.
+`npm run check` validates both workspaces. NOVAEDGE runs natively (Node.js
+processes under systemd, system PostgreSQL/ClamAV, native Caddy) — see
+[deploy/README.md](deploy/README.md). The API publishes on loopback port
+`3001`; its health check uses `/health/ready`. Set `NEXT_PUBLIC_SITE_URL`
+to an absolute HTTPS origin only when a canonical public domain is configured.
 
 ## Project tracking
 
-- [Development status and progress log](docs/DEVELOPMENT_STATUS.md)
-- [M8 architecture audit and staged plan](docs/M8_IMPLEMENTATION_PLAN.md)
-- [M8.1 local proxy runtime guide](docs/M8.1_PROXY_RUNTIME_GUIDE.md)
-- [M8.1 implementation and acceptance report](docs/M8.1_IMPLEMENTATION_REPORT.md)
-- [M8.1 acceptance report](docs/M8.1_ACCEPTANCE_REPORT.md)
-- [M8.1.1 gap-closure report](docs/M8.1.1_IMPLEMENTATION_REPORT.md)
-- [Current tasks](docs/TASKS.md)
-- [Architecture decisions](docs/DECISIONS.md)
-- [Known limitations](docs/KNOWN_LIMITATIONS.md)
-- [Security review log](docs/SECURITY_REVIEW_LOG.md)
-- [M1 public website testing](docs/WEB_TESTING.md)
-- [M1 route inventory](docs/WEBSITE_ROUTES.md)
+- [Development status and progress log](docs/status.md)
+- M8 architecture audit and staged plan
+- M8.1 local proxy runtime guide
+- M8.1 implementation and acceptance report
+- M8.1 acceptance report
+- M8.1.1 gap-closure report
+- [Current tasks](docs/tasks.md)
+- [Architecture decisions](docs/decisions.md)
+- [Known limitations](docs/limitations.md)
+- [Security review log](docs/security-log.md)
+- M1 public website testing
+- M1 route inventory
 - [Feature registry](FEATURE_REGISTRY.csv)
 
 Milestones are completed and reviewed one at a time. M7 local DNSSEC acceptance
-has passed; public DNSSEC and Docker image builds remain blocked by external
-infrastructure/permissions. M8.0 architecture planning is complete; M8.1 is
-local-only and incomplete pending real TCP connect-timeout verification;
-M8.2 and M9 have not started.
+has passed; public DNSSEC remains blocked by external infrastructure.
+M8.0 architecture planning is complete; M8.1 is local-only and incomplete
+pending real TCP connect-timeout verification; M8.2 and M9 have not started.
+Deployment is native-only (systemd + system PostgreSQL/ClamAV + Caddy);
+container tooling was removed entirely on 2026-12-13.

@@ -2,6 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 import { parse } from "yaml";
 import type { IncomingHttpHeaders } from "node:http";
 import type { ProxyRouteApiSecurity } from "./proxy-config.js";
+import { normalizeFirewallNetwork } from "./firewall-ip.js";
 
 export interface ApiOperation {
   readonly method: "GET"|"POST"|"PUT"|"PATCH"|"DELETE"|"HEAD"|"OPTIONS";
@@ -272,12 +273,29 @@ export function findApiOperation(
   ) ?? null;
 }
 
+const dangerousBodyKeys = new Set(["__proto__", "constructor", "prototype"]);
+
 function validateJsonValue(
   schema: Readonly<Record<string, unknown>>,
   value: unknown,
   depth = 0,
 ): string | null {
   if (depth > 16) return "schema_too_deep";
+  if (value && typeof value === "object") {
+    const keys = Array.isArray(value) ? [] : Object.keys(value);
+    for (const key of keys) {
+      if (dangerousBodyKeys.has(key)) return "dangerous_body_property";
+    }
+    if (depth > 0) {
+      const nested = Array.isArray(value) ? value : Object.values(value);
+      for (const child of nested) {
+        if (child && typeof child === "object") {
+          const childError = validateJsonValue({}, child, depth + 1);
+          if (childError) return childError;
+        }
+      }
+    }
+  }
   const type = schema.type;
   if (type === "object") {
     if (!value || typeof value !== "object" || Array.isArray(value)) return "invalid_body_type";
@@ -438,8 +456,14 @@ export function validateApiRequest(
 }
 
 export function apiSourceIdentityHash(sourceIp: string, secret: string): string {
+  let normalized = sourceIp;
+  try {
+    normalized = normalizeFirewallNetwork(sourceIp).value;
+  } catch {
+    normalized = sourceIp.trim().toLowerCase();
+  }
   return createHmac("sha256", secret)
     .update("novaedge:api-security:source:v1\0")
-    .update(sourceIp)
+    .update(normalized)
     .digest("hex");
 }

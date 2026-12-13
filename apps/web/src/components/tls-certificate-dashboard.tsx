@@ -20,6 +20,7 @@ interface Certificate {
   readonly activeConfigurationVersion: number | null;
   readonly failureCode: string | null;
   readonly failureMessageRedacted: string | null;
+  readonly updatedAt?: string;
   readonly hostnames: readonly { readonly hostname: string; readonly verificationStatus: string }[];
 }
 
@@ -248,8 +249,10 @@ export function TlsCertificateDashboard() {
     setError("");
     setNotice("");
     try {
+      const current = items.find((entry) => entry.id === id) ?? selectedCertificate;
       await apiRequest(`/tls/certificates/${id}/renewal`, apiJson("PATCH", {
         renewalDaysBefore: Number(renewalDays),
+        ...(current?.updatedAt ? { expectedUpdatedAt: current.updatedAt } : {}),
       }));
       setNotice("Renewal configuration saved.");
       await inspect(items.find((entry) => entry.id === id) ?? selectedCertificate!);
@@ -375,6 +378,12 @@ export function TlsCertificateDashboard() {
           <article key={certificate.id}>
             <h3>{certificate.primaryHostname}</h3>
             <p>Status: {certificate.status}</p>
+            <p>Saved: {certificate.status === "PENDING" || certificate.status === "ISSUING" ? "issuance in progress" : "persisted"}</p>
+            <p>Pending: {certificate.activationStatus === "PENDING" || certificate.activationStatus === "SYNCHRONIZING" ? "awaiting runtime acknowledgement" : "no"}</p>
+            <p>Active: {certificate.status === "ACTIVE" && certificate.activationStatus === "ACTIVE" ? "acknowledged by TLS runtime" : "no"}</p>
+            <p>Failed: {certificate.activationStatus === "FAILED" || certificate.status === "FAILED" ? (certificate.failureCode ?? "failed") : "no"}</p>
+            <p>Expired: {certificate.status === "EXPIRED" || (certificate.notAfter !== null && new Date(certificate.notAfter).getTime() <= Date.now()) ? "yes" : "no"}</p>
+            <p>Revoked: {certificate.status === "REVOKED" ? "yes" : "no"}</p>
             <p>Encrypted key version: {certificate.keyVersion}</p>
             <p>Challenge: {certificate.challengeType}</p>
             <p>Runtime activation: {certificate.activationStatus}</p>

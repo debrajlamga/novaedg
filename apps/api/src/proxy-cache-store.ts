@@ -25,7 +25,14 @@ const varyHeaderAllowlist = new Set([
 const maximumMetadataBytes = 32 * 1024;
 const maximumEntries = 50_000;
 
-const metadataSchema = z.object({
+export class ProxyCacheIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ProxyCacheIntegrityError";
+  }
+}
+
+export const proxyCacheMetadataSchema = z.object({
   schemaVersion: z.literal(1),
   organizationId: z.string().regex(uuidPattern),
   applicationId: z.string().regex(uuidPattern),
@@ -63,7 +70,7 @@ export interface ProxyCacheEntryMetadata {
   readonly expiresAt: number;
 }
 
-interface StoredMetadata extends ProxyCacheEntryMetadata {
+export interface ProxyCacheStoredMetadata extends ProxyCacheEntryMetadata {
   readonly schemaVersion: 1;
   readonly baseHash: string;
   readonly entryHash: string;
@@ -76,7 +83,7 @@ interface StoredEntry {
   readonly directory: string;
   readonly metadataPath: string;
   readonly bodyPath: string;
-  readonly metadata: StoredMetadata;
+  readonly metadata: ProxyCacheStoredMetadata;
   readonly storageBytes: number;
   lastAccessAt: number;
 }
@@ -86,6 +93,33 @@ export interface ProxyCacheLookup {
   readonly entry?: ProxyCacheEntryMetadata;
   readonly bodyPath?: string;
   readonly generation?: string;
+}
+
+export interface ProxyCacheFillLease {
+  readonly organizationId: string;
+  readonly applicationId: string;
+  readonly fillKey: string;
+  readonly ownerToken: string;
+  readonly fencingToken: string;
+  readonly generation: string;
+}
+
+export type ProxyCacheFillCoordination =
+  | { readonly kind: "owner"; readonly lease: ProxyCacheFillLease }
+  | { readonly kind: "hit"; readonly lookup: ProxyCacheLookup }
+  | { readonly kind: "bypass" };
+
+export interface ProxyCacheWriteInput {
+  readonly scope: ProxyCacheScope;
+  readonly requestTarget: string;
+  readonly requestHeaders: IncomingHttpHeaders;
+  readonly responseHeaders: Readonly<Record<string, string | readonly string[]>>;
+  readonly varyNames: readonly string[];
+  readonly expiresAt: number;
+  readonly expectedBytes: number;
+  readonly generation?: string;
+  readonly fillLease?: ProxyCacheFillLease;
+  readonly onStorageError?: (error: unknown) => void;
 }
 
 export interface ProxyCacheMetrics {
@@ -102,6 +136,49 @@ export interface ProxyCacheMetrics {
   readonly storageErrors: number;
 }
 
+export interface ProxyCacheStorageBackend {
+  readonly maximumBytes: number;
+  readonly maximumObjectBytes: number;
+  initialize(): Promise<void>;
+  lookup(
+    scope: ProxyCacheScope,
+    requestTarget: string,
+    requestHeaders: IncomingHttpHeaders,
+    maximumTtlSeconds: number,
+  ): Promise<ProxyCacheLookup>;
+  openBody(entry: ProxyCacheLookup): Promise<{
+    readonly handle: FileHandle;
+    readonly body: ReturnType<FileHandle["createReadStream"]>;
+  }>;
+  recordBypass(scope: ProxyCacheScope): void;
+  recordHit(scope: ProxyCacheScope): void;
+  recordStorageError(scope: ProxyCacheScope): void;
+  invalidate(bodyPath: string): Promise<void>;
+  revalidateEntry?(
+    bodyPath: string,
+    headers: Readonly<Record<string, string | readonly string[]>>,
+    expiresAt: number,
+  ): Promise<boolean>;
+  metrics(
+    scope: Pick<ProxyCacheScope, "organizationId" | "applicationId">,
+  ): ProxyCacheMetrics;
+  createWriter(input: ProxyCacheWriteInput): Promise<Transform | null>;
+  purge(
+    scope: Pick<ProxyCacheScope, "organizationId" | "applicationId">,
+    target: ProxyCachePurgeTarget,
+  ): Promise<ProxyCachePurgeResult>;
+  cleanupExpired(maximumEntriesToCheck?: number): Promise<void>;
+  close?(): Promise<void> | void;
+  coordinateFill?(
+    scope: ProxyCacheScope,
+    requestTarget: string,
+    requestHeaders: IncomingHttpHeaders,
+    maximumTtlSeconds: number,
+  ): Promise<ProxyCacheFillCoordination>;
+  renewFillLease?(lease: ProxyCacheFillLease): Promise<boolean>;
+  releaseFillLease?(lease: ProxyCacheFillLease): Promise<void>;
+}
+
 export interface ProxyCacheStorageOptions {
   readonly directory: string;
   readonly maximumBytes?: number;
@@ -110,7 +187,9 @@ export interface ProxyCacheStorageOptions {
 
 export type ProxyCachePurgeTarget =
   | { readonly scope: "URL"; readonly hostname: string; readonly requestTarget: string }
+  | { readonly scope: "PREFIX"; readonly hostname: string; readonly pathPrefix: string }
   | { readonly scope: "HOSTNAME"; readonly hostname: string }
+  | { readonly scope: "ZONE"; readonly zone: string }
   | { readonly scope: "APPLICATION" };
 
 export interface ProxyCachePurgeResult {
@@ -200,6 +279,40 @@ function makeEntryHash(
   return hash.digest("hex");
 }
 
+export function makeProxyCacheBaseHash(
+  scope: ProxyCacheScope,
+  requestTarget: string,
+): string {
+  return makeBaseHash(scope, requestTarget);
+}
+
+export function makeProxyCacheEntryHash(
+  baseHash: string,
+  varyNames: readonly string[],
+  varyRequestHeaders: Readonly<Record<string, string>>,
+): string {
+  return makeEntryHash(baseHash, varyNames, varyRequestHeaders);
+}
+
+export function proxyCacheHeaderValue(
+  headers: IncomingHttpHeaders,
+  name: string,
+): string {
+  return headerValue(headers, name);
+}
+
+export function makeProxyCacheFillKey(
+  scope: ProxyCacheScope,
+  requestTarget: string,
+  requestHeaders: IncomingHttpHeaders,
+): string {
+  const hash = createHash("sha256").update(makeBaseHash(scope, requestTarget));
+  for (const name of [...varyHeaderAllowlist].sort()) {
+    hash.update("\0").update(name).update("\0").update(headerValue(requestHeaders, name));
+  }
+  return hash.digest("hex");
+}
+
 function isUuid(value: string): boolean {
   return uuidPattern.test(value);
 }
@@ -235,7 +348,7 @@ async function ensurePrivateDirectory(path: string): Promise<void> {
   }
 }
 
-export class ProxyCacheStorage {
+export class ProxyCacheStorage implements ProxyCacheStorageBackend {
   readonly directory: string;
   readonly maximumBytes: number;
   readonly maximumObjectBytes: number;
@@ -372,15 +485,15 @@ export class ProxyCacheStorage {
     await this.evictUntilWithinLimits();
   }
 
-  private async readMetadata(path: string): Promise<StoredMetadata> {
+  private async readMetadata(path: string): Promise<ProxyCacheStoredMetadata> {
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
     try {
       const information = await handle.stat();
       if (!information.isFile() || information.size > maximumMetadataBytes) {
         throw new Error("Proxy cache metadata file is invalid");
       }
-      const value: unknown = JSON.parse(await handle.readFile("utf8"));
-      return metadataSchema.parse(value) as StoredMetadata;
+        const value: unknown = JSON.parse(await handle.readFile("utf8"));
+        return proxyCacheMetadataSchema.parse(value);
     } finally {
       await handle.close();
     }
@@ -457,6 +570,17 @@ export class ProxyCacheStorage {
       ) {
         expired = true;
         counters.expired += 1;
+        const hasValidator =
+          entry.metadata.headers.etag !== undefined ||
+          entry.metadata.headers["last-modified"] !== undefined;
+        if (hasValidator) {
+          return {
+            kind: "expired",
+            entry: entry.metadata,
+            bodyPath: entry.bodyPath,
+            generation,
+          };
+        }
         await this.withMutation(() =>
           this.deleteEntry(entry, false),
         ).catch(() => {
@@ -491,7 +615,7 @@ export class ProxyCacheStorage {
     const information = await handle.stat();
     if (!information.isFile() || information.size !== entry.entry.bodyLength) {
       await handle.close();
-      throw new Error("Proxy cache body failed integrity validation");
+      throw new ProxyCacheIntegrityError("Proxy cache body failed integrity validation");
     }
     return {
       handle,
@@ -520,6 +644,54 @@ export class ProxyCacheStorage {
     await this.withMutation(() => this.deleteEntry(entry, false));
   }
 
+  async revalidateEntry(
+    bodyPath: string,
+    headers: Readonly<Record<string, string | readonly string[]>>,
+    expiresAt: number,
+  ): Promise<boolean> {
+    await this.initialize();
+    return this.withMutation(async () => {
+      const entry = [...this.entries.values()].find(
+        (candidate) => candidate.bodyPath === bodyPath,
+      );
+      if (!entry) return false;
+      const now = Date.now();
+      const updatedMetadata: ProxyCacheStoredMetadata = {
+        ...entry.metadata,
+        headers,
+        storedAt: now,
+        expiresAt,
+      };
+      const serialized = JSON.stringify(updatedMetadata);
+      if (Buffer.byteLength(serialized, "utf8") > maximumMetadataBytes) {
+        return false;
+      }
+      const temporaryPath = `${entry.metadataPath}.${randomUUID()}.tmp`;
+      const handle = await open(
+        temporaryPath,
+        constants.O_CREAT |
+          constants.O_EXCL |
+          constants.O_WRONLY |
+          constants.O_NOFOLLOW,
+        0o600,
+      );
+      try {
+        await handle.writeFile(serialized, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(temporaryPath, entry.metadataPath);
+      const updatedEntry: StoredEntry = {
+        ...entry,
+        metadata: updatedMetadata,
+        lastAccessAt: now,
+      };
+      this.entries.set(entry.id, updatedEntry);
+      return true;
+    });
+  }
+
   metrics(scope: Pick<ProxyCacheScope, "organizationId" | "applicationId">): ProxyCacheMetrics {
     const key = applicationKey(scope);
     let entries = 0;
@@ -543,17 +715,7 @@ export class ProxyCacheStorage {
     };
   }
 
-  async createWriter(input: {
-    readonly scope: ProxyCacheScope;
-    readonly requestTarget: string;
-    readonly requestHeaders: IncomingHttpHeaders;
-    readonly responseHeaders: Readonly<Record<string, string | readonly string[]>>;
-    readonly varyNames: readonly string[];
-    readonly expiresAt: number;
-    readonly expectedBytes: number;
-    readonly generation?: string;
-    readonly onStorageError?: (error: unknown) => void;
-  }): Promise<Transform | null> {
+  async createWriter(input: ProxyCacheWriteInput): Promise<Transform | null> {
     await this.initialize();
     const { scope } = input;
     let normalizedRequestTarget: string;
@@ -600,7 +762,7 @@ export class ProxyCacheStorage {
         throw error;
       }
       const storedAt = Date.now();
-      const metadata: StoredMetadata = {
+      const metadata: ProxyCacheStoredMetadata = {
         schemaVersion: 1,
         organizationId: scope.organizationId,
         applicationId: scope.applicationId,
@@ -647,26 +809,42 @@ export class ProxyCacheStorage {
     return this.withMutation(async () => {
       const appKey = applicationKey(scope);
       this.applicationEpoch.set(appKey, (this.applicationEpoch.get(appKey) ?? 0) + 1);
-      if (target.scope !== "APPLICATION") {
-        const hostKey = `${appKey}\0${target.hostname}`;
-        this.hostnameEpoch.set(hostKey, (this.hostnameEpoch.get(hostKey) ?? 0) + 1);
-        if (target.scope === "URL") {
-          let normalizedRequestTarget: string;
-          try {
-            normalizedRequestTarget = normalizeCacheRequestTarget(target.requestTarget);
-          } catch {
-            normalizedRequestTarget = target.requestTarget;
-          }
-          const urlKey = `${hostKey}\0${normalizedRequestTarget}`;
-          this.urlEpoch.set(urlKey, (this.urlEpoch.get(urlKey) ?? 0) + 1);
+      const zoneMatches = (hostname: string, zone: string): boolean =>
+        hostname === zone || hostname.endsWith(`.${zone}`);
+      const affectedHostnames = target.scope === "APPLICATION" || target.scope === "ZONE"
+        ? []
+        : [target.hostname];
+      for (const hostname of affectedHostnames) {
+        const scopedHostKey = `${appKey}\0${hostname}`;
+        this.hostnameEpoch.set(scopedHostKey, (this.hostnameEpoch.get(scopedHostKey) ?? 0) + 1);
+        if (target.scope === "URL" && hostname === target.hostname) {
+          const normalizedRequestTarget = normalizeCacheRequestTarget(target.requestTarget);
+          const scopedUrlKey = `${scopedHostKey}\0${normalizedRequestTarget}`;
+          this.urlEpoch.set(scopedUrlKey, (this.urlEpoch.get(scopedUrlKey) ?? 0) + 1);
         }
       }
+      const normalizedPrefix = target.scope === "PREFIX"
+        ? normalizeCacheRequestTarget(target.pathPrefix)
+        : null;
+      if (normalizedPrefix?.includes("?")) {
+        throw new Error("Cache purge prefix must not contain a query");
+      }
+      const normalizedUrl = target.scope === "URL"
+        ? normalizeCacheRequestTarget(target.requestTarget)
+        : null;
       const selected = [...this.entries.values()].filter((entry) =>
         applicationKey(entry.metadata) === appKey &&
         (target.scope === "APPLICATION" ||
-          entry.metadata.hostname === target.hostname) &&
-        (target.scope !== "URL" ||
-          entry.metadata.requestTarget === normalizeCacheRequestTarget(target.requestTarget)),
+          (target.scope === "ZONE"
+            ? zoneMatches(entry.metadata.hostname, target.zone)
+            : entry.metadata.hostname === target.hostname)) &&
+        (target.scope !== "URL" || entry.metadata.requestTarget === normalizedUrl) &&
+        (target.scope !== "PREFIX" || (() => {
+          const path = entry.metadata.requestTarget.split("?", 1)[0] ?? "/";
+          return normalizedPrefix === "/" ||
+            path === normalizedPrefix ||
+            path.startsWith(`${normalizedPrefix}/`);
+        })()),
       );
       let entriesRemoved = 0;
       let bytesRemoved = 0;
@@ -719,9 +897,12 @@ export class ProxyCacheStorage {
 
   async completeWriter(context: CacheWriterContext): Promise<void> {
     if (context.released) return;
-    await context.handle.sync();
-    await context.handle.close();
-    context.released = true;
+    try {
+      await context.handle.sync();
+    } finally {
+      await context.handle.close().catch(() => undefined);
+      context.released = true;
+    }
     try {
       await this.withMutation(async () => {
         this.reservedBytes -= context.reservationBytes;
@@ -883,7 +1064,7 @@ interface CacheWriterContext {
   readonly scope: ProxyCacheScope;
   readonly directory: string;
   readonly temporaryPath: string;
-  readonly metadata: StoredMetadata;
+  readonly metadata: ProxyCacheStoredMetadata;
   readonly handle: FileHandle;
   readonly expectedBytes: number;
   readonly reservationBytes: number;

@@ -381,6 +381,49 @@ test("policy rules use ascending priority and temporary BLOCK mitigations expire
   assert.ok(!afterExpiry.reasons.includes("ACTIVE_TEMPORARY_MITIGATION"));
 });
 
+test("malformed source IPs do not crash inspection and mapped forms share one identity", async () => {
+  const storage = new MemoryBotStorage();
+  const engine = new BotManagementEngine(storage, "c".repeat(32));
+  const policy = createPolicy();
+  const malformed = await engine.inspect(policy, createObservation({ sourceIp: "not-an-ip" }));
+  assert.equal(typeof malformed.sourceKey, "string");
+  assert.equal(malformed.sourceKey.length, 64);
+  const mapped = await engine.inspect(policy, createObservation({ sourceIp: "::ffff:203.0.113.8" }));
+  const plain = await engine.inspect(policy, createObservation({ sourceIp: "203.0.113.8" }));
+  assert.equal(mapped.sourceKey, plain.sourceKey);
+  const upperV6 = await engine.inspect(policy, createObservation({ sourceIp: "2001:DB8::1" }));
+  const lowerV6 = await engine.inspect(policy, createObservation({ sourceIp: "2001:db8::1" }));
+  assert.equal(upperV6.sourceKey, lowerV6.sourceKey);
+});
+
+test("spoofed crawler claims with mismatched headers never verify", async () => {
+  const storage = new MemoryBotStorage();
+  const engine = new BotManagementEngine(
+    storage,
+    "d".repeat(32),
+    new ForwardConfirmedCrawlerVerifier(resolver({
+      reverse: async () => ["crawl.googlebot.com."],
+      forward: async () => ["198.51.100.99"],
+    })),
+  );
+  const decision = await engine.inspect(createPolicy({
+    rules: [{
+      id: "verified-allow",
+      priority: 1,
+      classification: "VERIFIED_BOT",
+      crawler: "googlebot",
+      action: "ALLOW",
+    }],
+  }), createObservation({
+    userAgent: "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+    secFetchDest: "",
+    secFetchMode: "",
+    secFetchSite: "",
+  }));
+  assert.notEqual(decision.classification, "VERIFIED_BOT");
+  assert.ok(decision.reasons.includes("CRAWLER_FORWARD_MISMATCH"));
+});
+
 test("RATE_LIMIT decisions link to a real existing M11 policy", async () => {
   const storage = new MemoryBotStorage();
   storage.behavior = {

@@ -11,12 +11,12 @@ export default function SecurityPage() {
     <InfoPage
       eyebrow="SECURITY OVERVIEW"
       title="Security claims need an enforcement point."
-      description="NOVAEDGE is developing its foundation. The website does not inspect customer traffic, block attacks, manage credentials or provide a security product."
-      sectionTitle="A foundation is not a security service."
-      sectionDescription="The current API validates basic runtime configuration and exposes process health. These measures are not customer account or network security."
+      description="NOVAEDGE security controls exist locally in development. No public service currently inspects customer traffic, blocks attacks, or manages production credentials."
+      sectionTitle="Local controls are not a live security service."
+      sectionDescription="The local API implements authentication, MFA, tenant isolation, audit logs, WAF, firewall and rate limiting for development testing. None of this protects public customer traffic today."
       cards={[
-        { title: "Implemented foundation", description: "Strict TypeScript tooling, a loopback API default, environment validation and a minimal health-only API.", label: "Foundation only" },
-        { title: "Not yet implemented", description: "Authentication, MFA, tenant isolation, customer audit logs, provider secret vault, WAF, firewall and rate limiting.", label: "Unavailable" },
+        { title: "Implemented locally", description: "Authentication with MFA, tenant isolation, audit logs, WAF, firewall and rate limiting implemented and tested locally; no public enforcement.", label: "Local only" },
+        { title: "Not yet implemented", description: "Public traffic enforcement, provider secret vault operations, independent penetration testing and production key custody.", label: "Unavailable" },
         { title: "Infrastructure requirements", description: "DDoS mitigation, CDN delivery and TLS automation require real network/provider integration and capacity testing.", label: "Not configured" },
       ]}
       steps={["Define threat models and data boundaries.", "Implement server-side identity and authorization.", "Test each service at its real enforcement layer before publishing a protection claim."]}

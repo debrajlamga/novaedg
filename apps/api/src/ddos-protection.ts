@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { Prisma, PrismaClient } from "./generated/prisma/client.js";
 import type { ProxyRouteDdosProtection } from "./proxy-config.js";
+import { normalizeFirewallNetwork } from "./firewall-ip.js";
 
 const trafficBucketMs = 10_000;
 const maximumTrackedMitigations = 5_000;
@@ -81,6 +82,29 @@ export interface DdosProtectionStorage {
     },
   ): Promise<void>;
   maybeCleanup?(now: Date): Promise<void>;
+}
+
+export function normalizeDdosSourceIp(sourceIp: string): string {
+  try {
+    return normalizeFirewallNetwork(sourceIp).value;
+  } catch {
+    return sourceIp.trim().toLowerCase();
+  }
+}
+
+function ddosSourceKey(
+  identitySecret: string,
+  policy: ProxyRouteDdosProtection,
+  sourceIp: string,
+): string {
+  return createHmac("sha256", identitySecret)
+    .update("novaedge:ddos:v1\0")
+    .update(policy.organizationId)
+    .update("\0")
+    .update(policy.id)
+    .update("\0")
+    .update(normalizeDdosSourceIp(sourceIp))
+    .digest("hex");
 }
 
 function methodCounterField(method: string | undefined): MethodCounterField {
@@ -188,14 +212,7 @@ export class PostgresDdosProtectionStorage implements DdosProtectionStorage {
     observation: DdosRequestObservation,
   ): Promise<DdosDecision> {
     const now = observation.now ?? new Date();
-    const sourceKey = createHmac("sha256", this.identitySecret)
-      .update("novaedge:ddos:v1\0")
-      .update(policy.organizationId)
-      .update("\0")
-      .update(policy.id)
-      .update("\0")
-      .update(observation.sourceIp)
-      .digest("hex");
+    const sourceKey = ddosSourceKey(this.identitySecret, policy, observation.sourceIp);
     const sourceSlot = Number.parseInt(sourceKey.slice(0, 4), 16) % sourceSketchSize;
     const bucketAt = new Date(
       Math.floor(now.getTime() / trafficBucketMs) * trafficBucketMs,
@@ -555,14 +572,7 @@ export class PostgresDdosProtectionStorage implements DdosProtectionStorage {
     },
   ): Promise<DdosDecision> {
     const now = observation.now ?? new Date();
-    const sourceKey = createHmac("sha256", this.identitySecret)
-      .update("novaedge:ddos:v1\0")
-      .update(policy.organizationId)
-      .update("\0")
-      .update(policy.id)
-      .update("\0")
-      .update(observation.sourceIp)
-      .digest("hex");
+    const sourceKey = ddosSourceKey(this.identitySecret, policy, observation.sourceIp);
     const windowStart = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
     const action = policy.emergencyMode ? "BLOCK" : policy.mitigationAction;
     const expiresAt = new Date(

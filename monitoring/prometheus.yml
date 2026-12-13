@@ -13,8 +13,8 @@ scrape_configs:
       credentials_file: /run/secrets/m20_metrics_token
     static_configs:
       - targets:
-          - api:9090
-          - api-2:9090
+          - 127.0.0.1:9090
+          - 127.0.0.1:9091
 
   - job_name: novaedge-worker
     metrics_path: /metrics
@@ -23,7 +23,7 @@ scrape_configs:
       credentials_file: /run/secrets/m20_metrics_token
     static_configs:
       - targets:
-          - worker:9090
+          - 127.0.0.1:9092
 
   - job_name: novaedge-backup
     metrics_path: /metrics
@@ -32,12 +32,12 @@ scrape_configs:
       credentials_file: /run/secrets/m20_metrics_token
     static_configs:
       - targets:
-          - backup-agent:9200
+          - 127.0.0.1:9200
 
   - job_name: novaedge-host
     static_configs:
       - targets:
-          - node-exporter:9100
+          - 127.0.0.1:9100
 
   - job_name: novaedge-readiness
     metrics_path: /probe
@@ -45,16 +45,15 @@ scrape_configs:
       module: [http_ready]
     static_configs:
       - targets:
-          - http://api:3001/health/ready
-          - http://api-2:3001/health/ready
-          - http://worker:3002/health/ready
+          - http://127.0.0.1:3001/health/ready
+          - http://127.0.0.1:3002/health/ready
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target
       - source_labels: [__address__]
         target_label: instance
       - target_label: __address__
-        replacement: blackbox-exporter:9115
+        replacement: 127.0.0.1:9115
 
   - job_name: novaedge-ingress
     metrics_path: /probe
@@ -69,7 +68,7 @@ scrape_configs:
       - source_labels: [__address__]
         target_label: instance
       - target_label: __address__
-        replacement: blackbox-exporter:9115
+        replacement: 127.0.0.1:9115
 
   - job_name: novaedge-scanner
     metrics_path: /probe
@@ -84,4 +83,4 @@ scrape_configs:
       - source_labels: [__address__]
         target_label: instance
       - target_label: __address__
-        replacement: blackbox-exporter:9115
+        replacement: 127.0.0.1:9115

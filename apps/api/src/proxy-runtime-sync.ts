@@ -150,9 +150,15 @@ export function startProxyRuntimeSynchronization(
               hostname: request.hostname,
               requestTarget: request.requestTarget,
             }
-            : request.scope === "HOSTNAME"
-              ? { scope: request.scope, hostname: request.hostname }
-              : { scope: request.scope };
+            : request.scope === "PREFIX"
+              ? {
+                scope: request.scope,
+                hostname: request.hostname,
+                pathPrefix: request.pathPrefix,
+              }
+              : request.scope === "HOSTNAME"
+                ? { scope: request.scope, hostname: request.hostname }
+                : { scope: request.scope };
           const purged = await runtime.purgeCache(
             request.organizationId,
             request.applicationId,

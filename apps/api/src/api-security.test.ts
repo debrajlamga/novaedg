@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  apiSourceIdentityHash,
   normalizeObservedRoute,
   parseOpenApiSpec,
   validateApiRequest,
@@ -165,6 +166,64 @@ test("header and cookie parameters enforce enum, numeric bounds, and string cons
   for (const cookieMode of ["s", "toolong", "unsafe"]) {
     assert.equal(validate({ "x-count": "2", cookie: `limit=2; mode=${cookieMode}` }).valid, false);
   }
+});
+
+test("prototype-pollution keys are rejected at any depth", () => {
+  const operation: ProxyRouteApiSecurity["operations"][number] = {
+    method: "POST",
+    path: "/items",
+    parameters: [],
+    requestContentTypes: ["application/json"],
+    requestBodyRequired: true,
+    requestBodySchema: {
+      type: "object",
+      required: ["name"],
+      additionalProperties: false,
+      properties: { name: { type: "string" } },
+    },
+  };
+  const validate = (body: string) => validateApiRequest(
+    settings([operation]),
+    "POST",
+    "/items",
+    new URLSearchParams(),
+    { "content-type": "application/json" },
+    Buffer.from(body),
+  );
+  assert.equal(validate('{"name":"x","__proto__":{"polluted":true}}').reason, "dangerous_body_property");
+  assert.equal(validate('{"name":"x","constructor":{"prototype":{"polluted":true}}}').reason, "dangerous_body_property");
+  assert.equal(validate('{"name":"x"}').valid, true);
+  assert.equal(({} as Record<string, unknown>).polluted, undefined);
+});
+
+test("deeply nested bodies are rejected by the depth bound", () => {
+  const operation: ProxyRouteApiSecurity["operations"][number] = {
+    method: "POST",
+    path: "/items",
+    parameters: [],
+    requestContentTypes: ["application/json"],
+    requestBodyRequired: true,
+    requestBodySchema: { type: "object", properties: { a: { type: "object" } } },
+  };
+  let deep = '"x"';
+  for (let index = 0; index < 25; index += 1) deep = `{"a":${deep}}`;
+  const result = validateApiRequest(
+    settings([operation]),
+    "POST",
+    "/items",
+    new URLSearchParams(),
+    { "content-type": "application/json" },
+    Buffer.from(deep),
+  );
+  assert.equal(result.valid, false);
+});
+
+test("source identity hashes normalize mapped and IPv6 textual forms", () => {
+  const secret = "s".repeat(32);
+  assert.equal(apiSourceIdentityHash("::ffff:192.0.2.1", secret), apiSourceIdentityHash("192.0.2.1", secret));
+  assert.equal(apiSourceIdentityHash("2001:DB8::1", secret), apiSourceIdentityHash("2001:db8::1", secret));
+  assert.notEqual(apiSourceIdentityHash("192.0.2.1", secret), apiSourceIdentityHash("192.0.2.2", secret));
+  assert.equal(apiSourceIdentityHash("not-an-ip", secret).length, 64);
 });
 
 test("observed routes parameterize identifiers without retaining query values", () => {

@@ -14,14 +14,30 @@ const outputLimit = 1024 * 1024;
 const testsBySelection = {
   bot: [".test-dist/bot-management.integration.test.js"],
   ddos: [".test-dist/ddos-protection.integration.test.js"],
+  server: [".test-dist/server.test.js"],
+  "server-membership": [".test-dist/server.test.js"],
+  "account-security": [".test-dist/account-security.integration.test.js"],
   m21: [".test-dist/metrics.integration.test.js"],
   m18: [".test-dist/email-infrastructure.integration.test.js"],
   m19: [".test-dist/support.integration.test.js"],
   m20: [".test-dist/multi-instance.integration.test.js"],
+  m26: [".test-dist/edge-network.integration.test.js"],
+  m28: [".test-dist/cache-node.integration.test.js"],
+  m29: [".test-dist/distributed-proxy-cache.integration.test.js"],
+  "m29-native": [".test-dist/native-storage-node.postgres.integration.test.js"],
+  "m29-shield-nonce": [".test-dist/shield-nonce.postgres.integration.test.js"],
   m17: [".test-dist/job-queue.integration.test.js"],
-  m171: [".test-dist/job-queue.m171.integration.test.js"],
+  workers: [".test-dist/job-queue-workers.integration.test.js"],
   "m17-performance": [".test-dist/job-queue.performance.integration.test.js"],
   "rate-limit": [".test-dist/rate-limit-storage.integration.test.js"],
+  storage: [".test-dist/customer-storage.integration.test.js"],
+  analytics: [".test-dist/analytics.integration.test.js"],
+  "billing-meters": [".test-dist/billing-meter-sync.integration.test.js"],
+  alerting: [".test-dist/alerting.integration.test.js"],
+  "host-metrics": [".test-dist/host-metrics.integration.test.js"],
+  "storage-health": [".test-dist/storage-health.integration.test.js"],
+  replication: [".test-dist/storage-replication.integration.test.js"],
+  reliability: [".test-dist/storage-reliability.integration.test.js"],
 };
 
 function capture(stream, chunks) {
@@ -52,7 +68,14 @@ async function runTests(selection, environment) {
   await new Promise((resolve, reject) => {
     const child = spawn(
       process.execPath,
-      ["--env-file-if-exists=.env", "--test", "--test-concurrency=1", ...testFiles],
+      [
+        "--test",
+        "--test-concurrency=1",
+        ...(selection === "server-membership"
+          ? ["--test-name-pattern=M2 API authentication, tenant authorization and API-key integration|organization role checks, project isolation and API-key lifecycle|organization invitations, membership permissions and ownership transfer"]
+          : []),
+        ...testFiles,
+      ],
       {
         cwd: apiDirectory,
         env: environment,
@@ -87,7 +110,7 @@ async function runTests(selection, environment) {
 
 const selection = process.argv[2] ?? "all";
 if (process.argv.length > 3 || (selection !== "all" && !testsBySelection[selection])) {
-  throw new Error("Select all, bot, ddos, m17, m171, m17-performance, m18, m19, m20, m21, or rate-limit database tests");
+  throw new Error("Select all, bot, ddos, server, server-membership, account-security, m17, workers, m17-performance, m18, m19, m20, m21, m26, m28, m29, m29-native, rate-limit, storage, analytics, billing-meters, alerting, host-metrics, storage-health, replication, or reliability database tests");
 }
 
 try {

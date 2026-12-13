@@ -30,8 +30,12 @@ const eventQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
 });
 
+type FirewallPolicySnapshotInput = Omit<FirewallPolicyBody, "expectedVersion"> & {
+  readonly version: number;
+};
+
 function policySnapshot(
-  policy: FirewallPolicyBody & { readonly version: number },
+  policy: FirewallPolicySnapshotInput,
 ): Prisma.InputJsonObject {
   return {
     hostname: policy.hostname,
@@ -233,6 +237,7 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
         },
       });
       if (!existing) {
+        if (request.body.expectedVersion !== undefined) return "stale";
         const count = await transaction.firewallPolicy.count({
           where: {
             organizationId: application.organizationId,
@@ -240,6 +245,11 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
           },
         });
         if (count >= 100) return null;
+      } else if (
+        request.body.expectedVersion !== undefined &&
+        request.body.expectedVersion !== existing.version
+      ) {
+        return "stale";
       }
       const rules = rulesToJson(request.body.rules);
       const version = (existing?.version ?? 0) + 1;
@@ -310,10 +320,67 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
       });
       return policy;
     });
+    if (result === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "Firewall policy was changed by another request; reload and retry");
+    }
     if (!result) {
       return sendApiError(reply, request.id, 409, "policy_limit_reached", "An application may configure at most 100 firewall policies");
     }
     return reply.send({ policy: policyResponse(result) });
+  });
+
+  app.delete("/firewall/policies/:policyId", {
+    preHandler: [requireSession, createRateLimit(10, 60_000)],
+    schema: {
+      tags: ["Advanced Firewall"],
+      params: policyParams,
+      querystring: organizationQuery,
+    },
+  }, async (request, reply) => {
+    const policy = await server.prisma.firewallPolicy.findFirst({
+      where: {
+        id: request.params.policyId,
+        organizationId: request.query.organizationId,
+      },
+      select: { id: true, organizationId: true, proxyApplicationId: true, hostname: true, version: true },
+    });
+    if (!policy) {
+      return sendApiError(reply, request.id, 404, "not_found", "Firewall policy not found");
+    }
+    const member = await requireOrganizationMember(
+      request,
+      reply,
+      policy.organizationId,
+      elevatedOrganizationRoles,
+    );
+    if (!member) return;
+    await server.prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(
+          hashtextextended(${`firewall-policy:${policy.organizationId}:${policy.proxyApplicationId}`}, 0)
+        )::text AS "locked"
+      `;
+      const current = await transaction.firewallPolicy.findFirst({
+        where: { id: policy.id, organizationId: policy.organizationId },
+        select: { id: true },
+      });
+      if (!current) return;
+      await transaction.firewallPolicy.delete({ where: { id: current.id } });
+      await recordAudit(transaction, {
+        actorId: member.userId,
+        organizationId: policy.organizationId,
+        action: "advanced_firewall.policy_deleted",
+        resourceType: "firewall_policy",
+        resourceId: policy.id,
+        requestId: request.id,
+        metadata: {
+          proxyApplicationId: policy.proxyApplicationId,
+          hostname: policy.hostname || null,
+          version: policy.version,
+        },
+      });
+    });
+    return reply.send({ deleted: true, policyId: policy.id });
   });
 
   app.post("/proxy-applications/:applicationId/firewall/activate", {
@@ -435,7 +502,10 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
       tags: ["Advanced Firewall"],
       params: policyParams,
       querystring: organizationQuery,
-      body: z.object({ version: z.number().int().positive() }).strict(),
+      body: z.object({
+        version: z.number().int().positive(),
+        expectedVersion: z.number().int().positive().optional(),
+      }).strict(),
     },
   }, async (request, reply) => {
     const policy = await server.prisma.firewallPolicy.findFirst({
@@ -489,6 +559,12 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
       const current = await transaction.firewallPolicy.findFirstOrThrow({
         where: { id: policy.id, organizationId: policy.organizationId },
       });
+      if (
+        request.body.expectedVersion !== undefined &&
+        request.body.expectedVersion !== current.version
+      ) {
+        return "stale" as const;
+      }
       const nextVersion = current.version + 1;
       const rules = rulesToJson(snapshot.rules);
       const updated = await transaction.firewallPolicy.update({
@@ -526,6 +602,9 @@ export async function registerFirewallRoutes(server: FastifyInstance): Promise<v
       });
       return updated;
     });
+    if (result === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "Firewall policy was changed by another request; reload and retry");
+    }
     return reply.send({ policy: policyResponse(result) });
   });
 

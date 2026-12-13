@@ -66,8 +66,45 @@ async function withSignedZoneMutation<T>(
         );
       }
     }
+
     throw error;
   }
+}
+
+async function syncAuthoritativeZones(server: FastifyInstance): Promise<{
+  loaded: number;
+  failed: number;
+}> {
+  if (!server.appConfig.authoritativeDnsEnabled) {
+    return { loaded: 0, failed: 0 };
+  }
+  const reload = await server.authoritativeZoneManager.reloadAll();
+  for (const zone of server.authoritativeZoneManager.listZones()) {
+    await server.prisma.authoritativeZoneState.upsert({
+      where: { zoneId: zone.id },
+      create: {
+        zoneId: zone.id,
+        role: "PRIMARY",
+        loadStatus: "LOADED",
+        version: zone.version,
+        serial: BigInt(zone.serial),
+        sourceHash: zone.sourceHash,
+        loadedAt: new Date(),
+        lastReloadAt: new Date(),
+      },
+      update: {
+        role: "PRIMARY",
+        loadStatus: "LOADED",
+        version: zone.version,
+        serial: BigInt(zone.serial),
+        sourceHash: zone.sourceHash,
+        loadedAt: new Date(),
+        lastReloadAt: new Date(),
+        lastError: null,
+      },
+    });
+  }
+  return { loaded: reload.loaded, failed: reload.failed };
 }
 
 const zoneStatuses = ["PENDING", "ACTIVE", "PAUSED", "ERROR"] as const;
@@ -527,6 +564,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
           });
           return created;
         });
+        await syncAuthoritativeZones(server);
         return reply.code(201).send({ zone });
       } catch (error) {
         if (
@@ -796,6 +834,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
       const updated = nextDefaultTtl !== existing.defaultTtl
         ? await withSignedZoneMutation(server, existing.domain, updateZone)
         : await server.prisma.$transaction(updateZone);
+      await syncAuthoritativeZones(server);
       return reply.send({ zone: updated });
     },
   );
@@ -853,6 +892,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
         });
         await transaction.dnsZone.delete({ where: { id: existing.id } });
       });
+      await syncAuthoritativeZones(server);
       return reply.code(204).send(null);
     },
   );
@@ -938,6 +978,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
             return record;
           },
         );
+        await syncAuthoritativeZones(server);
         return reply.code(201).send({ record: serializeRecord(created) });
       } catch (error) {
         if (error instanceof DnsValidationError) {
@@ -1180,6 +1221,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
             return changed;
           },
         );
+        await syncAuthoritativeZones(server);
         return reply.send({ record: serializeRecord(updated) });
       } catch (error) {
         if (error instanceof DnsValidationError) {
@@ -1257,6 +1299,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
           });
         },
       );
+      await syncAuthoritativeZones(server);
       return reply.code(204).send(null);
     },
   );
@@ -1509,6 +1552,7 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
             return importJob;
           },
         );
+        await syncAuthoritativeZones(server);
         return reply.code(201).send({
           import: result,
           valid: true,
@@ -1645,13 +1689,106 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
         elevatedOrganizationRoles,
       );
       if (!member) return;
-      return sendApiError(
-        reply,
-        request.id,
-        503,
-        "dns_provider_unavailable",
-        "Authoritative DNS is not configured; the zone status was not changed",
-      );
+      if (!server.appConfig.authoritativeDnsEnabled) {
+        return sendApiError(
+          reply,
+          request.id,
+          503,
+          "dns_provider_unavailable",
+          "Authoritative DNS is not configured; the zone status was not changed",
+        );
+      }
+      const existing = await server.prisma.dnsZone.findUnique({
+        where: { id: zone.id },
+        select: {
+          id: true,
+          organizationId: true,
+          projectId: true,
+          domain: true,
+          status: true,
+          defaultTtl: true,
+        },
+      });
+      if (!existing) {
+        return sendApiError(reply, request.id, 404, "not_found", "DNS zone not found");
+      }
+      if (existing.status === "ACTIVE") {
+        const sync = await syncAuthoritativeZones(server);
+        if (!sync.loaded) {
+          return sendApiError(
+            reply,
+            request.id,
+            409,
+            "zone_not_loaded",
+            "The zone could not be loaded into the authoritative DNS server",
+          );
+        }
+      }
+      const changed = await server.prisma.$transaction(async (transaction) => {
+        const active = await transaction.dnsZone.update({
+          where: { id: existing.id },
+          data: { status: "ACTIVE" },
+          select: zoneListSelect,
+        });
+        await writeDnsChange(transaction, {
+          organizationId: existing.organizationId,
+          zoneId: existing.id,
+          zoneDomain: existing.domain,
+          actorId: member.userId,
+          requestId: request.id,
+          operation: "dns.zone.activated",
+          previousValue: snapshotZone(existing),
+          newValue: snapshotZone(active),
+        });
+        await recordAudit(transaction, {
+          actorId: member.userId,
+          organizationId: existing.organizationId,
+          action: "dns.zone.activated",
+          resourceType: "dns-zone",
+          resourceId: existing.id,
+          requestId: request.id,
+        });
+        return active;
+      });
+      const sync = await syncAuthoritativeZones(server);
+      const loaded = server.authoritativeZoneManager.getZone(existing.domain);
+      if (!loaded || sync.failed > 0) {
+        await server.prisma.dnsZone.update({
+          where: { id: existing.id },
+          data: { status: "ERROR" },
+        });
+        return sendApiError(
+          reply,
+          request.id,
+          409,
+          "zone_activation_failed",
+          "The zone was not safely activated by the authoritative DNS server",
+        );
+      }
+      await server.prisma.authoritativeZoneState.upsert({
+        where: { zoneId: existing.id },
+        create: {
+          zoneId: existing.id,
+          role: "PRIMARY",
+          loadStatus: "LOADED",
+          version: loaded.version,
+          serial: BigInt(loaded.serial),
+          sourceHash: loaded.sourceHash,
+          loadedAt: new Date(),
+          lastReloadAt: new Date(),
+        },
+        update: {
+          role: "PRIMARY",
+          loadStatus: "LOADED",
+          version: loaded.version,
+          serial: BigInt(loaded.serial),
+          sourceHash: loaded.sourceHash,
+          loadedAt: new Date(),
+          lastReloadAt: new Date(),
+          lastError: null,
+        },
+      });
+      return reply.send({ zone: changed, authoritativeDns: "local_listening" });
     },
   );
 
@@ -1716,7 +1853,13 @@ export async function registerDnsRoutes(server: FastifyInstance): Promise<void> 
         });
         return changed;
       });
-      return reply.send({ zone, authoritativeDns: "not_configured" });
+      await syncAuthoritativeZones(server);
+      return reply.send({
+        zone,
+        authoritativeDns: server.appConfig.authoritativeDnsEnabled
+          ? "local_paused"
+          : "not_configured",
+      });
     },
   );
 

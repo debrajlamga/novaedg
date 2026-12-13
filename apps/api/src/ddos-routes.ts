@@ -22,6 +22,7 @@ const mitigationParams = z.object({
 const organizationQuery = z.object({ organizationId: z.uuid() });
 
 const policyInput = z.object({
+  expectedVersion: z.number().int().positive().optional(),
   hostname: z.string().trim().min(1).max(253),
   enabled: z.boolean().default(false),
   emergencyMode: z.boolean().default(false),
@@ -204,7 +205,13 @@ export async function registerDdosRoutes(server: FastifyInstance): Promise<void>
       return sendApiError(reply, request.id, 404, "hostname_not_found", "Hostname is not assigned to this application");
     }
 
+    const { expectedVersion, ...policyFields } = request.body;
     const policy = await server.prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(
+          hashtextextended(${`ddos-policy:${application.organizationId}:${application.id}:${hostname}`}, 0)
+        )::text AS "locked"
+      `;
       const current = await transaction.ddosProtectionPolicy.findUnique({
         where: {
           organizationId_proxyApplicationId_hostname: {
@@ -215,16 +222,19 @@ export async function registerDdosRoutes(server: FastifyInstance): Promise<void>
         },
       });
       if (!current) {
+        if (expectedVersion !== undefined) return "stale" as const;
         const policyCount = await transaction.ddosProtectionPolicy.count({
           where: { organizationId: application.organizationId },
         });
         if (policyCount >= 500) return null;
+      } else if (expectedVersion !== undefined && expectedVersion !== current.version) {
+        return "stale" as const;
       }
       const policy = current
         ? await transaction.ddosProtectionPolicy.update({
           where: { id: current.id },
           data: {
-            ...request.body,
+            ...policyFields,
             hostname,
             version: { increment: 1 },
             status: "PENDING",
@@ -235,7 +245,7 @@ export async function registerDdosRoutes(server: FastifyInstance): Promise<void>
           data: {
             organizationId: application.organizationId,
             proxyApplicationId: application.id,
-            ...request.body,
+            ...policyFields,
             hostname,
             status: "PENDING",
           },
@@ -257,6 +267,9 @@ export async function registerDdosRoutes(server: FastifyInstance): Promise<void>
       });
       return policy;
     });
+    if (policy === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "DDoS policy was changed by another request; reload and retry");
+    }
     if (!policy) {
       return sendApiError(
         reply,

@@ -6,11 +6,11 @@ import { z } from "zod";
 import {
   createTlsEncryptionKeyProvider,
   type TlsEncryptionKeyProvider,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 
 const environmentSchema = z.object({
   NODE_ENV: z.enum(["development", "test", "production"]).default("development"),
-  DEPLOYMENT_ENVIRONMENT: z.enum(["local_development","local_docker","test","staging","production"]).default("local_development"),
+  DEPLOYMENT_ENVIRONMENT: z.enum(["local_development","test","staging","production"]).default("local_development"),
   DEPLOYMENT_ENABLED: z.enum(["true","false"]).default("false"),
   REMOTE_DEPLOYMENT_ENABLED: z.enum(["true","false"]).default("false"),
   VPS_HOST: z.string().trim().optional(),
@@ -65,6 +65,18 @@ const environmentSchema = z.object({
   BACKUP_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).optional(),
   MONITORING_ENABLED: z.enum(["true","false"]).default("false"),
   MONITORING_PROVIDER: z.string().trim().optional(),
+  RAZORPAY_ENABLED: z.enum(["true","false"]).default("false"),
+  RAZORPAY_KEY_ID: z.string().trim().min(1).optional(),
+  RAZORPAY_KEY_SECRET_FILE: z.preprocess(
+    (value) => value === "" ? undefined : value,
+    z.string().trim().refine(isAbsolute, "RAZORPAY_KEY_SECRET_FILE must be an absolute path").optional(),
+  ),
+  RAZORPAY_WEBHOOK_SECRET_FILE: z.preprocess(
+    (value) => value === "" ? undefined : value,
+    z.string().trim().refine(isAbsolute, "RAZORPAY_WEBHOOK_SECRET_FILE must be an absolute path").optional(),
+  ),
+  ALERT_WEBHOOK_URL: z.string().trim().max(2048).optional(),
+  ALERT_WEBHOOK_SECRET: z.string().trim().min(32).max(512).optional(),
   AUTHORITATIVE_DNS_ENABLED: z.enum(["true","false"]).default("false"),
   AUTHORITATIVE_DNS_HOST: z.string().trim().min(1).default("127.0.0.1"),
   AUTHORITATIVE_DNS_PORT: z.coerce.number().int().min(1).max(65535).default(15353),
@@ -100,6 +112,21 @@ const environmentSchema = z.object({
       .refine(isAbsolute, "PROXY_SYNC_DIR must be an absolute path")
       .optional(),
   ),
+  STORAGE_DIRECTORY: z.preprocess(
+    (value) => value === "" ? undefined : value,
+    z.string().trim().min(1)
+      .refine(isAbsolute, "STORAGE_DIRECTORY must be an absolute path")
+      .optional(),
+  ),
+  STORAGE_MAXIMUM_BYTES: z.coerce.number().int().min(1_024).max(1_099_511_627_776).default(1_099_511_627_776),
+  STORAGE_MAXIMUM_OBJECT_BYTES: z.coerce.number().int().min(1_024).max(67_108_864).default(67_108_864),
+  STORAGE_MAXIMUM_MULTIPART_PARTS: z.coerce.number().int().min(1).max(10_000).default(1_000),
+  STORAGE_SIGNED_URL_MAXIMUM_TTL_SECONDS: z.coerce.number().int().min(60).max(604_800).default(86_400),
+  STORAGE_REPLICATION_SOURCE_NODE_ID: z.string().trim().uuid().optional(),
+  STORAGE_REPLICATION_CREDENTIALS_JSON: z.string().trim().optional(),
+  STORAGE_REPLICATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
+  STORAGE_INTEGRITY_SCAN_HOUR_UTC: z.coerce.number().int().min(0).max(23).default(4),
+  STORAGE_NODE_HEALTH_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
   PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: z.string().optional(),
   LOG_LEVEL: z.enum(["fatal","error","warn","info","debug","trace"]).default("info"),
   DATABASE_URL: z
@@ -110,6 +137,7 @@ const environmentSchema = z.object({
   DNS_RESOLVERS: z.string().optional(),
   DNS_LOOKUP_TIMEOUT_MS: z.coerce.number().int().min(100).max(10_000).default(2_000),
   DOMAIN_VERIFICATION_RESOLVERS: z.string().optional(),
+  DOMAIN_VERIFICATION_DNS_PORT: z.coerce.number().int().min(1).max(65535).default(53),
   DOMAIN_VERIFICATION_TTL_HOURS: z.coerce.number().int().min(1).max(168).default(24),
   DOMAIN_VERIFICATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(10_000).default(2_000),
   DOMAIN_MONITOR_INTERVAL_MS: z.coerce.number().int().min(60_000).max(86_400_000).default(300_000),
@@ -129,7 +157,7 @@ export interface AppConfig {
   readonly metricsHost: string;
   readonly metricsPort: number;
   readonly metricsToken: string | null;
-  readonly deploymentEnvironment: "local_development"|"local_docker"|"test"|"staging"|"production";
+  readonly deploymentEnvironment: "local_development"|"test"|"staging"|"production";
   readonly deploymentEnabled: boolean;
   readonly remoteDeploymentEnabled: boolean;
   readonly vpsHost: string | null;
@@ -157,6 +185,12 @@ export interface AppConfig {
   readonly backupRetentionDays: number | null;
   readonly monitoringEnabled: boolean;
   readonly monitoringProvider: string | null;
+  readonly razorpayEnabled: boolean;
+  readonly razorpayKeyId: string | null;
+  readonly razorpayKeySecretFile: string | null;
+  readonly razorpayWebhookSecretFile: string | null;
+  readonly alertWebhookUrl: string | null;
+  readonly alertWebhookSecret: string | null;
   readonly authoritativeDnsEnabled: boolean;
   readonly authoritativeDnsHost: string;
   readonly authoritativeDnsPort: number;
@@ -173,6 +207,16 @@ export interface AppConfig {
   readonly queueWorkerId: string | null;
   readonly queueWorkerToken: string | null;
   readonly proxySyncDirectory: string | null;
+  readonly storageDirectory: string | null;
+  readonly storageMaximumBytes: number;
+  readonly storageMaximumObjectBytes: number;
+  readonly storageMaximumMultipartParts: number;
+  readonly storageSignedUrlMaximumTtlSeconds: number;
+  readonly storageReplicationSourceNodeId: string | null;
+  readonly storageReplicationCredentials: Readonly<Record<string, string>>;
+  readonly storageReplicationTimeoutMs: number;
+  readonly storageIntegrityScanHourUtc: number;
+  readonly storageNodeHealthIntervalMinutes: number;
   readonly proxyLocalDevelopmentOriginAddresses: readonly string[];
   readonly logLevel: "fatal"|"error"|"warn"|"info"|"debug"|"trace";
   readonly databaseUrl: string;
@@ -181,6 +225,7 @@ export interface AppConfig {
   readonly dnsResolvers: readonly string[];
   readonly dnsLookupTimeoutMs: number;
   readonly domainVerificationResolvers: readonly string[];
+  readonly domainVerificationDnsPort: number;
   readonly domainVerificationTtlHours: number;
   readonly domainVerificationTimeoutMs: number;
   readonly domainMonitorIntervalMs: number;
@@ -205,10 +250,67 @@ export interface AppConfig {
   readonly supportBootstrapAdminEmails: readonly string[];
 }
 
+function readSecretValue(
+  environment: NodeJS.ProcessEnv,
+  name: string,
+  optional = false,
+): string | undefined {
+  const directValue = environment[name]?.trim();
+  const fileVariable = `${name}_FILE`;
+  const filePath = environment[fileVariable]?.trim();
+  if (directValue && filePath) {
+    throw new Error(`Configure only one of ${name} and ${fileVariable}`);
+  }
+  if (!filePath) return directValue || undefined;
+  if (!isAbsolute(filePath)) {
+    throw new Error(`${fileVariable} must be an absolute path`);
+  }
+  let value: string;
+  try {
+    value = readFileSync(filePath, "utf8").trim();
+  } catch {
+    throw new Error(`${fileVariable} could not be read`);
+  }
+  if (!value) {
+    if (optional) return undefined;
+    throw new Error(`${fileVariable} must contain a value`);
+  }
+  return value;
+}
+
+function parseStorageReplicationCredentials(
+  raw: string | undefined,
+): Readonly<Record<string, string>> {
+  if (!raw?.trim()) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error("STORAGE_REPLICATION_CREDENTIALS_JSON must be valid JSON");
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error("STORAGE_REPLICATION_CREDENTIALS_JSON must be an object");
+  }
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+    if (typeof value !== "string" || value.length < 32) {
+      throw new Error("Storage replication credentials must be at least 32 characters");
+    }
+    result[key] = value;
+  }
+  return result;
+}
+
 export function readConfig(
   environment: NodeJS.ProcessEnv = process.env,
 ): AppConfig {
-  const parsed = environmentSchema.safeParse(environment);
+  const resolvedEnvironment = {
+    ...environment,
+    DATABASE_URL: readSecretValue(environment, "DATABASE_URL"),
+    JWT_SECRET: readSecretValue(environment, "JWT_SECRET"),
+    DNSSEC_MASTER_KEY: readSecretValue(environment, "DNSSEC_MASTER_KEY", true),
+  };
+  const parsed = environmentSchema.safeParse(resolvedEnvironment);
   if (!parsed.success) {
     const invalidFields = [
       ...new Set(parsed.error.issues.map((issue) => issue.path.join("."))),
@@ -248,6 +350,34 @@ export function readConfig(
   }
   if (parsed.data.METRICS_ENABLED === "true" && !metricsToken) {
     throw new Error("METRICS_TOKEN is required when METRICS_ENABLED=true");
+  }
+  if (
+    parsed.data.RAZORPAY_ENABLED === "true" &&
+    (!parsed.data.RAZORPAY_KEY_ID ||
+      !parsed.data.RAZORPAY_KEY_SECRET_FILE ||
+      !parsed.data.RAZORPAY_WEBHOOK_SECRET_FILE)
+  ) {
+    throw new Error(
+      "RAZORPAY_KEY_ID and protected Razorpay key/webhook secret files are required when RAZORPAY_ENABLED=true",
+    );
+  }
+  if (Boolean(parsed.data.ALERT_WEBHOOK_URL) !== Boolean(parsed.data.ALERT_WEBHOOK_SECRET)) {
+    throw new Error("ALERT_WEBHOOK_URL and ALERT_WEBHOOK_SECRET must be configured together");
+  }
+  if (parsed.data.ALERT_WEBHOOK_URL) {
+    let webhookUrl: URL;
+    try {
+      webhookUrl = new URL(parsed.data.ALERT_WEBHOOK_URL);
+    } catch {
+      throw new Error("ALERT_WEBHOOK_URL must be a valid URL");
+    }
+    const localWebhookAllowed = nodeEnv === "test";
+    if (
+      webhookUrl.username || webhookUrl.password ||
+      (webhookUrl.protocol !== "https:" && !(localWebhookAllowed && webhookUrl.protocol === "http:"))
+    ) {
+      throw new Error("ALERT_WEBHOOK_URL must use HTTPS (HTTP only in test mode)");
+    }
   }
   const host = parsed.data.API_HOST ?? parsed.data.HOST;
   const port = parsed.data.API_PORT ?? parsed.data.PORT;
@@ -294,7 +424,6 @@ export function readConfig(
     if (
       parsed.data.AUTHORITATIVE_DNS_ENABLED === "true" &&
       parsed.data.DEPLOYMENT_ENVIRONMENT !== "local_development" &&
-      parsed.data.DEPLOYMENT_ENVIRONMENT !== "local_docker" &&
       parsed.data.DEPLOYMENT_ENVIRONMENT !== "test"
     ) {
       throw new Error(
@@ -570,6 +699,12 @@ export function readConfig(
     backupRetentionDays: parsed.data.BACKUP_RETENTION_DAYS ?? null,
     monitoringEnabled: parsed.data.MONITORING_ENABLED === "true",
     monitoringProvider: parsed.data.MONITORING_PROVIDER ?? null,
+    razorpayEnabled: parsed.data.RAZORPAY_ENABLED === "true",
+    razorpayKeyId: parsed.data.RAZORPAY_KEY_ID ?? null,
+    razorpayKeySecretFile: parsed.data.RAZORPAY_KEY_SECRET_FILE ?? null,
+    razorpayWebhookSecretFile: parsed.data.RAZORPAY_WEBHOOK_SECRET_FILE ?? null,
+    alertWebhookUrl: parsed.data.ALERT_WEBHOOK_URL ?? null,
+    alertWebhookSecret: parsed.data.ALERT_WEBHOOK_SECRET ?? null,
     authoritativeDnsEnabled: parsed.data.AUTHORITATIVE_DNS_ENABLED === "true",
     authoritativeDnsHost: parsed.data.AUTHORITATIVE_DNS_HOST,
     authoritativeDnsPort: parsed.data.AUTHORITATIVE_DNS_PORT,
@@ -586,6 +721,18 @@ export function readConfig(
     queueWorkerId: parsed.data.QUEUE_WORKER_ID ?? null,
     queueWorkerToken: parsed.data.QUEUE_WORKER_TOKEN ?? null,
     proxySyncDirectory: parsed.data.PROXY_SYNC_DIR ?? null,
+    storageDirectory: parsed.data.STORAGE_DIRECTORY ?? null,
+    storageMaximumBytes: parsed.data.STORAGE_MAXIMUM_BYTES,
+    storageMaximumObjectBytes: parsed.data.STORAGE_MAXIMUM_OBJECT_BYTES,
+    storageMaximumMultipartParts: parsed.data.STORAGE_MAXIMUM_MULTIPART_PARTS,
+    storageSignedUrlMaximumTtlSeconds: parsed.data.STORAGE_SIGNED_URL_MAXIMUM_TTL_SECONDS,
+    storageReplicationSourceNodeId: parsed.data.STORAGE_REPLICATION_SOURCE_NODE_ID ?? null,
+    storageReplicationCredentials: parseStorageReplicationCredentials(
+      parsed.data.STORAGE_REPLICATION_CREDENTIALS_JSON,
+    ),
+    storageReplicationTimeoutMs: parsed.data.STORAGE_REPLICATION_TIMEOUT_MS,
+    storageIntegrityScanHourUtc: parsed.data.STORAGE_INTEGRITY_SCAN_HOUR_UTC,
+    storageNodeHealthIntervalMinutes: parsed.data.STORAGE_NODE_HEALTH_INTERVAL_MINUTES,
     proxyLocalDevelopmentOriginAddresses,
     logLevel: parsed.data.LOG_LEVEL,
     databaseUrl,
@@ -594,6 +741,7 @@ export function readConfig(
     dnsResolvers,
     dnsLookupTimeoutMs: parsed.data.DNS_LOOKUP_TIMEOUT_MS,
     domainVerificationResolvers,
+    domainVerificationDnsPort: parsed.data.DOMAIN_VERIFICATION_DNS_PORT,
     domainVerificationTtlHours: parsed.data.DOMAIN_VERIFICATION_TTL_HOURS,
     domainVerificationTimeoutMs: parsed.data.DOMAIN_VERIFICATION_TIMEOUT_MS,
     domainMonitorIntervalMs: parsed.data.DOMAIN_MONITOR_INTERVAL_MS,

@@ -11,7 +11,9 @@ export type EmailTemplateId =
   | "tls_lifecycle"
   | "billing_notification"
   | "support_ticket_update"
-  | "support_staff_invitation";
+  | "support_staff_invitation"
+  | "organization_invitation"
+  | "alert_notification";
 
 export interface EmailTemplateValues {
   readonly recipientName?: string;
@@ -94,6 +96,17 @@ const definitions: Record<EmailTemplateId, {
     headline: "Activate your NOVAEDGE support account",
     message: "An authorized NOVAEDGE administrator invited you to join the internal support team. Use this single-use link to set your password and activate access.",
     action: "Accept support invitation",
+  },
+  organization_invitation: {
+    subject: "NOVAEDGE organization invitation",
+    headline: "You have been invited to an organization",
+    message: "An organization owner invited you to join a NOVAEDGE organization. Sign in with the invited, verified email address to review and accept this single-use invitation.",
+    action: "Review organization invitation",
+  },
+  alert_notification: {
+    subject: "NOVAEDGE alert notification",
+    headline: "Alert notification",
+    message: "A NOVAEDGE monitoring alert requires attention. Details are included below.",
   },
 };
 

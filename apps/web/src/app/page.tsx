@@ -8,7 +8,7 @@ export const metadata = pageMetadata("/");
 
 const homepageFaq = [
   { question: "Is NOVAEDGE a live cloud or CDN provider?", answer: "No. NOVAEDGE is in development. There is no deployed edge network, authoritative DNS, traffic proxy or production cloud service." },
-  { question: "Can I connect a domain or manage DNS?", answer: "Not yet. Domain onboarding and DNS integrations belong to later milestones." },
+  { question: "Can I connect a domain or manage DNS?", answer: "Local domain and DNS management exist in development. No public domain onboarding or authoritative DNS service is offered." },
   { question: "Are the listed security controls active?", answer: "No. Product pages describe planned capabilities and clearly state when integrations are unavailable." },
   { question: "Does NOVAEDGE have published pricing?", answer: "No approved prices exist. Pricing tiers are concepts and are not purchasable." },
   { question: "Can I request a demo or contact the team?", answer: "The contact and sales forms validate in your browser only. They do not send or store a submission, and no contact inbox is configured." },

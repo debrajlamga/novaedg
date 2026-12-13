@@ -1174,7 +1174,7 @@ export async function registerDnssecRoutes(
       let invalidSignatureCount = 0;
       let expiredSignatureCount = 0;
       if (state && state.status !== "DISABLED") {
-        const [keys, signatures, records] = await Promise.all([
+        const [keys, signatures, records, soa, nsecs] = await Promise.all([
           server.prisma.dnssecKey.findMany({
             where: { zoneId: zone.id, status: { in: ["ACTIVE", "ROLLOVER"] } },
             select: {
@@ -1202,6 +1202,12 @@ export async function registerDnssecRoutes(
               caaFlags: true,
               caaTag: true,
             },
+          }),
+          server.prisma.dnsZoneSoa.findUnique({
+            where: { zoneId: zone.id },
+          }),
+          server.prisma.dnssecNsec.findMany({
+            where: { zoneId: zone.id, sourceHash: state.signedSourceHash },
           }),
         ]);
         for (const signature of signatures) {
@@ -1232,15 +1238,7 @@ export async function registerDnssecRoutes(
               digest: "",
             },
           };
-          let rrset: Array<{
-            readonly type: string;
-            readonly content: string;
-            readonly priority: number;
-            readonly weight: number;
-            readonly port: number;
-            readonly caaFlags: number;
-            readonly caaTag: string;
-          }> = [];
+          let rrset: DnssecRecordData[] = [];
           if (signature.typeCovered === "DNSKEY") {
             rrset = keys.map((candidate) => ({
               type: "DNSKEY",
@@ -1251,6 +1249,40 @@ export async function registerDnssecRoutes(
               caaFlags: candidate.flags,
               caaTag: "",
             }));
+          } else if (signature.typeCovered === "SOA" && soa) {
+            rrset = [{
+              type: "SOA",
+              content: "",
+              priority: 0,
+              weight: 0,
+              port: 0,
+              caaFlags: 0,
+              caaTag: "",
+              mname: soa.mname,
+              rname: soa.rname,
+              serial: Number(state.signedSerial),
+              refresh: Number(soa.refresh),
+              retry: Number(soa.retry),
+              expire: Number(soa.expire),
+              minimum: Number(soa.minimum),
+            }];
+          } else if (signature.typeCovered === "NSEC") {
+            const nsec = nsecs.find((candidate) =>
+              candidate.ownerName === signature.ownerName,
+            );
+            if (nsec) {
+              rrset = [{
+                type: "NSEC",
+                content: "",
+                priority: 0,
+                weight: 0,
+                port: 0,
+                caaFlags: 0,
+                caaTag: "",
+                nextDomain: nsec.nextDomain,
+                rrtypes: nsec.rrtypes,
+              }];
+            }
           } else {
             rrset = records
               .filter((record) => {

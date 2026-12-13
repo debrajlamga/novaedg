@@ -18,12 +18,12 @@ import {
 import {
   decryptTlsSecretWithProvider,
   encryptTlsSecretWithProvider,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 import {
   assertSupportedAcmeDirectoryUrl,
   configuredAcmeDirectoryUrl,
   installAcmeTransportGuard,
-} from "./m9-acme.js";
+} from "./acme-client.js";
 
 const orgQuerySchema = z.object({
   organizationId: z.uuid(),
@@ -39,6 +39,7 @@ const idempotencyKeySchema = z.string().trim().min(8).max(128)
   .regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/);
 const renewalConfigurationSchema = z.object({
   renewalDaysBefore: z.number().int().min(7).max(60),
+  expectedUpdatedAt: z.iso.datetime().optional(),
 }).strict();
 const accountBodySchema = z.object({
   organizationId: z.uuid(),
@@ -744,7 +745,7 @@ export async function registerTlsCertificateRoutes(
       const body = parsedBody.data;
       const certificate = await server.prisma.tlsCertificate.findUnique({
         where: { id: request.params.id },
-        select: { id: true, organizationId: true, notAfter: true, deletedAt: true, status: true },
+        select: { id: true, organizationId: true, notAfter: true, deletedAt: true, status: true, updatedAt: true },
       });
       if (!certificate || certificate.deletedAt) {
         return sendApiError(reply, request.id, 404, "not_found", "Certificate not found");
@@ -760,6 +761,13 @@ export async function registerTlsCertificateRoutes(
         return sendApiError(reply, request.id, 409, "certificate_not_renewable",
           "Revoked or expired certificates cannot be configured for renewal");
       }
+      if (
+        body.expectedUpdatedAt !== undefined &&
+        new Date(body.expectedUpdatedAt).getTime() !== certificate.updatedAt.getTime()
+      ) {
+        return sendApiError(reply, request.id, 409, "stale_certificate_version",
+          "Certificate was changed by another request; reload and retry");
+      }
       const renewAt = certificate.notAfter
         ? new Date(certificate.notAfter.getTime() -
           body.renewalDaysBefore * 24 * 60 * 60 * 1_000)
@@ -768,7 +776,7 @@ export async function registerTlsCertificateRoutes(
         const result = await transaction.tlsCertificate.update({
           where: { id: certificate.id },
           data: { renewalDaysBefore: body.renewalDaysBefore, renewAt },
-          select: { renewalDaysBefore: true, renewAt: true },
+          select: { renewalDaysBefore: true, renewAt: true, updatedAt: true },
         });
         await recordAudit(transaction, {
           actorId: member.userId,

@@ -4,9 +4,9 @@ import { fileURLToPath } from "node:url";
 
 const releaseIdPattern = /^[A-Za-z0-9._-]{1,64}$/;
 const migrationPattern = /^[0-9]{14}_[a-z0-9_]+$/;
-const imagePattern =
-  /^(?:[a-z0-9.-]+(?::[0-9]+)?\/)?[a-z0-9]+(?:[._-][a-z0-9]+)*(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*@sha256:[a-f0-9]{64}$/;
-const imageNames = ["api", "web", "worker", "edgeProxy"];
+const artifactPattern =
+  /^\/[A-Za-z0-9._\/-]+@sha256:[a-f0-9]{64}$/;
+const artifactNames = ["api", "web", "worker", "edgeProxy"];
 
 function assertExactKeys(value, expected, label) {
   if (
@@ -33,7 +33,7 @@ export function validateReleaseManifest(value) {
       "releaseId",
       "sourceCommit",
       "createdAt",
-      "images",
+      "artifacts",
       "database",
       "deployment",
       "rollback",
@@ -58,10 +58,10 @@ export function validateReleaseManifest(value) {
     throw new Error("createdAt must be a canonical UTC timestamp");
   }
 
-  assertExactKeys(value.images, imageNames, "images");
-  for (const [service, image] of Object.entries(value.images)) {
-    if (typeof image !== "string" || !imagePattern.test(image)) {
-      throw new Error(`images.${service} must be pinned by sha256 digest`);
+  assertExactKeys(value.artifacts, artifactNames, "artifacts");
+  for (const [service, artifact] of Object.entries(value.artifacts)) {
+    if (typeof artifact !== "string" || !artifactPattern.test(artifact)) {
+      throw new Error(`artifacts.${service} must be an absolute native artifact path pinned by sha256 digest`);
     }
   }
 

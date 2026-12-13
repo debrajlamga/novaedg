@@ -55,6 +55,7 @@ export const firewallPolicyBodySchema = z.object({
   enabled: z.boolean(),
   defaultAction: z.enum(["ALLOW", "BLOCK", "LOG"]),
   rules: z.array(firewallRuleSchema).max(100),
+  expectedVersion: z.number().int().positive().optional(),
 }).strict().superRefine((policy, context) => {
   const ids = new Set<string>();
   const networks = new Set<string>();
@@ -78,9 +79,46 @@ export const firewallPolicyBodySchema = z.object({
   }
 });
 
-export const firewallSnapshotSchema = firewallPolicyBodySchema.extend({
+export const firewallSnapshotSchema = z.object({
+  hostname: z.string().trim().min(1).max(253)
+    .transform((value, context) => {
+      try {
+        return normalizeProxyHostname(value);
+      } catch {
+        context.addIssue({
+          code: "custom",
+          message: "Firewall hostname is invalid",
+        });
+        return z.NEVER;
+      }
+    })
+    .nullable(),
+  enabled: z.boolean(),
+  defaultAction: z.enum(["ALLOW", "BLOCK", "LOG"]),
+  rules: z.array(firewallRuleSchema).max(100),
   version: z.number().int().positive(),
-}).strict();
+}).strict().superRefine((policy, context) => {
+  const ids = new Set<string>();
+  const networks = new Set<string>();
+  for (const [index, rule] of policy.rules.entries()) {
+    if (ids.has(rule.id)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "id"],
+        message: "Firewall rule IDs must be unique",
+      });
+    }
+    ids.add(rule.id);
+    if (networks.has(rule.network)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "network"],
+        message: "Duplicate or conflicting network rules are not allowed",
+      });
+    }
+    networks.add(rule.network);
+  }
+});
 
 export type FirewallRule = z.infer<typeof firewallRuleSchema>;
 export type FirewallPolicyBody = z.infer<typeof firewallPolicyBodySchema>;

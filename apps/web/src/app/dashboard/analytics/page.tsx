@@ -1,4 +1,5 @@
 import { ProxyAnalyticsDashboard } from "@/components/proxy-analytics-dashboard";
+import { OrganizationAnalyticsDashboard } from "@/components/organization-analytics-dashboard";
 import { pageMetadata } from "@/content/site-config";
 
 export const metadata = pageMetadata("/dashboard/analytics", {
@@ -8,5 +9,10 @@ export const metadata = pageMetadata("/dashboard/analytics", {
 });
 
 export default function ProxyAnalyticsPage() {
-  return <ProxyAnalyticsDashboard />;
+  return (
+    <>
+      <ProxyAnalyticsDashboard />
+      <OrganizationAnalyticsDashboard />
+    </>
+  );
 }

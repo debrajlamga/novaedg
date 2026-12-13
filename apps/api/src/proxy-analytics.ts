@@ -104,13 +104,25 @@ export class PrismaProxyAnalyticsStorage implements ProxyAnalyticsStorage {
   }
 
   async deleteExpired(before: Date, limit: number): Promise<number> {
+    // Phase 6 Step 1 retention guard: a minute row may only be deleted
+    // once its hour has been rolled up into ProxyTrafficRollup. Minutes
+    // whose hour has no rollup yet are retained regardless of age, so
+    // retention can never destroy un-aggregated source data.
     return this.prisma.$executeRaw(Prisma.sql`
       DELETE FROM "ProxyTrafficMinute"
       WHERE "id" IN (
-        SELECT "id"
-        FROM "ProxyTrafficMinute"
-        WHERE "bucketAt" < ${before}
-        ORDER BY "bucketAt" ASC
+        SELECT m."id"
+        FROM "ProxyTrafficMinute" m
+        WHERE m."bucketAt" < ${before}
+          AND EXISTS (
+            SELECT 1
+            FROM "ProxyTrafficRollup" r
+            WHERE r."organizationId" = m."organizationId"
+              AND r."proxyApplicationId" = m."proxyApplicationId"
+              AND r."granularity" = 'HOUR'
+              AND r."periodStart" = date_trunc('hour', m."bucketAt")
+          )
+        ORDER BY m."bucketAt" ASC
         LIMIT ${limit}
       )
     `);

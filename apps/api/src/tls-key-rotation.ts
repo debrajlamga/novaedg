@@ -4,7 +4,7 @@ import {
   encryptTlsSecretWithProvider,
   type AeadCiphertext,
   type TlsEncryptionKeyProvider,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 
 const rotationBatchSize = 25;
 

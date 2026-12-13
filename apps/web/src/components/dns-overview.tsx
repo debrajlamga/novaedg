@@ -187,7 +187,11 @@ export function DnsOverview() {
     setError("");
     setNotice("");
     try {
-      await apiRequest(`/dns/zones/${zone.id}/activate`, apiJson("POST"));
+      await apiRequest<{ zone: DnsZoneSummary }>(
+        `/dns/zones/${zone.id}/activate`,
+        apiJson("POST"),
+      );
+      setNotice(`${zone.domain} is active in the local authoritative DNS server.`);
       await loadData();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Authoritative DNS is not configured.");

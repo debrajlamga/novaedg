@@ -913,6 +913,10 @@ body:has(.dashboard-shell) .announcement { display: none; }
 .dashboard-form .button { justify-self: start; margin-top: 4px; }
 .dashboard-form .form-alert,
 .dashboard-form .form-success { margin-block: 0; }
+.dashboard-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.dashboard-confirmation { margin-top: 18px; padding: 16px; border: 1px solid #e8c9a0; border-radius: 7px; background: var(--warning-bg); }
+.dashboard-confirmation h3 { margin: 0; font-size: 15px; }
+.dashboard-confirmation > p:not(.form-alert) { margin: 8px 0 12px; color: #754810; font-size: 13px; }
 .dashboard-note { margin: 0 0 16px; padding: 11px 13px; border-left: 3px solid var(--mint-dark); background: #f0f7f4; color: #4b5e5f !important; }
 .api-key-reveal { display: grid; gap: 8px; margin-top: 18px; padding: 15px; border: 1px solid #c9ded4; border-radius: 7px; background: #f4faf6; }
 .api-key-reveal > div { display: flex; gap: 8px; }

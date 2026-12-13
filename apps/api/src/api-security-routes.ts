@@ -365,6 +365,7 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
       params: appParams,
       querystring: organizationQuery,
       body: z.object({
+        expectedVersion: z.number().int().positive().optional(),
         hostname: z.string().trim().min(1).max(253),
         enabled: z.boolean(),
         mode: z.enum(["MONITOR","ENFORCE"]),
@@ -390,26 +391,29 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
       request.body.hostname,
     );
     if (!assignedHostname) return sendApiError(reply, request.id, 400, "hostname_not_eligible", "Hostname must be enabled, verified, and assigned to this application");
+    const { expectedVersion, ...policyFields } = request.body;
     const result = await server.prisma.$transaction(async (transaction) => {
       await transaction.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${`api-security:${application.organizationId}:${application.id}:${assignedHostname.hostname}`}, 0))`;
       const existing = await transaction.apiSecurityPolicy.findFirst({
         where: { organizationId: application.organizationId, proxyApplicationId: application.id, hostname: assignedHostname.hostname },
       });
+      if (!existing && expectedVersion !== undefined) return "stale" as const;
+      if (existing && expectedVersion !== undefined && expectedVersion !== existing.version) return "stale" as const;
       const nextVersion = (existing?.version ?? 0) + 1;
       const policy = existing
         ? await transaction.apiSecurityPolicy.update({
             where: { id: existing.id },
-            data: { ...request.body, hostname: assignedHostname.hostname, version: nextVersion, status: "PENDING", desiredHash: null, failureCode: null },
+            data: { ...policyFields, hostname: assignedHostname.hostname, version: nextVersion, status: "PENDING", desiredHash: null, failureCode: null },
           })
         : await transaction.apiSecurityPolicy.create({
-            data: { organizationId: application.organizationId, proxyApplicationId: application.id, ...request.body, hostname: assignedHostname.hostname, version: nextVersion, status: "PENDING" },
+            data: { organizationId: application.organizationId, proxyApplicationId: application.id, ...policyFields, hostname: assignedHostname.hostname, version: nextVersion, status: "PENDING" },
           });
       await transaction.apiSecurityPolicyVersion.create({
         data: {
           organizationId: application.organizationId,
           policyId: policy.id,
           version: nextVersion,
-          snapshot: policySnapshot({ ...policy, hostname: assignedHostname.hostname, expensivePathPrefixes: request.body.expensivePathPrefixes }) as Prisma.InputJsonObject,
+          snapshot: policySnapshot({ ...policy, hostname: assignedHostname.hostname, expensivePathPrefixes: policyFields.expensivePathPrefixes }) as Prisma.InputJsonObject,
           createdById: member.userId,
         },
       });
@@ -424,6 +428,9 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
       });
       return policy;
     });
+    if (result === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "API security policy was changed by another request; reload and retry");
+    }
     return reply.send({ policy: {
       id: result.id,
       hostname: result.hostname,
@@ -474,7 +481,12 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
 
   app.post("/api-security/policies/:policyId/rollback/:version", {
     preHandler: [requireSession, createRateLimit(10, 60_000)],
-    schema: { tags: ["API Security"], params: policyVersionParams, querystring: organizationQuery },
+    schema: {
+      tags: ["API Security"],
+      params: policyVersionParams,
+      querystring: organizationQuery,
+      body: z.object({ expectedVersion: z.number().int().positive().optional() }).strict().optional(),
+    },
   }, async (request, reply) => {
     const policy = await server.prisma.apiSecurityPolicy.findFirst({
       where: { id: request.params.policyId, organizationId: request.query.organizationId },
@@ -483,6 +495,17 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
     const member = await requireOrganizationMember(request, reply, policy.organizationId, projectWriteRoles);
     if (!member) return;
     const result = await server.prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${`api-security:${policy.organizationId}:${policy.proxyApplicationId}:${policy.hostname}`}, 0))`;
+      const current = await transaction.apiSecurityPolicy.findUniqueOrThrow({
+        where: { id: policy.id },
+        select: { version: true },
+      });
+      if (
+        request.body?.expectedVersion !== undefined &&
+        request.body.expectedVersion !== current.version
+      ) {
+        return "stale" as const;
+      }
       const historical = await transaction.apiSecurityPolicyVersion.findFirst({
         where: {
           organizationId: policy.organizationId,
@@ -529,6 +552,9 @@ export async function registerApiSecurityRoutes(server: FastifyInstance): Promis
       });
       return updated;
     });
+    if (result === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "API security policy was changed by another request; reload and retry");
+    }
     if (!result) return sendApiError(reply, request.id, 404, "version_not_found", "API security policy version not found");
     return reply.send({ policyId: result.id, version: result.version, status: result.status, activated: false });
   });

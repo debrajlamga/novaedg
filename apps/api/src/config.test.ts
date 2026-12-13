@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { readConfig } from "./config.js";
 
@@ -70,12 +73,19 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     backupRetentionDays: null,
     monitoringEnabled: false,
     monitoringProvider: null,
+    razorpayEnabled: false,
+    razorpayKeyId: null,
+    razorpayKeySecretFile: null,
+    razorpayWebhookSecretFile: null,
+    alertWebhookUrl: null,
+    alertWebhookSecret: null,
     authoritativeDnsEnabled: false,
     authoritativeDnsHost: "127.0.0.1",
     authoritativeDnsPort: 15353,
     webUrl: null,
     apiPublicUrl: null,
     domainVerificationBaseUrl: null,
+    domainVerificationDnsPort: 53,
     workerEnabled: true,
     workerConcurrency: 4,
     workerPollInterval: 30_000,
@@ -86,6 +96,16 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     queueWorkerId: null,
     queueWorkerToken: null,
     proxySyncDirectory: null,
+    storageDirectory: null,
+    storageMaximumBytes: 1_099_511_627_776,
+    storageMaximumObjectBytes: 67_108_864,
+    storageMaximumMultipartParts: 1_000,
+    storageSignedUrlMaximumTtlSeconds: 86_400,
+    storageReplicationCredentials: {},
+    storageReplicationSourceNodeId: null,
+    storageReplicationTimeoutMs: 10_000,
+    storageIntegrityScanHourUtc: 4,
+    storageNodeHealthIntervalMinutes: 5,
     proxyLocalDevelopmentOriginAddresses: [],
     logLevel: "info",
     databaseUrl,
@@ -99,6 +119,88 @@ test("readConfig applies explicit local-only CORS defaults", () => {
     domainMonitorIntervalMs: 300_000,
     dnssecMasterKey: null,
   });
+});
+
+test("readConfig resolves database and JWT secrets from protected files", () => {
+  const directory = mkdtempSync(join(tmpdir(), "novaedge-config-"));
+  const databaseFile = join(directory, "database-url");
+  const jwtFile = join(directory, "jwt-secret");
+  const dnssecFile = join(directory, "dnssec-master-key");
+  const fileDatabaseUrl = "postgresql://file-user:file-password@localhost:5432/novaedge_test";
+  const fileJwtSecret = "file-backed-test-secret-that-is-at-least-32-bytes";
+  const fileDnssecKey = "a".repeat(64);
+  try {
+    writeFileSync(databaseFile, `${fileDatabaseUrl}\n`, { mode: 0o600 });
+    writeFileSync(jwtFile, `${fileJwtSecret}\n`, { mode: 0o600 });
+    writeFileSync(dnssecFile, `${fileDnssecKey}\n`, { mode: 0o600 });
+    chmodSync(databaseFile, 0o600);
+    chmodSync(jwtFile, 0o600);
+    chmodSync(dnssecFile, 0o600);
+
+    const config = readConfig({
+      DATABASE_URL_FILE: databaseFile,
+      JWT_SECRET_FILE: jwtFile,
+      DNSSEC_MASTER_KEY_FILE: dnssecFile,
+    });
+    assert.equal(config.databaseUrl, fileDatabaseUrl);
+    assert.equal(config.jwtSecret, fileJwtSecret);
+    assert.equal(config.dnssecMasterKey, fileDnssecKey);
+    assert.throws(
+      () => readConfig({
+        ...baseEnvironment,
+        DATABASE_URL_FILE: databaseFile,
+      }),
+      /Configure only one of DATABASE_URL and DATABASE_URL_FILE/,
+    );
+    writeFileSync(jwtFile, "short", { mode: 0o600 });
+    assert.throws(
+      () => readConfig({
+        DATABASE_URL_FILE: databaseFile,
+        JWT_SECRET_FILE: jwtFile,
+      }),
+      /Invalid environment configuration: JWT_SECRET/,
+    );
+    assert.throws(
+      () => readConfig({
+        DATABASE_URL: databaseUrl,
+        JWT_SECRET_FILE: join(directory, "missing-secret"),
+      }),
+      /JWT_SECRET_FILE could not be read/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("readConfig rejects empty and malformed file-backed secrets without echoing values", () => {
+  const directory = mkdtempSync(join(tmpdir(), "novaedge-config-invalid-secret-"));
+  const databaseFile = join(directory, "database-url");
+  const jwtFile = join(directory, "jwt-secret");
+  const environment = { INSTANCE_ID: baseEnvironment.INSTANCE_ID };
+  try {
+    writeFileSync(databaseFile, "", { mode: 0o600 });
+    writeFileSync(jwtFile, "synthetic-test-secret-that-is-long-enough", { mode: 0o600 });
+    assert.throws(
+      () => readConfig({
+        ...environment,
+        DATABASE_URL_FILE: databaseFile,
+        JWT_SECRET_FILE: jwtFile,
+      }),
+      /DATABASE_URL_FILE must contain a value/,
+    );
+
+    writeFileSync(databaseFile, "synthetic-not-a-database-url", { mode: 0o600 });
+    assert.throws(
+      () => readConfig({
+        ...environment,
+        DATABASE_URL_FILE: databaseFile,
+        JWT_SECRET_FILE: jwtFile,
+      }),
+      /Invalid environment configuration: DATABASE_URL/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("queue worker identity and token are required together and validated", () => {
@@ -199,12 +301,19 @@ test("readConfig accepts configured values and explicit production origins", () 
       backupRetentionDays: null,
       monitoringEnabled: false,
       monitoringProvider: null,
+      razorpayEnabled: false,
+      razorpayKeyId: null,
+      razorpayKeySecretFile: null,
+      razorpayWebhookSecretFile: null,
+    alertWebhookUrl: null,
+    alertWebhookSecret: null,
       authoritativeDnsEnabled: false,
       authoritativeDnsHost: "127.0.0.1",
       authoritativeDnsPort: 15353,
       webUrl: "https://console.example.com",
       apiPublicUrl: "https://api.example.com",
       domainVerificationBaseUrl: null,
+    domainVerificationDnsPort: 53,
       workerEnabled: true,
       workerConcurrency: 4,
       workerPollInterval: 30_000,
@@ -215,6 +324,16 @@ test("readConfig accepts configured values and explicit production origins", () 
       queueWorkerId: null,
       queueWorkerToken: null,
       proxySyncDirectory: null,
+      storageDirectory: null,
+      storageMaximumBytes: 1_099_511_627_776,
+      storageMaximumObjectBytes: 67_108_864,
+      storageMaximumMultipartParts: 1_000,
+      storageSignedUrlMaximumTtlSeconds: 86_400,
+    storageReplicationCredentials: {},
+    storageReplicationSourceNodeId: null,
+    storageReplicationTimeoutMs: 10_000,
+    storageIntegrityScanHourUtc: 4,
+    storageNodeHealthIntervalMinutes: 5,
       proxyLocalDevelopmentOriginAddresses: [],
       logLevel: "info",
       databaseUrl,

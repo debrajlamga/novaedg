@@ -49,6 +49,8 @@ test("Prometheus endpoint collects real database-backed metrics with bounded lab
 
     assert.match(body, /novaedge_database_ready\{service="api",instance_id="m21-metrics-test"\} 1/);
     assert.match(body, /novaedge_attachment_scanner_ready\{service="api",instance_id="m21-metrics-test"\} 0/);
+    assert.match(body, /novaedge_proxy_cache_shared_state\{[^}]*state="objects"[^}]*\} \d+/);
+    assert.match(body, /novaedge_proxy_cache_shared_state\{[^}]*state="pending_cleanup"[^}]*\} \d+/);
     assert.match(
       body,
       /novaedge_http_requests_total\{[^}]*method="OTHER"[^}]*route="unmatched"[^}]*status_class="other"[^}]*\} 1000/,
@@ -76,6 +78,7 @@ test("Prometheus endpoint collects real database-backed metrics with bounded lab
       "proxy_traffic",
       "proxy_origin_health",
       "proxy_cache_purges",
+      "proxy_cache_shared",
       "security_events",
       "attachment_scanner",
     ]) {

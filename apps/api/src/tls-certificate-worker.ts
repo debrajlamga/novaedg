@@ -7,13 +7,13 @@ import {
   parseTlsCertificate,
   sha256Hex,
   tlsCertificateMatchesHostname,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 import {
   assertSupportedAcmeDirectoryUrl,
   configuredAcmeDirectoryUrl,
   installAcmeTransportGuard,
-} from "./m9-acme.js";
-import { dispatchTlsLifecycleNotification } from "./m9-notifications.js";
+} from "./acme-client.js";
+import { dispatchTlsLifecycleNotification } from "./tls-notifications.js";
 
 export function tlsRenewalRetryDelay(retryCount: number): number {
   if (!Number.isSafeInteger(retryCount) || retryCount < 1) return 15_000;

@@ -88,6 +88,8 @@ export function FirewallDashboard() {
   const [newRulePriority, setNewRulePriority] = useState(100);
   const [newRuleNetwork, setNewRuleNetwork] = useState("");
   const [newRuleAction, setNewRuleAction] = useState<FirewallRule["action"]>("BLOCK");
+  const [newRuleStartsAt, setNewRuleStartsAt] = useState("");
+  const [newRuleExpiresAt, setNewRuleExpiresAt] = useState("");
   const [eventAction, setEventAction] = useState("");
   const [eventHostname, setEventHostname] = useState("");
   const [error, setError] = useState("");
@@ -181,6 +183,13 @@ export function FirewallDashboard() {
   function addRule() {
     const network = newRuleNetwork.trim();
     if (!network || !newRuleName.trim()) return;
+    const startsAt = newRuleStartsAt ? new Date(newRuleStartsAt).toISOString() : null;
+    const expiresAt = newRuleExpiresAt ? new Date(newRuleExpiresAt).toISOString() : null;
+    if (startsAt && expiresAt && Date.parse(startsAt) >= Date.parse(expiresAt)) {
+      setError("Rule expiry must be later than its start time.");
+      return;
+    }
+    setError("");
     setRules((current) => [...current, {
       id: crypto.randomUUID(),
       name: newRuleName.trim(),
@@ -188,11 +197,34 @@ export function FirewallDashboard() {
       network,
       action: newRuleAction,
       enabled: true,
-      startsAt: null,
-      expiresAt: null,
+      startsAt,
+      expiresAt,
     }].sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id)));
     setNewRuleName("");
     setNewRuleNetwork("");
+    setNewRuleStartsAt("");
+    setNewRuleExpiresAt("");
+  }
+
+  function updateRulePriority(ruleId: string, priority: number) {
+    setRules((current) => current.map((item) =>
+      item.id === ruleId ? { ...item, priority } : item,
+    ).sort((left, right) => left.priority - right.priority || left.id.localeCompare(right.id)));
+  }
+
+  function updateRuleSchedule(ruleId: string, field: "startsAt" | "expiresAt", value: string) {
+    const iso = value ? new Date(value).toISOString() : null;
+    setRules((current) => current.map((item) =>
+      item.id === ruleId ? { ...item, [field]: iso } : item,
+    ));
+  }
+
+  function toLocalInputValue(iso: string | null): string {
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return "";
+    const pad = (n: number) => String(n).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
   }
 
   async function savePolicy(event: FormEvent<HTMLFormElement>) {
@@ -202,6 +234,7 @@ export function FirewallDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = policies.find((policy) => policy.id === policyId);
       const result = await apiRequest<{ policy: FirewallPolicy }>(
         `/proxy-applications/${applicationId}/firewall/policies?organizationId=${selectedOrganizationId}`,
         apiJson("PUT", {
@@ -209,6 +242,7 @@ export function FirewallDashboard() {
           enabled,
           defaultAction,
           rules,
+          ...(currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
         }),
       );
       setPolicyId(result.policy.id);
@@ -241,6 +275,29 @@ export function FirewallDashboard() {
     }
   }
 
+  async function deletePolicy() {
+    if (!selectedOrganizationId || !policyId) return;
+    if (!window.confirm("Delete this firewall policy? Its rules will stop being distributed after the next activation.")) return;
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      await apiRequest(`/firewall/policies/${policyId}?organizationId=${selectedOrganizationId}`, apiJson("DELETE"));
+      setMessage("Firewall policy deleted.");
+      setPolicyId("");
+      setHostname("");
+      setEnabled(false);
+      setDefaultAction("ALLOW");
+      setRules([]);
+      setVersions([]);
+      await load(applicationId);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not delete firewall policy.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function rollback(version: number) {
     if (!selectedOrganizationId || !policyId) return;
     if (!window.confirm(`Restore firewall policy v${version}? It will remain pending until runtime acknowledgement.`)) return;
@@ -248,9 +305,13 @@ export function FirewallDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = policies.find((policy) => policy.id === policyId);
       const result = await apiRequest<{ policy: FirewallPolicy }>(
         `/firewall/policies/${policyId}/rollback?organizationId=${selectedOrganizationId}`,
-        apiJson("POST", { version }),
+        apiJson("POST", {
+          version,
+          ...(currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
+        }),
       );
       setMessage(`Restored v${version} as policy v${result.policy.version}; activation is pending.`);
       await load(applicationId);
@@ -268,7 +329,7 @@ export function FirewallDashboard() {
         <div>
           <p className="dashboard-eyebrow">Security</p>
           <h1>Advanced Firewall</h1>
-          <p>Tenant-scoped IP access rules run after DDoS and Bot Management, before rate limiting and WAF.</p>
+          <p>Tenant-scoped IP access rules run after DDoS, Bot Management, rate limiting and WAF, before API security, cache and origin.</p>
         </div>
       </div>
       {error && <p className="form-alert" role="alert">{error}</p>}
@@ -297,10 +358,11 @@ export function FirewallDashboard() {
             </article>
             <article className="dashboard-card">
               <h2>Intelligence sources</h2>
-              <p>ASN filtering: <strong>{asn?.available ? "Available" : "Unavailable"}</strong></p>
+              <p>ASN filtering: <strong>{asn?.available ? "Available" : "Unsupported"}</strong></p>
               <p>{asn?.reason ?? "No authoritative ASN provider configured."}</p>
-              <p>GeoIP filtering: <strong>{geoip?.available ? "Available" : "Unavailable"}</strong></p>
+              <p>Country / GeoIP filtering: <strong>{geoip?.available ? "Available" : "Unsupported"}</strong></p>
               <p>{geoip?.reason ?? "No authoritative GeoIP provider configured."}</p>
+              <p>Country and ASN rules are not enforced. Configure IPv4/IPv6 addresses or CIDR ranges instead.</p>
             </article>
           </div>
 
@@ -318,6 +380,10 @@ export function FirewallDashboard() {
               </select>
             </label>
             <p>Status: <strong>{policies.find((policy) => policy.id === policyId)?.status ?? "UNSAVED"}</strong></p>
+            <p>Saved: {policyId ? `policy v${policies.find((policy) => policy.id === policyId)?.version ?? "?"}` : "not saved yet"}</p>
+            <p>Pending: {policies.find((policy) => policy.id === policyId)?.status === "PENDING" ? "awaiting runtime acknowledgement" : "no"}</p>
+            <p>Active: {policies.find((policy) => policy.id === policyId)?.status === "ACTIVE" ? "acknowledged by proxy runtime" : "no"}</p>
+            <p>Failed: {policies.find((policy) => policy.id === policyId)?.status === "FAILED" ? (policies.find((policy) => policy.id === policyId)?.failureCode ?? "failed") : "no"}</p>
             <p>Runtime acknowledgement: {
               policies.find((policy) => policy.id === policyId)?.runtimeHash
                 ? `generation ${policies.find((policy) => policy.id === policyId)?.runtimeGeneration ?? "unknown"}`
@@ -362,13 +428,31 @@ export function FirewallDashboard() {
                     <option>BLOCK</option><option>ALLOW</option><option>LOG</option>
                   </select>
                 </label>
+                <label className="dashboard-field">
+                  <span>Starts at (optional, UTC)</span>
+                  <input type="datetime-local" value={newRuleStartsAt} onChange={(event) => setNewRuleStartsAt(event.target.value)} />
+                </label>
+                <label className="dashboard-field">
+                  <span>Expires at (optional, UTC)</span>
+                  <input type="datetime-local" value={newRuleExpiresAt} onChange={(event) => setNewRuleExpiresAt(event.target.value)} />
+                </label>
                 <button className="button button--outline" type="button" onClick={addRule}>Add rule</button>
               </div>
               {rules.length === 0 ? <p>No rules configured. The policy default applies.</p> : (
                 <ul className="dashboard-list">
                   {rules.map((rule) => (
                     <li key={rule.id}>
-                      {rule.priority} · {rule.name} · {rule.network} · {rule.action}
+                      <label>
+                        Priority{" "}
+                        <input
+                          type="number"
+                          min={0}
+                          max={100000}
+                          value={rule.priority}
+                          onChange={(event) => updateRulePriority(rule.id, Number(event.target.value))}
+                        />
+                      </label>{" "}
+                      {rule.name} · {rule.network} · {rule.action}
                       <label>
                         <input
                           type="checkbox"
@@ -377,6 +461,22 @@ export function FirewallDashboard() {
                             item.id === rule.id ? { ...item, enabled: event.target.checked } : item,
                           ))}
                         /> Enabled
+                      </label>
+                      <label>
+                        Starts{" "}
+                        <input
+                          type="datetime-local"
+                          value={toLocalInputValue(rule.startsAt)}
+                          onChange={(event) => updateRuleSchedule(rule.id, "startsAt", event.target.value)}
+                        />
+                      </label>
+                      <label>
+                        Expires{" "}
+                        <input
+                          type="datetime-local"
+                          value={toLocalInputValue(rule.expiresAt)}
+                          onChange={(event) => updateRuleSchedule(rule.id, "expiresAt", event.target.value)}
+                        />
                       </label>
                       <button
                         className="button button--small button--outline"
@@ -391,6 +491,9 @@ export function FirewallDashboard() {
                 <button className="button" type="submit" disabled={busy}>Save policy</button>
                 <button className="button button--outline" type="button" disabled={busy || policies.length === 0} onClick={() => void activate()}>
                   Activate configuration
+                </button>
+                <button className="button button--outline" type="button" disabled={busy || !policyId} onClick={() => void deletePolicy()}>
+                  Delete policy
                 </button>
               </div>
             </form>

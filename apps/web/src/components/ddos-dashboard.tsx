@@ -183,6 +183,7 @@ export function DdosDashboard() {
       await apiRequest(
         `/proxy-applications/${applicationId}/ddos/policies?organizationId=${selectedOrganizationId}`,
         apiJson("PUT", {
+          ...(editingPolicy ? { expectedVersion: editingPolicy.version } : {}),
           hostname: String(form.get("hostname") ?? ""),
           enabled: form.get("enabled") === "on",
           emergencyMode: form.get("emergencyMode") === "on",
@@ -342,7 +343,13 @@ export function DdosDashboard() {
                 <td>{policy.enabled ? "Enabled" : "Disabled"} · {policy.sensitivity} · {policy.windowMs / 1000}s</td>
                 <td>{policy.emergencyMode ? "Emergency BLOCK" : policy.mitigationAction}</td>
                 <td>v{policy.version}</td>
-                <td>{policy.status}{policy.runtimeGeneration ? ` · generation ${policy.runtimeGeneration}` : ""}{policy.failureCode ? ` · ${policy.failureCode}` : ""}</td>
+                <td>
+                  <p>Saved: v{policy.version}</p>
+                  <p>Pending: {policy.status === "PENDING" ? "awaiting runtime acknowledgement" : "no"}</p>
+                  <p>Active: {policy.status === "ACTIVE" ? `acknowledged${policy.runtimeGeneration ? ` · generation ${policy.runtimeGeneration}` : ""}` : "no"}</p>
+                  <p>Failed: {policy.status === "FAILED" ? (policy.failureCode ?? "failed") : "no"}</p>
+                  <p>Unsupported: network-layer (L3/L4) protection is not provided; application-layer HTTP detection only</p>
+                </td>
               </tr>
             ))}</tbody>
           </table></div>

@@ -110,6 +110,9 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
       <div className="dashboard-body">
         <nav className="dashboard-nav" aria-label="Workspace navigation">
           <Link href="/dashboard" aria-current={pathname === "/dashboard" ? "page" : undefined}>Overview</Link>
+          <Link href="/dashboard#organization-settings">Organization settings</Link>
+          <Link href="/dashboard/organization" aria-current={pathname === "/dashboard/organization" ? "page" : undefined}>Members &amp; access</Link>
+          <Link href="/dashboard#project-management">Projects</Link>
           <Link href="/dashboard/domains" aria-current={pathname.startsWith("/dashboard/domains") ? "page" : undefined}>Domains</Link>
           <Link href="/dashboard/infrastructure" aria-current={pathname.startsWith("/dashboard/infrastructure") ? "page" : undefined}>Infrastructure</Link>
           <Link href="/dashboard/dns" aria-current={pathname.startsWith("/dashboard/dns") ? "page" : undefined}>DNS</Link>
@@ -125,7 +128,13 @@ function DashboardFrame({ children }: { readonly children: ReactNode }) {
           <Link href="/dashboard/jobs" aria-current={pathname.startsWith("/dashboard/jobs") ? "page" : undefined}>Background jobs</Link>
           <Link href="/dashboard/email" aria-current={pathname.startsWith("/dashboard/email") ? "page" : undefined}>Email</Link>
           <Link href="/dashboard/support" aria-current={pathname.startsWith("/dashboard/support") && !pathname.startsWith("/dashboard/internal-support") ? "page" : undefined}>Support</Link>
+          <Link href="/dashboard/alerts" aria-current={pathname.startsWith("/dashboard/alerts") ? "page" : undefined}>Alerts</Link>
+          {supportStaff && <Link href="/dashboard/platform-alerts" aria-current={pathname.startsWith("/dashboard/platform-alerts") ? "page" : undefined}>Platform alerts</Link>}
+          {supportStaff && <Link href="/dashboard/host-metrics" aria-current={pathname.startsWith("/dashboard/host-metrics") ? "page" : undefined}>Host resources</Link>}
+          {supportStaff && <Link href="/dashboard/storage-health" aria-current={pathname.startsWith("/dashboard/storage-health") ? "page" : undefined}>Storage health</Link>}
+          {supportStaff && <Link href="/dashboard/storage-replication" aria-current={pathname.startsWith("/dashboard/storage-replication") ? "page" : undefined}>Storage replication</Link>}
           {supportStaff && <Link href="/dashboard/internal-support" aria-current={pathname.startsWith("/dashboard/internal-support") ? "page" : undefined}>Staff support</Link>}
+          <Link href="/dashboard/storage" aria-current={pathname.startsWith("/dashboard/storage") ? "page" : undefined}>Object storage</Link>
           <Link href="/dashboard/api-keys" aria-current={pathname === "/dashboard/api-keys" ? "page" : undefined}>API keys</Link>
           <Link href="/dashboard/settings" aria-current={pathname === "/dashboard/settings" ? "page" : undefined}>Account settings</Link>
           <Link href="/" className="dashboard-nav__public">Public website</Link>

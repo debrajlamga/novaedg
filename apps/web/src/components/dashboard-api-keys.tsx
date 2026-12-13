@@ -22,6 +22,7 @@ export function DashboardApiKeys() {
   const { selectedOrganizationId } = useDashboard();
   const [keys, setKeys] = useState<readonly ApiKeySummary[]>([]);
   const [name, setName] = useState("");
+  const [scopes, setScopes] = useState<readonly string[]>(["projects:read"]);
   const [expiresOn, setExpiresOn] = useState("");
   const [oneTimeKey, setOneTimeKey] = useState("");
   const [loading, setLoading] = useState(false);
@@ -61,7 +62,7 @@ export function DashboardApiKeys() {
     try {
       const payload = {
         name,
-        scopes: ["projects:read"],
+        scopes,
         ...(expiresOn
           ? { expiresAt: `${expiresOn}T23:59:59.000Z` }
           : {}),
@@ -128,8 +129,9 @@ export function DashboardApiKeys() {
       <section className="dashboard-card">
         <h2>Create an API key</h2>
         <p className="dashboard-note">
-          The current API supports read-only project access. Do not put keys in
-          browser code or source control.
+          Keys can grant read-only project access and storage access
+          (storage:read / storage:write). Do not put keys in browser code or
+          source control.
         </p>
         <form className="dashboard-form dashboard-form--inline" onSubmit={createKey}>
           <label htmlFor="api-key-name">Key name</label>
@@ -141,6 +143,29 @@ export function DashboardApiKeys() {
             value={name}
             onChange={(event) => setName(event.target.value)}
           />
+          <fieldset>
+            <legend>Permissions</legend>
+            {[
+              { value: "projects:read", label: "Read projects" },
+              { value: "storage:read", label: "Read storage (buckets and objects)" },
+              { value: "storage:write", label: "Write storage (upload, update, delete objects)" },
+            ].map((scope) => (
+              <label key={scope.value}>
+                <input
+                  type="checkbox"
+                  checked={scopes.includes(scope.value)}
+                  onChange={(event) => {
+                    setScopes((current) =>
+                      event.target.checked
+                        ? [...current, scope.value]
+                        : current.filter((value) => value !== scope.value),
+                    );
+                  }}
+                />{" "}
+                {scope.label}
+              </label>
+            ))}
+          </fieldset>
           <label htmlFor="api-key-expiry">Optional expiry date</label>
           <input
             id="api-key-expiry"

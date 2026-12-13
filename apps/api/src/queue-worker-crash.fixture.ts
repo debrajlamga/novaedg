@@ -16,7 +16,7 @@ async function main(): Promise<void> {
   if (!workerId || !token) throw new Error("Worker fixture credentials are required");
   const databaseUrl = getTestDatabaseUrl();
   const workerDatabaseUrl = new URL(databaseUrl);
-  workerDatabaseUrl.searchParams.set("application_name", `m171-worker-${workerId}`);
+  workerDatabaseUrl.searchParams.set("application_name", `queue-worker-${workerId}`);
   const prisma = createPrismaClient(workerDatabaseUrl.toString());
   await prisma.$connect();
   await verifyTestDatabaseIdentity(prisma, databaseUrl);

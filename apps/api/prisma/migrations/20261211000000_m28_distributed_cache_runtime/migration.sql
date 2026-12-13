@@ -1,0 +1,8 @@
+ALTER TABLE "CdnPurgeJob"
+  ADD COLUMN "errorCode" VARCHAR(80),
+  ADD COLUMN "targetHostname" VARCHAR(253);
+
+ALTER TABLE "CdnPurgeNodeAck"
+  ADD COLUMN "attemptCount" INTEGER NOT NULL DEFAULT 0,
+  ADD COLUMN "lastAttemptAt" TIMESTAMPTZ(6),
+  ADD COLUMN "nextAttemptAt" TIMESTAMPTZ(6);

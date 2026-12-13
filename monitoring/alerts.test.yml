@@ -5,20 +5,20 @@ tests:
   - name: api outage fires and recovers
     interval: 15s
     input_series:
-      - series: 'up{job="novaedge-api", instance="api:9090"}'
+      - series: 'up{job="novaedge-api", instance="127.0.0.1:9090"}'
         values: "0+0x8 1+0x16"
     alert_rule_test:
       - eval_time: 2m
         alertname: NovaedgeApiUnavailable
         exp_alerts:
           - exp_labels:
-              instance: api:9090
+              instance: 127.0.0.1:9090
               job: novaedge-api
               severity: critical
               source: prometheus-scrape
             exp_annotations:
               summary: "NOVAEDGE API metrics endpoint unavailable"
-              description: "API scrape target api:9090 has been unavailable for 2 minutes. Check the API process, network, and metrics bearer-token configuration."
+              description: "API scrape target 127.0.0.1:9090 has been unavailable for 2 minutes. Check the API process, network, and metrics bearer-token configuration."
       - eval_time: 4m
         alertname: NovaedgeApiUnavailable
         exp_alerts: []
@@ -80,14 +80,14 @@ tests:
   - name: backup agent outage is distinct from stale backup
     interval: 15s
     input_series:
-      - series: 'up{job="novaedge-backup", instance="backup-agent:9200"}'
+      - series: 'up{job="novaedge-backup", instance="127.0.0.1:9200"}'
         values: "0+0x8"
     alert_rule_test:
       - eval_time: 2m
         alertname: NovaedgeBackupAgentUnavailable
         exp_alerts:
           - exp_labels:
-              instance: backup-agent:9200
+              instance: 127.0.0.1:9200
               job: novaedge-backup
               severity: critical
               source: postgres-backup-agent

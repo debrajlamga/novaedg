@@ -18,6 +18,7 @@ import {
   ProxyConfigurationError,
   systemOriginAddressResolver,
   validateResolvedOriginAddresses,
+  validateResolvedShieldAddresses,
   getProxyRouteOrigins,
   getProxyRouteCacheSettings,
   getProxyRouteRoutingSettings,
@@ -29,12 +30,14 @@ import {
   type ProxyTlsCertificateMetadata,
   type ResolvedOriginAddress,
 } from "./proxy-config.js";
-import { validateTlsCertificateBundle } from "./m9-tls.js";
+import { validateTlsCertificateBundle } from "./tls-crypto.js";
 import {
-  ProxyCacheStorage,
+  ProxyCacheIntegrityError,
+  type ProxyCacheFillLease,
   type ProxyCacheMetrics,
   type ProxyCachePurgeTarget,
   type ProxyCacheScope,
+  type ProxyCacheStorageBackend,
 } from "./proxy-cache-store.js";
 import { log } from "./logger.js";
 import { configurationHash } from "./canonical-json.js";
@@ -83,6 +86,13 @@ import {
   normalizeObservedRoute,
   validateApiRequest,
 } from "./api-security.js";
+import {
+  buildShieldAuthHeaders,
+  emptyBodySha256,
+  shieldErrorHeader,
+  shieldHeaderNames,
+  shieldHmacKeyFromTokenHash,
+} from "./shield-auth.js";
 
 export type { ProxyRuntimeApplication } from "./proxy-sync-protocol.js";
 
@@ -123,6 +133,10 @@ const untrustedForwardingHeaders = new Set([
   "x-forwarded-ssl",
   "x-real-ip",
   "x-request-id",
+  "x-novaedge-shield",
+  "x-novaedge-shield-cache",
+  shieldErrorHeader,
+  ...shieldHeaderNames,
 ]);
 
 export type ProxyLogFields = Readonly<Record<
@@ -229,12 +243,22 @@ export interface ProxyApiDiscoverySink {
   }) => void;
 }
 
+export interface ProxyOriginShieldEndpoint {
+  readonly regionId: string;
+  readonly nodeId: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly protocol: "http" | "https";
+  /** Defaults to true for HTTPS endpoints. */
+  readonly tlsVerification?: boolean;
+}
+
 export interface ProxyRuntimeOptions {
   readonly resolver?: OriginAddressResolver;
   readonly logger?: ProxyRuntimeLogger;
   readonly testOnlyHttpsCa?: Buffer;
   readonly testOnlyCreateConnection?: () => Socket;
-  readonly cacheStorage?: ProxyCacheStorage;
+  readonly cacheStorage?: ProxyCacheStorageBackend;
   readonly analytics?: ProxyAnalyticsSink;
   readonly tlsListen?: { readonly host: string; readonly port: number };
   readonly tlsCertificateLoader?: TlsCertificateLoader;
@@ -250,6 +274,13 @@ export interface ProxyRuntimeOptions {
   readonly apiSecurityEvents?: ProxyApiSecurityEventSink;
   readonly apiDiscovery?: ProxyApiDiscoverySink;
   readonly apiSecuritySecret?: string;
+  /** Operator-configured origin shield endpoints keyed by policy region. */
+  readonly originShieldEndpoints?: readonly ProxyOriginShieldEndpoint[];
+  /** This node's EdgeNode UUID used as the shield-hop HMAC source identity. */
+  readonly originShieldSenderNodeId?: string;
+  /** sha256 hex of this node's EdgeNode credential token (never the token). */
+  readonly originShieldSenderTokenHash?: string;
+  readonly testOnlyOriginShieldCa?: Buffer;
 }
 
 export interface StartedProxyRuntime {
@@ -551,7 +582,7 @@ function cacheResponseHeaders(
 function cacheMetricsForConfiguration(
   configuration: ProxyConfiguration,
   activeApplications: readonly ProxyRuntimeApplication[],
-  storage: ProxyCacheStorage | undefined,
+  storage: ProxyCacheStorageBackend | undefined,
 ): ProxyRuntimeStatus["cacheMetrics"] {
   return activeApplications.flatMap((application) => {
     const route = configuration.routes.find(
@@ -699,6 +730,43 @@ function routeHostname(
   } catch {
     return { error: "malformed" };
   }
+}
+
+interface ResolvedShieldTarget {
+  readonly endpoint: ProxyOriginShieldEndpoint;
+  readonly regionId: string;
+}
+
+/**
+ * Returns the deployment-configured shield endpoint for a route's ACTIVE
+ * shield policy, or undefined when the route has no shield policy. Throws
+ * when a policy exists but this node has no usable endpoint/identity —
+ * callers must fail closed rather than silently bypassing the shield.
+ */
+function resolveShieldTarget(
+  route: ProxyRouteConfiguration,
+  options: ProxyRuntimeOptions,
+): ResolvedShieldTarget | undefined {
+  if (!route.shield) return undefined;
+  const key = options.originShieldSenderTokenHash;
+  if (
+    !options.originShieldSenderNodeId ||
+    !key ||
+    !/^[a-f0-9]{64}$/.test(key)
+  ) {
+    throw new Error("origin shield sender identity is not configured");
+  }
+  const endpoints = options.originShieldEndpoints ?? [];
+  const policies = [...route.shield.policies].sort((a, b) =>
+    a.regionId.localeCompare(b.regionId)
+  );
+  for (const policy of policies) {
+    const endpoint = endpoints.find(
+      (candidate) => candidate.regionId.toLowerCase() === policy.regionId.toLowerCase(),
+    );
+    if (endpoint) return { endpoint, regionId: policy.regionId };
+  }
+  throw new Error("no origin shield endpoint is configured for the route policy");
 }
 
 function makeOriginHostHeader(origin: ProxyOriginRouteConfiguration): string {
@@ -940,6 +1008,11 @@ export async function createProxyHttpServer(
       let releaseOriginSlot: (() => void) | undefined;
       let upstreamRequest: http.ClientRequest | undefined;
       let upstreamResponseStream: IncomingMessage | undefined;
+      // Set once the upstream body has been fully received. Client aborts
+      // after this point must not destroy the cache writer: the body is
+      // already captured and only the publication commit remains.
+      let upstreamBodyEnded = false;
+      let cacheWriterSettled = false;
       let upstreamAgent: http.Agent | undefined;
       let requestTimeout: NodeJS.Timeout | undefined;
       let slowRequestTimeout: NodeJS.Timeout | undefined;
@@ -949,6 +1022,51 @@ export async function createProxyHttpServer(
       let activeBotSourceKey: string | undefined;
       let activeBotBucketAt: Date | undefined;
       let botRateLimitPolicyId: string | undefined;
+      let cacheFillLease: ProxyCacheFillLease | undefined;
+      let cacheFillLeaseTimer: NodeJS.Timeout | undefined;
+      let cacheFillLeaseReleased = false;
+      let cacheFillLeaseRenewalActive = false;
+      const releaseCacheFillLease = async (): Promise<void> => {
+        if (!cacheFillLease || cacheFillLeaseReleased) return;
+        cacheFillLeaseReleased = true;
+        if (cacheFillLeaseTimer) {
+          clearInterval(cacheFillLeaseTimer);
+          cacheFillLeaseTimer = undefined;
+        }
+        try {
+          await options.cacheStorage?.releaseFillLease?.(cacheFillLease);
+        } catch (error) {
+          logger.error("Distributed cache-fill lease release failed", {
+            requestId,
+            errorType: error instanceof Error ? error.name : "UnknownError",
+          });
+        }
+      };
+      const startCacheFillLeaseRenewal = (lease: ProxyCacheFillLease): void => {
+        cacheFillLease = lease;
+        cacheFillLeaseReleased = false;
+        cacheFillLeaseTimer = setInterval(() => {
+          if (cacheFillLeaseRenewalActive) return;
+          cacheFillLeaseRenewalActive = true;
+          void options.cacheStorage?.renewFillLease?.(lease)
+            .then((renewed) => {
+              if (!renewed && cacheFillLeaseTimer) {
+                clearInterval(cacheFillLeaseTimer);
+                cacheFillLeaseTimer = undefined;
+              }
+            })
+            .catch((error: unknown) => {
+              logger.error("Distributed cache-fill lease renewal failed", {
+                requestId,
+                errorType: error instanceof Error ? error.name : "UnknownError",
+              });
+            })
+            .finally(() => {
+              cacheFillLeaseRenewalActive = false;
+            });
+        }, 5_000);
+        cacheFillLeaseTimer.unref();
+      };
       const addOutgoingBytes = (bytes: number): void => {
         outgoingBytes += bytes;
       };
@@ -994,6 +1112,14 @@ export async function createProxyHttpServer(
         request.resume();
       };
       const responseCounter = createByteCounter(addOutgoingBytes);
+      response.once("close", () => {
+        if (response.writableEnded) return;
+        // While a cache writer is still committing a fully received body,
+        // the writer's finish/error handlers own lease release; releasing
+        // here would let a peer node start a duplicate fill.
+        if (upstreamBodyEnded && !cacheWriterSettled) return;
+        void releaseCacheFillLease();
+      });
 
       const recordAnalytics = (): void => {
         if (
@@ -1157,7 +1283,12 @@ export async function createProxyHttpServer(
       response.setHeader("x-cache", "BYPASS");
       response.once("finish", finish);
       response.once("close", () => {
-        if (!response.writableEnded) {
+        // A client that received the complete body (content-length
+        // satisfied) may close its socket before this response finishes
+        // flushing through the cache writer. That is not a disconnect
+        // failure: the upstream body is already captured and the writer
+        // must be allowed to commit.
+        if (!response.writableEnded && !upstreamBodyEnded) {
           errorCategory = "client_disconnected";
           statusCode = 499;
           upstreamRequest?.destroy();
@@ -1677,7 +1808,9 @@ export async function createProxyHttpServer(
               ? request.headers["x-correlation-id"]
               : undefined,
           );
-          const normalizedPath = (requestTarget.split("?", 1)[0] || "/").slice(0, 2_048);
+          const normalizedPath = normalizeRateLimitEventPath(
+            (requestTarget.split("?", 1)[0] || "/").slice(0, 2_048),
+          );
           const decision = inspectWafRequest(
             {
               enabled: wafSettings.enabled,
@@ -2043,6 +2176,11 @@ export async function createProxyHttpServer(
               hostname: selectedRoute.hostname,
             }
             : null;
+        const cacheKeyTarget = cacheSettings.queryStringMode === "IGNORE_ALL"
+          ? (requestTarget.includes("?")
+            ? requestTarget.slice(0, requestTarget.indexOf("?")) || "/"
+            : requestTarget)
+          : requestTarget;
         const cacheMethod = request.method === "GET" || request.method === "HEAD";
         const cacheRequestEligible =
           cacheSettings.enabled &&
@@ -2052,25 +2190,77 @@ export async function createProxyHttpServer(
           bodyIsEmpty &&
           !requestMustBypassCache(request.headers) &&
           !requestMatchesCacheBypassRule(requestTarget, cacheSettings);
-        let cacheResponseStatus: "MISS" | "EXPIRED" | "BYPASS" = "BYPASS";
+        let cacheResponseStatus: "MISS" | "EXPIRED" | "BYPASS" | "REVALIDATED" = "BYPASS";
         let canStoreCacheResponse = false;
         let cacheWriteGeneration: string | undefined;
+        let revalidationCandidate:
+          | {
+            readonly entry: NonNullable<Awaited<ReturnType<ProxyCacheStorageBackend["lookup"]>>["entry"]>;
+            readonly bodyPath: string;
+          }
+          | undefined;
         if (cacheRequestEligible && cacheScope && options.cacheStorage) {
           try {
-            const lookup = await options.cacheStorage.lookup(
+            let lookup = await options.cacheStorage.lookup(
               cacheScope,
-              requestTarget,
+              cacheKeyTarget,
               request.headers,
               cacheSettings.maxTtlSeconds,
             );
+            if (lookup.kind !== "hit") {
+              cacheResponseStatus = lookup.kind === "expired" ? "EXPIRED" : "MISS";
+              cacheStatus = cacheResponseStatus;
+              canStoreCacheResponse = true;
+              cacheWriteGeneration = lookup.generation;
+              if (
+                lookup.kind === "expired" &&
+                request.method === "GET" &&
+                lookup.entry &&
+                lookup.bodyPath &&
+                (lookup.entry.headers.etag !== undefined ||
+                  lookup.entry.headers["last-modified"] !== undefined)
+              ) {
+                revalidationCandidate = {
+                  entry: lookup.entry,
+                  bodyPath: lookup.bodyPath,
+                };
+              }
+            }
+            if (
+              lookup.kind !== "hit" &&
+              options.cacheStorage.coordinateFill
+            ) {
+              const coordination = await options.cacheStorage.coordinateFill(
+                cacheScope,
+                cacheKeyTarget,
+                request.headers,
+                cacheSettings.maxTtlSeconds,
+              );
+              if (coordination.kind === "hit") {
+                lookup = coordination.lookup;
+                revalidationCandidate = undefined;
+              } else if (coordination.kind === "owner") {
+                startCacheFillLeaseRenewal(coordination.lease);
+                cacheWriteGeneration = coordination.lease.generation;
+                cacheResponseStatus = lookup.kind === "expired" ? "EXPIRED" : "MISS";
+                cacheStatus = cacheResponseStatus;
+              } else {
+                canStoreCacheResponse = false;
+                revalidationCandidate = undefined;
+                cacheResponseStatus = "BYPASS";
+                cacheStatus = "BYPASS";
+              }
+            }
             if (lookup.kind === "hit" && lookup.entry && lookup.bodyPath) {
-              let cachedBody: Awaited<ReturnType<ProxyCacheStorage["openBody"]>> | null =
+              let cachedBody: Awaited<ReturnType<ProxyCacheStorageBackend["openBody"]>> | null =
                 null;
               if (request.method !== "HEAD") {
                 try {
                   cachedBody = await options.cacheStorage.openBody(lookup);
                 } catch (error) {
-                  await options.cacheStorage.invalidate(lookup.bodyPath);
+                  if (error instanceof ProxyCacheIntegrityError) {
+                    await options.cacheStorage.invalidate(lookup.bodyPath);
+                  }
                   options.cacheStorage.recordBypass(cacheScope);
                   logger.error("Proxy cache entry failed integrity validation", {
                     requestId,
@@ -2089,6 +2279,10 @@ export async function createProxyHttpServer(
                   "x-request-id": requestId,
                   "x-cache": "HIT",
                   age: String(ageSeconds),
+                  ...(cacheSettings.browserTtlSeconds !== undefined &&
+                      cacheSettings.browserTtlSeconds !== null
+                    ? { "cache-control": `public, max-age=${cacheSettings.browserTtlSeconds}` }
+                    : {}),
                 };
                 response.writeHead(lookup.entry.statusCode, cachedHeaders);
                 if (request.method === "HEAD") {
@@ -2105,10 +2299,7 @@ export async function createProxyHttpServer(
               }
               cacheResponseStatus = "BYPASS";
             } else {
-              cacheResponseStatus = lookup.kind === "expired" ? "EXPIRED" : "MISS";
-              cacheStatus = cacheResponseStatus;
-              canStoreCacheResponse = true;
-              cacheWriteGeneration = lookup.generation;
+              if (cacheResponseStatus === "BYPASS") cacheStatus = "BYPASS";
             }
           } catch (error) {
             cacheStatus = "BYPASS";
@@ -2122,6 +2313,47 @@ export async function createProxyHttpServer(
           options.cacheStorage?.recordBypass(cacheScope);
         }
         response.setHeader("x-cache", cacheResponseStatus);
+
+        // Origin Shield: only cache-fill traffic traverses the shield.
+        // A configured shield that cannot be reached fails closed (502);
+        // direct-origin routing resumes only when no ACTIVE policy exists.
+        const shieldApplicable = cacheRequestEligible && canStoreCacheResponse;
+        let shieldTarget: ResolvedShieldTarget | undefined;
+        if (shieldApplicable && selectedRoute.shield) {
+          try {
+            shieldTarget = resolveShieldTarget(selectedRoute, options);
+          } catch (error) {
+            await releaseCacheFillLease();
+            statusCode = 502;
+            errorCategory = "shield_unavailable";
+            logger.error("Proxy origin shield is not configured for this node", {
+              requestId,
+              organizationId: selectedRoute.organizationId ?? "legacy",
+              applicationId: selectedRoute.applicationId ?? "legacy",
+              hostname: host.hostname,
+              errorType: error instanceof Error ? error.name : "UnknownError",
+            });
+            sendProxyError(
+              response,
+              requestId,
+              statusCode,
+              "shield_unavailable",
+              addOutgoingBytes,
+            );
+            drainRequestBody();
+            return;
+          }
+          if (shieldTarget) {
+            logger.info("Proxy cache fill routed through origin shield", {
+              requestId,
+              organizationId: selectedRoute.organizationId ?? "legacy",
+              applicationId: selectedRoute.applicationId ?? "legacy",
+              hostname: host.hostname,
+              shieldNodeId: shieldTarget.endpoint.nodeId,
+              shieldRegionId: shieldTarget.regionId,
+            });
+          }
+        }
 
         const settings = getProxyRouteRoutingSettings(selectedRoute);
         const methodIsIdempotent = new Set([
@@ -2151,6 +2383,7 @@ export async function createProxyHttpServer(
           excludedOriginKeys,
         );
         if (candidates.length === 0) {
+          await releaseCacheFillLease();
           statusCode = 503;
           errorCategory = "no_eligible_origin";
           sendProxyError(
@@ -2178,8 +2411,10 @@ export async function createProxyHttpServer(
         } | undefined;
 
         request.once("aborted", () => {
+          if (upstreamBodyEnded) return;
           errorCategory = "client_disconnected";
           upstreamRequest?.destroy();
+          void releaseCacheFillLease();
         });
 
         for (const origin of candidates) {
@@ -2252,12 +2487,18 @@ export async function createProxyHttpServer(
               ),
             );
             pinnedAddresses = await Promise.race([
-              validateResolvedOriginAddresses(
-                requestConfiguration,
-                selectedRoute,
-                resolver,
-                origin,
-              ),
+              shieldTarget
+                ? validateResolvedShieldAddresses(
+                  requestConfiguration,
+                  resolver,
+                  shieldTarget.endpoint.hostname,
+                )
+                : validateResolvedOriginAddresses(
+                  requestConfiguration,
+                  selectedRoute,
+                  resolver,
+                  origin,
+                ),
               new Promise<never>((_resolve, reject) => {
                 requestTimeout = setTimeout(
                   () => reject(new ProxyTimeoutError("resolution")),
@@ -2275,9 +2516,11 @@ export async function createProxyHttpServer(
             lastFailure = {
               statusCode: error instanceof ProxyTimeoutError ? 504 : 502,
               code: failure.code,
-              category: error instanceof ProxyTimeoutError
-                ? "origin_resolution_timeout"
-                : "origin_resolution_failed",
+              category: shieldTarget
+                ? "shield_resolution_failed"
+                : error instanceof ProxyTimeoutError
+                  ? "origin_resolution_timeout"
+                  : "origin_resolution_failed",
             };
             const exclusionKey = `${host.hostname}\0${originKey}`;
             if (settings.failoverEnabled) {
@@ -2329,6 +2572,36 @@ export async function createProxyHttpServer(
                 upstreamResponse.destroy();
                 return;
               }
+              if (
+                shieldTarget &&
+                upstreamResponse.headers[shieldErrorHeader] !== undefined
+              ) {
+                // Shield-side rejection (auth/forbidden/origin failure) is
+                // terminal for this attempt: never pass it to the client
+                // and never cache it.
+                settled = true;
+                clearAttemptTimers();
+                const shieldStatus = upstreamResponse.statusCode ?? 502;
+                upstreamResponse.destroy();
+                resolve({
+                  kind: "failure",
+                  error: shieldStatus === 504
+                    ? new ProxyTimeoutError("request")
+                    : new Error("origin_shield_rejected"),
+                  // Shield-side origin failures remain failover-retryable
+                  // across origin candidates; only shield auth/policy
+                  // rejections (401/403) are terminal for the request.
+                  retrySafe: !(
+                    shieldStatus === 401 || shieldStatus === 403
+                  ) && bodyIsEmpty && methodIsIdempotent,
+                  category: shieldStatus === 401 || shieldStatus === 403
+                    ? "shield_authentication_failed"
+                    : shieldStatus === 504
+                      ? "shield_timeout"
+                      : "shield_rejected",
+                });
+                return;
+              }
               responseReceived = true;
               settled = true;
               if (budgetTimeout) clearTimeout(budgetTimeout);
@@ -2343,8 +2616,84 @@ export async function createProxyHttpServer(
                 "response",
               );
               responseHeaders["x-request-id"] = requestId;
+              if (shieldTarget) {
+                const shieldHeader = upstreamResponse.headers["x-novaedge-shield"];
+                if (typeof shieldHeader === "string") {
+                  responseHeaders["x-novaedge-shield"] = shieldHeader;
+                }
+                const shieldCacheHeader = upstreamResponse.headers["x-novaedge-shield-cache"];
+                if (typeof shieldCacheHeader === "string") {
+                  responseHeaders["x-novaedge-shield-cache"] = shieldCacheHeader;
+                }
+              }
 
               void (async () => {
+                if (
+                  statusCode === 304 &&
+                  revalidationCandidate &&
+                  cacheScope &&
+                  options.cacheStorage
+                ) {
+                  try {
+                    const cachedBody = await options.cacheStorage.openBody({
+                      kind: "expired",
+                      entry: revalidationCandidate.entry,
+                      bodyPath: revalidationCandidate.bodyPath,
+                    });
+                    const mergedHeaders: Record<string, string | readonly string[]> = {
+                      ...revalidationCandidate.entry.headers,
+                      ...cacheResponseHeaders(responseHeaders),
+                    };
+                    const freshness = cacheFreshness(
+                      mergedHeaders as IncomingHttpHeaders,
+                      cacheSettings,
+                      Date.now(),
+                    );
+                    if (freshness && options.cacheStorage.revalidateEntry) {
+                      await options.cacheStorage.revalidateEntry(
+                        revalidationCandidate.bodyPath,
+                        mergedHeaders,
+                        freshness.expiresAt,
+                      );
+                    }
+                    upstreamResponse.resume();
+                    statusCode = revalidationCandidate.entry.statusCode;
+                    cacheStatus = "HIT";
+                    const clientHeaders: OutgoingHttpHeaders = {
+                      ...mergedHeaders,
+                      "x-request-id": requestId,
+                      "x-cache": "REVALIDATED",
+                      age: "0",
+                      ...(shieldTarget && responseHeaders["x-novaedge-shield"]
+                        ? { "x-novaedge-shield": responseHeaders["x-novaedge-shield"] }
+                        : {}),
+                      ...(shieldTarget && responseHeaders["x-novaedge-shield-cache"]
+                        ? { "x-novaedge-shield-cache": responseHeaders["x-novaedge-shield-cache"] }
+                        : {}),
+                      ...(freshness &&
+                          cacheSettings.browserTtlSeconds !== undefined &&
+                          cacheSettings.browserTtlSeconds !== null
+                        ? { "cache-control": `public, max-age=${cacheSettings.browserTtlSeconds}` }
+                        : {}),
+                    };
+                    response.writeHead(statusCode, clientHeaders);
+                    temporaryOriginExclusions.delete(`${host.hostname}\0${originKey}`);
+                    if (totalTimeout) clearTimeout(totalTimeout);
+                    if (requestTimeout === totalTimeout) requestTimeout = undefined;
+                    totalTimeout = undefined;
+                    void releaseCacheFillLease();
+                    cachedBody.body.once("error", () => {
+                      if (!response.destroyed) response.destroy();
+                    });
+                    cachedBody.body.pipe(responseCounter).pipe(response);
+                    resolve({ kind: "response" });
+                    return;
+                  } catch {
+                    await options.cacheStorage.invalidate(revalidationCandidate.bodyPath).catch(() => undefined);
+                  }
+                } else if (revalidationCandidate && options.cacheStorage) {
+                  await options.cacheStorage.invalidate(revalidationCandidate.bodyPath).catch(() => undefined);
+                }
                 let cacheWriter: Transform | null = null;
                 let finalCacheStatus = cacheResponseStatus;
                 if (
@@ -2374,7 +2723,7 @@ export async function createProxyHttpServer(
                     try {
                       cacheWriter = await options.cacheStorage.createWriter({
                         scope: cacheScope,
-                        requestTarget,
+                        requestTarget: cacheKeyTarget,
                         requestHeaders: request.headers,
                         responseHeaders: cacheResponseHeaders(responseHeaders),
                         varyNames: freshness.varyNames,
@@ -2383,6 +2732,9 @@ export async function createProxyHttpServer(
                         ...(cacheWriteGeneration === undefined
                           ? {}
                           : { generation: cacheWriteGeneration }),
+                        ...(cacheFillLease === undefined
+                          ? {}
+                          : { fillLease: cacheFillLease }),
                         onStorageError: (error) => {
                           logger.error("Proxy cache write failed safely", {
                             requestId,
@@ -2408,6 +2760,13 @@ export async function createProxyHttpServer(
                 response.setHeader("x-cache", finalCacheStatus);
                 cacheStatus = finalCacheStatus;
                 responseHeaders["x-cache"] = finalCacheStatus;
+                if (
+                  cacheWriter &&
+                  cacheSettings.browserTtlSeconds !== undefined &&
+                  cacheSettings.browserTtlSeconds !== null
+                ) {
+                  responseHeaders["cache-control"] = `public, max-age=${cacheSettings.browserTtlSeconds}`;
+                }
                 try {
                   response.writeHead(statusCode, responseHeaders);
                 } catch {
@@ -2420,16 +2779,19 @@ export async function createProxyHttpServer(
                 }
                 temporaryOriginExclusions.delete(`${host.hostname}\0${originKey}`);
                 upstreamResponse.once("aborted", () => {
+                  if (upstreamBodyEnded) return;
                   errorCategory = "upstream_response_failed";
                   cacheWriter?.destroy();
                   if (!response.destroyed) response.destroy();
                 });
                 upstreamResponse.once("error", () => {
+                  if (upstreamBodyEnded) return;
                   errorCategory = "upstream_response_failed";
                   cacheWriter?.destroy();
                   if (!response.destroyed) response.destroy();
                 });
                 cacheWriter?.once("error", (error: Error) => {
+                  cacheWriterSettled = true;
                   if (cacheScope) options.cacheStorage?.recordStorageError(cacheScope);
                   logger.error("Proxy cache write failed safely", {
                     requestId,
@@ -2437,11 +2799,20 @@ export async function createProxyHttpServer(
                   });
                 });
                 upstreamResponse.once("end", () => {
+                  upstreamBodyEnded = true;
                   if (totalTimeout) clearTimeout(totalTimeout);
                   if (requestTimeout === totalTimeout) requestTimeout = undefined;
                   totalTimeout = undefined;
+                  if (!cacheWriter) void releaseCacheFillLease();
                 });
                 if (cacheWriter) {
+                  cacheWriter.once("finish", () => {
+                    cacheWriterSettled = true;
+                    void releaseCacheFillLease();
+                  });
+                  cacheWriter.once("error", () => {
+                    void releaseCacheFillLease();
+                  });
                   upstreamResponse
                     .pipe(cacheWriter)
                     .pipe(responseCounter)
@@ -2449,8 +2820,15 @@ export async function createProxyHttpServer(
                 } else {
                   upstreamResponse.pipe(responseCounter).pipe(response);
                 }
+                upstreamResponse.once("aborted", () => {
+                  void releaseCacheFillLease();
+                });
+                upstreamResponse.once("error", () => {
+                  void releaseCacheFillLease();
+                });
                 resolve({ kind: "response" });
               })().catch((error: unknown) => {
+                void releaseCacheFillLease();
                 if (response.destroyed || response.writableEnded) return;
                 logger.error("Proxy response preparation failed", {
                   requestId,
@@ -2476,29 +2854,74 @@ export async function createProxyHttpServer(
             requestHeaders["x-forwarded-for"] =
               request.socket.remoteAddress ?? "unknown";
             requestHeaders["x-forwarded-host"] = host.hostname;
-            requestHeaders["x-forwarded-proto"] = "http";
+            requestHeaders["x-forwarded-proto"] =
+              (request.socket as tls.TLSSocket).encrypted ? "https" : "http";
             requestHeaders["x-request-id"] = requestId;
             requestHeaders.via = "1.1 novaedge-local";
+            if (revalidationCandidate) {
+              const etag = revalidationCandidate.entry.headers.etag;
+              const lastModified = revalidationCandidate.entry.headers["last-modified"];
+              if (typeof etag === "string") requestHeaders["if-none-match"] = etag;
+              if (typeof lastModified === "string") {
+                requestHeaders["if-modified-since"] = lastModified;
+              }
+            }
+            const effectiveProtocol = shieldTarget
+              ? shieldTarget.endpoint.protocol
+              : origin.originProtocol;
+            const effectiveHostname = shieldTarget
+              ? shieldTarget.endpoint.hostname
+              : origin.originHostname;
+            const effectivePort = shieldTarget
+              ? shieldTarget.endpoint.port
+              : origin.originPort;
+            const attemptPath = `${origin.originBasePath}${requestTarget}`;
+            if (shieldTarget) {
+              Object.assign(
+                requestHeaders,
+                buildShieldAuthHeaders(
+                  {
+                    method: request.method ?? "GET",
+                    path: attemptPath,
+                    sourceNodeId: options.originShieldSenderNodeId!,
+                    targetNodeId: shieldTarget.endpoint.nodeId,
+                    timestampMs: Date.now(),
+                    organizationId: selectedRoute.organizationId!,
+                    applicationId: selectedRoute.applicationId!,
+                    hostname: selectedRoute.hostname,
+                    originScope: origin.originId ?? proxyOriginRoutingKey(origin),
+                    regionId: shieldTarget.regionId,
+                    contentLength: 0,
+                    bodySha256: emptyBodySha256,
+                  },
+                  shieldHmacKeyFromTokenHash(options.originShieldSenderTokenHash!),
+                ),
+              );
+            }
             const requestOptions: http.RequestOptions = {
-              hostname: origin.originHostname,
-              port: origin.originPort,
+              hostname: effectiveHostname,
+              port: effectivePort,
               method: request.method,
-              path: `${origin.originBasePath}${requestTarget}`,
+              path: attemptPath,
               headers: requestHeaders,
               agent: attemptAgent ?? false,
               lookup: pinnedLookup(pinnedAddresses),
               maxHeaderSize: requestConfiguration.maxHeaderSizeBytes,
             };
-            const attemptRequest = origin.originProtocol === "https"
+            const attemptRequest = effectiveProtocol === "https"
               ? https.request(
                 {
                   ...requestOptions,
-                  rejectUnauthorized: origin.tlsVerification,
-                  ...(options.testOnlyHttpsCa
-                    ? { ca: options.testOnlyHttpsCa }
-                    : {}),
-                  ...(isIP(origin.originHostname) === 0
-                    ? { servername: origin.originHostname }
+                  rejectUnauthorized: shieldTarget
+                    ? (shieldTarget.endpoint.tlsVerification ?? true)
+                    : origin.tlsVerification,
+                  ...(shieldTarget && options.testOnlyOriginShieldCa
+                    ? { ca: options.testOnlyOriginShieldCa }
+                    : !shieldTarget && options.testOnlyHttpsCa
+                      ? { ca: options.testOnlyHttpsCa }
+                      : {}),
+                  ...(isIP(effectiveHostname) === 0
+                    ? { servername: effectiveHostname }
                     : {}),
                 },
                 handleUpstreamResponse,
@@ -2541,7 +2964,7 @@ export async function createProxyHttpServer(
                 if (attemptConnectTimeout) clearTimeout(attemptConnectTimeout);
                 attemptConnectTimeout = undefined;
               };
-              if (origin.originProtocol === "https") {
+              if (effectiveProtocol === "https") {
                 socket.once("secureConnect", markReady);
               } else {
                 socket.once("connect", markReady);
@@ -2561,10 +2984,14 @@ export async function createProxyHttpServer(
                 ? new ProxyTimeoutError(attemptTimeoutPhase)
                 : error;
               const category = normalizedError instanceof ProxyTimeoutError
-                ? normalizedError.phase === "connect"
-                  ? "upstream_connect_timeout"
-                  : "upstream_timeout"
-                : "upstream_connection_failed";
+                ? shieldTarget
+                  ? "shield_timeout"
+                  : normalizedError.phase === "connect"
+                    ? "upstream_connect_timeout"
+                    : "upstream_timeout"
+                : shieldTarget
+                  ? "shield_connection_failed"
+                  : "upstream_connection_failed";
               fail(
                 normalizedError,
                 category,
@@ -2642,6 +3069,7 @@ export async function createProxyHttpServer(
           ) break;
         }
 
+        await releaseCacheFillLease();
         if (response.destroyed || response.writableEnded) return;
         const failure = lastFailure ?? {
           statusCode: 503,
@@ -2653,11 +3081,13 @@ export async function createProxyHttpServer(
         }
         statusCode = failure.statusCode;
         errorCategory = failure.category;
-        const publicErrorCode = failure.statusCode === 504
-          ? failure.code
-          : failure.code === "upstream_error"
-          ? "upstream_error"
-          : "upstream_unavailable";
+        const publicErrorCode = failure.category.startsWith("shield_")
+          ? "shield_unavailable"
+          : failure.statusCode === 504
+            ? failure.code
+            : failure.code === "upstream_error"
+              ? "upstream_error"
+              : "upstream_unavailable";
         sendProxyError(
           response,
           requestId,
@@ -2667,6 +3097,7 @@ export async function createProxyHttpServer(
         );
         drainRequestBody();
       })().catch((error: unknown) => {
+        void releaseCacheFillLease();
         if (response.destroyed || response.writableEnded) return;
         const failure = errorStatus(error);
         statusCode = failure.statusCode;
@@ -2713,12 +3144,22 @@ export async function createProxyHttpServer(
   ): void => {
     const requestTimeout = Math.max(
       30_000,
-      ...configuration.routes.map((route) =>
-        route.ddosProtection?.enabled
-          ? (route.ddosProtection.slowRequestTimeoutMs ?? 30_000) +
-            proxyHeadersTimeoutMs
-          : 30_000,
-      ),
+      ...configuration.routes.map((route) => {
+        // The listener timeout spans the whole request including origin
+        // streaming, so it must cover the longest legitimate origin
+        // attempt (and failover budget) any route can produce — not just
+        // the DDoS slow-policy allowance.
+        const originMaxMs = Math.max(
+          0,
+          ...getProxyRouteOrigins(route).map((origin) => origin.requestTimeoutMs),
+        );
+        const routing = getProxyRouteRoutingSettings(route);
+        const failoverMs = routing.failoverEnabled ? routing.failoverTimeoutMs : 0;
+        const ddosMs = route.ddosProtection?.enabled
+          ? (route.ddosProtection.slowRequestTimeoutMs ?? 30_000)
+          : 0;
+        return Math.max(originMaxMs, failoverMs, ddosMs) + proxyHeadersTimeoutMs;
+      }),
     );
     for (const listener of [server, ...(tlsServer ? [tlsServer] : [])]) {
       listener.headersTimeout = proxyHeadersTimeoutMs;

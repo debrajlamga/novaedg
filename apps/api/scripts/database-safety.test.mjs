@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import test from "node:test";
 import {
@@ -203,6 +206,44 @@ test("rejects production identities and requires explicit development authorizat
     }).databaseName,
     "novaedge_prod",
   );
+});
+
+test("production database target accepts file-backed URLs and removes file paths from Prisma env", () => {
+  const directory = mkdtempSync(join(tmpdir(), "novaedge-db-safety-"));
+  const connectionFile = join(directory, "database-url");
+  const connectionString = "postgresql://prod:secret@db.example.invalid:5432/novaedge_prod";
+  const environment = {
+    NODE_ENV: "production",
+    DEPLOYMENT_ENVIRONMENT: "production",
+    PRODUCTION_DATABASE_URL_FILE: connectionFile,
+    PRODUCTION_DATABASE_NAME: "novaedge_prod",
+    PRODUCTION_DATABASE_HOST: "db.example.invalid",
+    PRODUCTION_DATABASE_PORT: "5432",
+    PRODUCTION_DATABASE_SYSTEM_IDENTIFIER: "7709914972096323974",
+    PRODUCTION_DATABASE_ENVIRONMENT: "production",
+    PRODUCTION_MIGRATIONS_AUTHORIZED: "true",
+    DATABASE_URL_FILE: connectionFile,
+  };
+  try {
+    writeFileSync(connectionFile, `${connectionString}\n`, { mode: 0o600 });
+    chmodSync(connectionFile, 0o600);
+    const target = getDatabaseTargetForMode("production", environment);
+    assert.equal(target.connectionString, connectionString);
+
+    const childEnvironment = buildPrismaChildEnvironment(environment, target, "deploy");
+    assert.equal(childEnvironment.DATABASE_URL, connectionString);
+    assert.equal(childEnvironment.DATABASE_URL_FILE, undefined);
+    assert.equal(childEnvironment.PRODUCTION_DATABASE_URL_FILE, undefined);
+    assert.throws(
+      () => getDatabaseTargetForMode("production", {
+        ...environment,
+        PRODUCTION_DATABASE_URL: connectionString,
+      }),
+      /Configure only one of PRODUCTION_DATABASE_URL and PRODUCTION_DATABASE_URL_FILE/,
+    );
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
 
 test("shadow migrations require a distinct disposable target for the same run", () => {

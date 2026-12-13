@@ -8,7 +8,8 @@ export const metadata = pageMetadata("/changelog", {
 
 const entries = [
   { date: "27 NOV 2026", milestone: "M1 · IN PROGRESS", title: "Public website foundation", body: "Added the initial Next.js public-site workspace, original brand direction, shared navigation components and product/solution route content. Quality checks and browser review are in progress. No customer cloud products are live." },
-  { date: "27 NOV 2026", milestone: "M0 · FOUNDATION", title: "Application foundation", body: "Added the npm workspace, strict TypeScript API, process health endpoints, configuration validation, tests, container setup and CI configuration. Docker runtime and remote CI evidence remain outstanding." },
+  { date: "27 NOV 2026", milestone: "M0 · FOUNDATION", title: "Application foundation", body: "Added the npm workspace, strict TypeScript API, process health endpoints, configuration validation, tests and CI configuration. Remote CI evidence remains outstanding." },
+  { date: "13 DEC 2026", milestone: "NATIVE DEPLOYMENT", title: "Container tooling removed", body: "Deployment is now fully native: systemd services, system PostgreSQL and ClamAV, and a native Caddy binary. No container runtime is used anywhere in the project." },
 ] as const;
 
 export default function ChangelogPage() {

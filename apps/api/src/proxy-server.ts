@@ -1,7 +1,13 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { loadProxyConfiguration } from "./proxy-config.js";
+import {
+  loadProxyConfiguration,
+  normalizeOriginHostname,
+  ProxyConfigurationError,
+} from "./proxy-config.js";
+import { hashEdgeNodeToken, parseEdgeCredentialHeader } from "./edge-network.js";
 import { log } from "./logger.js";
 import { startProxyRuntime } from "./proxy-runtime.js";
 import { startProxyRuntimeSynchronization } from "./proxy-runtime-sync.js";
@@ -14,8 +20,14 @@ import {
 import {
   ProxyCacheStorage,
   proxyCacheStorageOptionsFromEnvironment,
+  type ProxyCacheStorageBackend,
 } from "./proxy-cache-store.js";
-import { decryptTlsSecretWithProvider } from "./m9-tls.js";
+import {
+  DistributedProxyCacheStorage,
+  distributedProxyCacheOptionsFromEnvironment,
+} from "./distributed-proxy-cache-store.js";
+import { startCacheNodeAgent } from "./cache-node-runtime.js";
+import { decryptTlsSecretWithProvider } from "./tls-crypto.js";
 import type { ProxyTlsCertificateMetadata } from "./proxy-config.js";
 import type {
   ProxyFirewallEventSink,
@@ -412,10 +424,131 @@ function createDatabaseTlsCertificateLoader(
   };
 }
 
+interface OriginShieldEndpointEnvironmentEntry {
+  readonly regionId: string;
+  readonly nodeId: string;
+  readonly hostname: string;
+  readonly port: number;
+  readonly protocol: "http" | "https";
+  readonly tlsVerification?: boolean;
+}
+
+/**
+ * Origin shield endpoints are operator deployment configuration, never
+ * tenant-supplied data. The sender identity reuses this node's EdgeNode
+ * credential: only sha256(token) (the stored tokenHash) is passed to the
+ * runtime as HMAC key material; the bearer token itself is never sent.
+ */
+export function originShieldRuntimeOptionsFromEnvironment(): {
+  readonly originShieldEndpoints?: readonly OriginShieldEndpointEnvironmentEntry[];
+  readonly originShieldSenderNodeId?: string;
+  readonly originShieldSenderTokenHash?: string;
+} {
+  const raw = process.env.ORIGIN_SHIELD_ENDPOINTS?.trim();
+  if (!raw) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw) as unknown;
+  } catch {
+    throw new Error("ORIGIN_SHIELD_ENDPOINTS must be valid JSON");
+  }
+  if (!Array.isArray(parsed) || parsed.length === 0 || parsed.length > 32) {
+    throw new Error("ORIGIN_SHIELD_ENDPOINTS must be an array of 1..32 endpoints");
+  }
+  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const endpoints: OriginShieldEndpointEnvironmentEntry[] = [];
+  const regionIds = new Set<string>();
+  for (const entry of parsed as Array<Record<string, unknown>>) {
+    if (!entry || typeof entry !== "object") {
+      throw new Error("ORIGIN_SHIELD_ENDPOINTS entries must be objects");
+    }
+    const { regionId, nodeId, hostname, port, protocol, tlsVerification } = entry;
+    if (
+      typeof regionId !== "string" || !uuidPattern.test(regionId) ||
+      typeof nodeId !== "string" || !uuidPattern.test(nodeId) ||
+      typeof hostname !== "string" ||
+      !Number.isInteger(port) || (port as number) < 1 || (port as number) > 65_535 ||
+      (protocol !== "http" && protocol !== "https") ||
+      (tlsVerification !== undefined && typeof tlsVerification !== "boolean")
+    ) {
+      throw new Error("ORIGIN_SHIELD_ENDPOINTS contains an invalid endpoint");
+    }
+    if (protocol === "https" && tlsVerification === false) {
+      throw new Error("Origin shield HTTPS endpoints require TLS verification");
+    }
+    if (protocol === "http") {
+      // Plaintext shield hops leak request signatures and cacheable
+      // response bodies to on-path attackers (response poisoning of the
+      // edge cache). They are only acceptable for loopback/private test
+      // topology under NODE_ENV=test — never in production.
+      const hostForCheck = hostname.toLowerCase();
+      const family = isIP(hostForCheck);
+      const loopbackOrPrivateTestHost =
+        hostForCheck === "localhost" ||
+        hostForCheck.endsWith(".localhost") ||
+        (family !== 0 &&
+          (hostForCheck.startsWith("127.") ||
+            hostForCheck.startsWith("10.") ||
+            hostForCheck.startsWith("192.168.") ||
+            /^172\.(1[6-9]|2[0-9]|3[01])\./u.test(hostForCheck) ||
+            hostForCheck === "::1" ||
+            hostForCheck.startsWith("fd") ||
+            hostForCheck.startsWith("fc")));
+      if (!(process.env.NODE_ENV === "test" && loopbackOrPrivateTestHost)) {
+        throw new Error(
+          "Origin shield endpoints require HTTPS outside explicit loopback test mode",
+        );
+      }
+    }
+    let normalizedHostname: string;
+    try {
+      normalizedHostname = normalizeOriginHostname(hostname);
+    } catch (error) {
+      if (error instanceof ProxyConfigurationError) {
+        throw new Error("ORIGIN_SHIELD_ENDPOINTS contains an invalid hostname");
+      }
+      throw error;
+    }
+    const regionKey = regionId.toLowerCase();
+    if (regionIds.has(regionKey)) {
+      throw new Error("ORIGIN_SHIELD_ENDPOINTS regionIds must be unique");
+    }
+    regionIds.add(regionKey);
+    endpoints.push({
+      regionId,
+      nodeId,
+      hostname: normalizedHostname,
+      port: port as number,
+      protocol,
+      ...(tlsVerification !== undefined ? { tlsVerification } : {}),
+    });
+  }
+  const senderNodeId = process.env.EDGE_NODE_ID?.trim();
+  const rawCredential = process.env.EDGE_NODE_CREDENTIAL?.trim();
+  // The env credential is the bare `edge_<nodeId>.<token>` value (the same
+  // form the cache-node agent wraps in a Bearer header); the parser expects
+  // a full Authorization header.
+  const credential = rawCredential
+    ? parseEdgeCredentialHeader(`Bearer ${rawCredential}`)
+    : null;
+  if (!senderNodeId || !credential || credential.nodeId !== senderNodeId) {
+    throw new Error(
+      "Origin shield endpoints require EDGE_NODE_ID and a matching EDGE_NODE_CREDENTIAL",
+    );
+  }
+  return {
+    originShieldEndpoints: endpoints,
+    originShieldSenderNodeId: senderNodeId,
+    originShieldSenderTokenHash: hashEdgeNodeToken(credential.token),
+  };
+}
+
 async function runProxyProcess(): Promise<void> {
   let runtime: Awaited<ReturnType<typeof startProxyRuntime>>;
   let analytics: ProxyAnalyticsWriter | undefined;
   let prisma: ReturnType<typeof createPrismaClient> | undefined;
+  let cacheNodeAgent: ReturnType<typeof startCacheNodeAgent> | undefined;
+  let cacheStorage: ProxyCacheStorageBackend | undefined;
   try {
     const appConfig = readConfig(process.env);
     const configuration = await loadProxyConfiguration();
@@ -436,10 +569,37 @@ async function runProxyProcess(): Promise<void> {
         error: (message, fields) => log("error", message, fields),
       },
     );
-    const cacheOptions = proxyCacheStorageOptionsFromEnvironment(process.env);
-    const cacheStorage = cacheOptions
-      ? new ProxyCacheStorage(cacheOptions)
-      : undefined;
+    const cacheBackend = process.env.PROXY_CACHE_BACKEND?.trim() ?? "filesystem";
+    if (cacheBackend !== "filesystem" && cacheBackend !== "shared") {
+      throw new Error("Proxy cache backend must be filesystem or shared");
+    }
+    if (cacheBackend === "shared") {
+      const sharedOptions = distributedProxyCacheOptionsFromEnvironment(
+        process.env,
+        prisma,
+        process.env.EDGE_REGION_ID?.trim(),
+      );
+      if (!sharedOptions) throw new Error("Shared cache configuration is unavailable");
+      cacheStorage = new DistributedProxyCacheStorage(sharedOptions);
+    } else {
+      const cacheOptions = proxyCacheStorageOptionsFromEnvironment(process.env);
+      cacheStorage = cacheOptions
+        ? new ProxyCacheStorage(cacheOptions)
+        : undefined;
+    }
+    const nodeEnvironment = {
+      apiBaseUrl: process.env.EDGE_CONTROL_PLANE_URL?.trim(),
+      organizationId: process.env.EDGE_ORGANIZATION_ID?.trim(),
+      nodeId: process.env.EDGE_NODE_ID?.trim(),
+      credential: process.env.EDGE_NODE_CREDENTIAL?.trim(),
+    };
+    const configuredNodeValues = Object.values(nodeEnvironment).filter(Boolean).length;
+    if (configuredNodeValues !== 0 && configuredNodeValues !== 4) {
+      throw new Error("Edge cache-node identity settings must be configured together");
+    }
+    if (configuredNodeValues === 4 && !cacheStorage) {
+      throw new Error("Edge cache-node runtime requires configured cache storage");
+    }
     const tlsPortRaw = process.env.PROXY_TLS_PORT?.trim();
     const tlsPort = tlsPortRaw ? Number(tlsPortRaw) : null;
     const tlsListen =
@@ -450,6 +610,7 @@ async function runProxyProcess(): Promise<void> {
         }
         : undefined;
     runtime = await startProxyRuntime(configuration, {
+      ...originShieldRuntimeOptionsFromEnvironment(),
       ...(cacheStorage ? { cacheStorage } : {}),
       analytics,
       wafEvents: createPrismaWafEventSink(prisma),
@@ -476,6 +637,11 @@ async function runProxyProcess(): Promise<void> {
       ),
     });
   } catch (error) {
+    await Promise.resolve(cacheStorage?.close?.()).catch((closeError: unknown) => {
+      log("error", "Proxy cache storage shutdown after startup failure failed", {
+        errorType: closeError instanceof Error ? closeError.name : "UnknownError",
+      });
+    });
     await analytics?.close().catch((closeError: unknown) => {
       log("error", "Proxy analytics shutdown after startup failure failed", {
         errorType: closeError instanceof Error
@@ -503,7 +669,13 @@ async function runProxyProcess(): Promise<void> {
     if (shuttingDown) return;
     shuttingDown = true;
     void Promise.resolve(synchronization?.stop())
+      .then(() => cacheNodeAgent?.stop().catch((error: unknown) => {
+        log("error", "Cache-node agent shutdown failed", {
+          errorType: error instanceof Error ? error.name : "UnknownError",
+        });
+      }))
       .then(() => runtime.close())
+      .then(() => Promise.resolve(cacheStorage?.close?.()))
       .then(() => analytics?.close())
       .then(() => prisma?.$disconnect())
       .then(
@@ -516,6 +688,32 @@ async function runProxyProcess(): Promise<void> {
       },
       );
   };
+  if (
+    process.env.EDGE_CONTROL_PLANE_URL?.trim() &&
+    process.env.EDGE_ORGANIZATION_ID?.trim() &&
+    process.env.EDGE_NODE_ID?.trim() &&
+    process.env.EDGE_NODE_CREDENTIAL?.trim()
+  ) {
+    if (!cacheStorage) {
+      shutdown();
+      log("error", "Edge cache-node runtime cannot start without cache storage", {});
+      return;
+    }
+    cacheNodeAgent = startCacheNodeAgent({
+      apiBaseUrl: process.env.EDGE_CONTROL_PLANE_URL.trim(),
+      organizationId: process.env.EDGE_ORGANIZATION_ID.trim(),
+      nodeId: process.env.EDGE_NODE_ID.trim(),
+      credential: process.env.EDGE_NODE_CREDENTIAL.trim(),
+      purgeCache: runtime.purgeCache,
+    });
+    void cacheNodeAgent.completion.catch((error: unknown) => {
+      log("error", "Cache-node agent stopped after a control-plane failure", {
+        errorType: error instanceof Error ? error.name : "UnknownError",
+      });
+      process.exitCode = 1;
+      shutdown();
+    });
+  }
   process.once("SIGINT", shutdown);
   process.once("SIGTERM", shutdown);
 }

@@ -26,6 +26,50 @@ test("queue payload validation is type-specific and rejects extra fields", () =>
   assert.throws(() => parseQueueJobPayload("TLS_RENEWAL_DISPATCH", {
     verificationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
   }));
+  assert.deepEqual(
+    parseQueueJobPayload("NATIVE_STORAGE_REPLICATION", {
+      version: 1,
+      requestId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      sourceNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      targetNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      organizationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      applicationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      objectId: "a".repeat(64),
+      operation: "DELETE",
+      generation: 2,
+      fencingToken: 3,
+      bodySha256: "b".repeat(64),
+      bodyLength: 0,
+    }),
+    {
+      version: 1,
+      requestId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      sourceNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      targetNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      organizationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      applicationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+      objectId: "a".repeat(64),
+      operation: "DELETE",
+      generation: 2,
+      fencingToken: 3,
+      bodySha256: "b".repeat(64),
+      bodyLength: 0,
+    },
+  );
+  assert.throws(() => parseQueueJobPayload("NATIVE_STORAGE_REPLICATION", {
+    version: 1,
+    requestId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+    sourceNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+    targetNodeId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+    organizationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+    applicationId: "2f43ab48-2633-42f3-a960-3ab76cc45ec0",
+    objectId: "../../outside",
+    operation: "PUT",
+    generation: 2,
+    fencingToken: 3,
+    bodySha256: "b".repeat(64),
+    bodyLength: 0,
+  }));
 });
 
 test("queue retry delay uses bounded exponential backoff and jitter", () => {

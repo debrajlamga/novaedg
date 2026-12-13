@@ -26,6 +26,11 @@ const purgeBodySchema = z.discriminatedUnion("scope", [
     url: z.string().trim().min(1).max(4_096),
   }).strict(),
   z.object({
+    scope: z.literal("PREFIX"),
+    hostname: z.string().trim().min(1).max(253),
+    pathPrefix: z.string().trim().min(1).max(2_048),
+  }).strict(),
+  z.object({
     scope: z.literal("HOSTNAME"),
     hostname: z.string().trim().min(1).max(253),
   }).strict(),
@@ -179,6 +184,10 @@ export async function registerProxyCacheRoutes(
           enabled: application.cacheEnabled,
           defaultTtlSeconds: application.cacheDefaultTtlSeconds,
           maxTtlSeconds: application.cacheMaxTtlSeconds,
+          browserTtlSeconds: application.cacheBrowserTtlSeconds,
+          queryStringMode: application.cacheQueryStringMode === "IGNORE_ALL"
+            ? "IGNORE_ALL"
+            : "INCLUDE_SORTED",
           bypassPathPrefixes: application.cacheBypassPathPrefixes,
           bypassQueryKeys: application.cacheBypassQueryKeys,
         },
@@ -251,6 +260,20 @@ export async function registerProxyCacheRoutes(
           const parsed = parsePurgeUrl(request.body.url);
           hostname = parsed.hostname;
           requestTarget = normalizeCacheRequestTarget(parsed.requestTarget);
+        } else if (request.body.scope === "PREFIX") {
+          hostname = normalizeProxyHostname(request.body.hostname);
+          const prefix = request.body.pathPrefix;
+          if (
+            !prefix.startsWith("/") ||
+            prefix.startsWith("//") ||
+            prefix.includes("?") ||
+            prefix.includes("#") ||
+            prefix.includes("\\") ||
+            /[\u0000-\u0020\u007f]/.test(prefix)
+          ) {
+            throw new ProxyConfigurationError("Purge path prefix is invalid");
+          }
+          requestTarget = normalizeCacheRequestTarget(prefix);
         } else if (request.body.scope === "HOSTNAME") {
           hostname = normalizeProxyHostname(request.body.hostname);
         }

@@ -98,6 +98,18 @@ export interface AuthoritativeQueryResult {
   readonly authorityCount: number;
   readonly zoneMatched: boolean;
   readonly durationMs: number;
+  readonly zoneName: string | null;
+  readonly organizationId: string | null;
+}
+
+export interface DnsTelemetrySink {
+  record(event: {
+    readonly organizationId: string;
+    readonly zoneName: string;
+    readonly queryType: string;
+    readonly rcode: string;
+    readonly timestampMs: number;
+  }): void;
 }
 
 export interface AuthoritativeServiceStatus {
@@ -631,8 +643,16 @@ export class AuthoritativeZoneManager {
     readonly authorities: readonly Answer[];
     readonly rcode: "NOERROR" | "NXDOMAIN" | "REFUSED" | "SERVFAIL";
     readonly zoneMatched: boolean;
+    readonly zoneName: string | null;
+    readonly organizationId: string | null;
   } {
     const normalized = normalizeName(name);
+    const blockedZone = [...this.zones.values()]
+      .filter((candidate) =>
+        normalized === candidate.domain ||
+        normalized.endsWith(`.${candidate.domain}`),
+      )
+      .sort((left, right) => right.domain.length - left.domain.length)[0] ?? null;
     if ([...this.blockedZones].some((domain) =>
       normalized === domain || normalized.endsWith(`.${domain}`),
     )) {
@@ -641,6 +661,8 @@ export class AuthoritativeZoneManager {
         authorities: [],
         rcode: "SERVFAIL",
         zoneMatched: true,
+        zoneName: blockedZone?.domain ?? null,
+        organizationId: blockedZone?.organizationId ?? null,
       };
     }
     const zone = [...this.zones.values()]
@@ -655,6 +677,8 @@ export class AuthoritativeZoneManager {
         authorities: [],
         rcode: "REFUSED",
         zoneMatched: false,
+        zoneName: null,
+        organizationId: null,
       };
     }
     if (
@@ -670,6 +694,8 @@ export class AuthoritativeZoneManager {
         authorities: [],
         rcode: "SERVFAIL",
         zoneMatched: true,
+        zoneName: zone.domain,
+        organizationId: zone.organizationId,
       };
     }
 
@@ -785,6 +811,8 @@ export class AuthoritativeZoneManager {
             authorities: [],
             rcode: "SERVFAIL",
             zoneMatched: true,
+            zoneName: zone.domain,
+            organizationId: zone.organizationId,
           };
         }
       }
@@ -795,6 +823,8 @@ export class AuthoritativeZoneManager {
           : authorities,
         rcode: ownerExists ? "NOERROR" : "NXDOMAIN",
         zoneMatched: true,
+        zoneName: zone.domain,
+        organizationId: zone.organizationId,
       };
     }
     if (
@@ -808,6 +838,8 @@ export class AuthoritativeZoneManager {
         authorities: [],
         rcode: "SERVFAIL",
         zoneMatched: true,
+        zoneName: zone.domain,
+        organizationId: zone.organizationId,
       };
     }
     return {
@@ -818,6 +850,8 @@ export class AuthoritativeZoneManager {
       authorities: [],
       rcode: "NOERROR",
       zoneMatched: true,
+      zoneName: zone.domain,
+      organizationId: zone.organizationId,
     };
   }
 
@@ -1046,6 +1080,7 @@ export class AuthoritativeDnsServer {
   private udpPort: number | null = null;
   private tcpPort: number | null = null;
   private readonly rateBuckets = new Map<string, { readonly resetAt: number; count: number }>();
+  private telemetrySink: DnsTelemetrySink | null = null;
 
   constructor(
     private readonly manager: AuthoritativeZoneManager,
@@ -1054,6 +1089,10 @@ export class AuthoritativeDnsServer {
     private readonly configuredUdpPort = 15353,
     private readonly configuredTcpPort = 15353,
   ) {}
+
+  setTelemetrySink(sink: DnsTelemetrySink | null): void {
+    this.telemetrySink = sink;
+  }
 
   getStatus(): AuthoritativeServiceStatus {
     return {
@@ -1178,6 +1217,19 @@ export class AuthoritativeDnsServer {
       question.type,
       dnssecOk,
     );
+    if (this.telemetrySink && result.zoneName && result.organizationId) {
+      try {
+        this.telemetrySink.record({
+          organizationId: result.organizationId,
+          zoneName: result.zoneName,
+          queryType: String(question.type),
+          rcode: result.rcode,
+          timestampMs: Date.now(),
+        });
+      } catch {
+        // Telemetry must never affect DNS serving.
+      }
+    }
     const rcode = result.rcode === "NXDOMAIN"
       ? 3
       : result.rcode === "REFUSED"

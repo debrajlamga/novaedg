@@ -13,7 +13,7 @@ import {
   type ProxyConfiguration,
   type ProxyTlsCertificateMetadata,
 } from "./proxy-config.js";
-import { dispatchTlsLifecycleNotification } from "./m9-notifications.js";
+import { dispatchTlsLifecycleNotification } from "./tls-notifications.js";
 import {
   parseProxyCachePurgeAcknowledgementBatch,
   createProxyRuntimeManifest,
@@ -903,6 +903,20 @@ async function runSweep(
           scope: "URL",
           hostname: request.hostname,
           requestTarget: request.requestTarget,
+        };
+      }
+      if (
+        request.scope === "PREFIX" &&
+        request.hostname !== null &&
+        request.requestTarget !== null
+      ) {
+        return {
+          id: request.id,
+          organizationId: request.organizationId,
+          applicationId: request.proxyApplicationId,
+          scope: "PREFIX",
+          hostname: request.hostname,
+          pathPrefix: request.requestTarget,
         };
       }
       if (

@@ -1,6 +1,8 @@
 import { randomBytes } from "node:crypto";
 import { Resolver } from "node:dns/promises";
 import { isIP } from "node:net";
+import dgram from "node:dgram";
+import dnsPacket from "dns-packet";
 import http from "node:http";
 import https from "node:https";
 import ipaddr from "ipaddr.js";
@@ -133,6 +135,78 @@ export async function resolvePublicDomainAddresses(
   return addresses;
 }
 
+async function queryDnsChallengeOnPort(
+  resolverAddress: string,
+  resolverPort: number,
+  challengeName: string,
+  method: Extract<DomainVerificationMethod, "TXT" | "CNAME">,
+  tokenHash: string,
+  domain: string,
+  timeoutMs: number,
+): Promise<boolean> {
+  return new Promise((resolve) => {
+    const socket = dgram.createSocket("udp4");
+    let settled = false;
+    const finish = (matched: boolean) => {
+      if (settled) return;
+      settled = true;
+      socket.close();
+      resolve(matched);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.once("error", () => {
+      clearTimeout(timer);
+      finish(false);
+    });
+    socket.once("message", (message) => {
+      clearTimeout(timer);
+      try {
+        const packet = dnsPacket.decode(message);
+        for (const answer of packet.answers ?? []) {
+          if (answer.type === "TXT" && method === "TXT") {
+            const values = Array.isArray(answer.data)
+              ? answer.data
+              : [answer.data];
+            if (values.some((value) => {
+              const text = Array.isArray(value)
+                ? value.map((part) => String(part)).join("")
+                : String(value);
+              return safeDigestEquals(tokenHash, digestToken(text));
+            })) {
+              finish(true);
+              return;
+            }
+          }
+          if (answer.type === "CNAME" && method === "CNAME") {
+            const target = typeof answer.data === "string"
+              ? answer.data
+              : String(answer.data);
+            try {
+              if (normalizeManagedDomain(target) === cnameChallengeTarget(domain, tokenHash)) {
+                finish(true);
+                return;
+              }
+            } catch {
+              finish(false);
+              return;
+            }
+          }
+        }
+        finish(false);
+      } catch {
+        finish(false);
+      }
+    });
+    const query = dnsPacket.encode({
+      type: "query",
+      id: Math.floor(Math.random() * 65536),
+      flags: 0,
+      questions: [{ type: method, name: challengeName }],
+    });
+    socket.send(query, resolverPort, resolverAddress);
+  });
+}
+
 export async function verifyDnsChallenge(
   method: Extract<DomainVerificationMethod, "TXT" | "CNAME">,
   domain: string,
@@ -140,11 +214,25 @@ export async function verifyDnsChallenge(
   resolvers: readonly string[],
   timeoutMs: number,
   factory: ResolverFactory = createResolver,
+  resolverPort = 53,
 ): Promise<boolean> {
   const challengeName = `_novaedge-verification.${domain}`;
   const uniqueResolvers = [...new Set(resolvers)];
   let matchedResolvers = 0;
   for (const resolverAddress of uniqueResolvers) {
+    if (resolverPort !== 53) {
+      const matched = await queryDnsChallengeOnPort(
+        resolverAddress,
+        resolverPort,
+        challengeName,
+        method,
+        tokenHash,
+        domain,
+        timeoutMs,
+      );
+      if (matched) matchedResolvers += 1;
+      continue;
+    }
     const resolver = factory();
     resolver.setServers([resolverAddress]);
     try {

@@ -9,11 +9,11 @@ function manifest() {
     releaseId: "m20-test-1",
     sourceCommit: "b".repeat(40),
     createdAt: "2026-12-07T12:00:00.000Z",
-    images: {
-      api: `registry.example/novaedge/api@sha256:${digest}`,
-      web: `registry.example/novaedge/web@sha256:${digest}`,
-      worker: `registry.example/novaedge/worker@sha256:${digest}`,
-      edgeProxy: `registry.example/novaedge/caddy@sha256:${digest}`,
+    artifacts: {
+      api: `/opt/novaedge/apps/api/dist/server.js@sha256:${digest}`,
+      web: `/opt/novaedge/apps/web/.next/standalone/server.js@sha256:${digest}`,
+      worker: `/opt/novaedge/apps/api/dist/worker.js@sha256:${digest}`,
+      edgeProxy: `/opt/novaedge/apps/api/dist/proxy-server.js@sha256:${digest}`,
     },
     database: {
       minimumSchemaMigration: "20261207100000_m20_expand",
@@ -36,16 +36,16 @@ function manifest() {
   };
 }
 
-test("release manifest accepts immutable images and manual compatibility gates", () => {
+test("release manifest accepts pinned native artifacts and manual compatibility gates", () => {
   assert.equal(validateReleaseManifest(manifest()).releaseId, "m20-test-1");
 });
 
-test("release manifest rejects mutable image tags", () => {
+test("release manifest rejects unpinned artifact paths", () => {
   const value = manifest();
-  value.images.api = "registry.example/novaedge/api:latest";
+  value.artifacts.api = "/opt/novaedge/apps/api/dist/server.js";
   assert.throws(
     () => validateReleaseManifest(value),
-    /images\.api must be pinned by sha256 digest/,
+    /artifacts\.api must be an absolute native artifact path pinned by sha256 digest/,
   );
 });
 

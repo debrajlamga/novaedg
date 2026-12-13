@@ -10,6 +10,7 @@ import {
   verifyHttpChallenge,
 } from "./domain-verification.js";
 import {
+  backgroundQueueJobTypes,
   calculateQueueRetryDelay,
   claimNextPersistentJob,
   cleanPersistentJobHistory,
@@ -36,6 +37,44 @@ import {
   type QueueWorkerCredentials,
 } from "./queue-worker-auth.js";
 import { withQueueDatabaseRetry } from "./queue-worker-retry.js";
+import {
+  captureStorageSnapshots,
+  runAnalyticsRollup,
+} from "./analytics-rollup.js";
+import {
+  syncBillingMetersForOrganization,
+  syncStorageConsumptionMeter,
+} from "./billing-meter-sync.js";
+import { reconcileOrganizationUsage } from "./billing-reconciliation.js";
+import {
+  defaultSignalContext,
+  evaluateAlertRule,
+  retryAlertNotification,
+  runAlertEvaluation,
+} from "./alerting.js";
+import {
+  collectHostMetrics,
+  defaultHostCollectorContext,
+  rollupHostMetricSamples,
+} from "./host-metrics.js";
+import {
+  collectStorageHealth,
+  pruneIntegrityFindings,
+  runIntegrityScanBatch,
+  startIntegrityScan,
+} from "./storage-health.js";
+import {
+  executeReplicationTask,
+  refreshStorageNodeHealth,
+  runDueReplicationTasks,
+} from "./storage-replication.js";
+import {
+  auditNodeReplicas,
+  executeRecoveryTask,
+  refreshNodeCapacity,
+  runDueRecoveryTasks,
+} from "./storage-reliability.js";
+import { SYSTEM_MAIL_ORGANIZATION_ID } from "./email-content.js";
 
 type WorkerOptions = {
   readonly credentials: QueueWorkerCredentials;
@@ -678,6 +717,393 @@ export async function executeQueueJob(
         plaintext.fill(0);
       }
     }
+    case "NATIVE_STORAGE_REPLICATION":
+      throw new QueueExecutionError("storage_node_worker_required", false);
+    case "ANALYTICS_ROLLUP": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("granularity" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const result = await runAnalyticsRollup(
+        server.prisma,
+        job.organizationId,
+        payload.granularity,
+      );
+      let snapshotsCaptured = 0;
+      if (payload.granularity === "HOUR") {
+        const capturedAt = new Date();
+        capturedAt.setUTCMinutes(0, 0, 0);
+        snapshotsCaptured = await captureStorageSnapshots(
+          server.prisma,
+          job.organizationId,
+          capturedAt,
+        );
+      }
+      return { ...result, snapshotsCaptured };
+    }
+    case "BILLING_METER_SYNC": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("granularity" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const result = await syncBillingMetersForOrganization(
+        server.prisma,
+        job.organizationId,
+        { granularity: payload.granularity, trigger: "job" },
+      );
+      const capturedAt = new Date();
+      capturedAt.setUTCMinutes(0, 0, 0);
+      const storage = await syncStorageConsumptionMeter(
+        server.prisma,
+        job.organizationId,
+        capturedAt,
+      );
+      return { ...result, storageConsumptionCreated: storage.created };
+    }
+    case "BILLING_RECONCILIATION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("granularity" in payload) || !("repair" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const result = await reconcileOrganizationUsage(
+        server.prisma,
+        job.organizationId,
+        {
+          granularity: payload.granularity,
+          repair: payload.repair,
+          trigger: "job",
+        },
+      );
+      const { details, ...summary } = result;
+      void details;
+      return summary;
+    }
+    case "ALERT_EVALUATION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("scope" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const context = defaultSignalContext(server);
+      if (payload.scope === "ORGANIZATION") {
+        const rules = await server.prisma.alertRule.findMany({
+          where: { organizationId: job.organizationId, scope: "ORGANIZATION", enabled: true },
+          select: { id: true },
+          take: 200,
+        });
+        let fired = 0;
+        for (const rule of rules) {
+          const result = await evaluateAlertRule(server, rule.id, context);
+          if (result.incidentStatus === "FIRING") fired += 1;
+        }
+        return { rulesEvaluated: rules.length, firing: fired };
+      }
+      return runAlertEvaluation(server, context);
+    }
+    case "ALERT_NOTIFICATION_DELIVERY": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("notificationId" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      return retryAlertNotification(server, payload.notificationId);
+    }
+    case "HOST_METRICS_COLLECTION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("trigger" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const result = await collectHostMetrics(server.prisma, hostContextFor(server), {
+        trigger: payload.trigger,
+      });
+      return {
+        runId: result.runId,
+        status: result.status,
+        samplesWritten: result.samplesWritten,
+        failures: result.failures,
+      };
+    }
+    case "STORAGE_HEALTH_COLLECTION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("trigger" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const result = await collectStorageHealth(storageHealthContextFor(server), {
+        trigger: payload.trigger,
+      });
+      return { ...result };
+    }
+    case "STORAGE_INTEGRITY_SCAN": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("batchSize" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      // L5-07 global scan semaphore: at most 2 scans run concurrently
+      // across all workers; excess jobs retry later instead of
+      // multiplying disk I/O.
+      if (payload.scanId) {
+        const runningOthers = await server.prisma.storageIntegrityScan.count({
+          where: { status: "RUNNING", id: { not: payload.scanId } },
+        });
+        if (runningOthers >= 2) {
+          throw new QueueExecutionError("scan_concurrency_limit", true);
+        }
+      }
+      const context = storageHealthContextFor(server);
+      const scanId = payload.scanId ?? (await startIntegrityScan(server.prisma, { trigger: "job", batchSize: payload.batchSize }));
+      const result = await runIntegrityScanBatch(context, scanId, { maxBatches: payload.maxBatches });
+      if (!result.completed) {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+          jobType: "STORAGE_INTEGRITY_SCAN",
+          payload: { scanId, batchSize: payload.batchSize, maxBatches: payload.maxBatches },
+          idempotencyKey: `storage-scan:${scanId}:${result.scannedCount}`,
+        }).catch(() => undefined);
+      }
+      return { ...result };
+    }
+    case "STORAGE_REPLICATION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("limit" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      if (!server.customerStorage) {
+        throw new QueueExecutionError("storage_not_configured", false);
+      }
+      const config = replicationConfigFor(server);
+      if (!config) {
+        throw new QueueExecutionError("replication_not_configured", false);
+      }
+      const taskId = "taskId" in payload ? payload.taskId : undefined;
+      if (taskId) {
+        return executeReplicationTask(server.prisma, server.customerStorage, config, taskId);
+      }
+      return runDueReplicationTasks(server.prisma, server.customerStorage, config, {
+        limit: payload.limit,
+      });
+    }
+    case "STORAGE_NODE_HEALTH": {
+      const config = replicationConfigFor(server);
+      if (!config) {
+        throw new QueueExecutionError("replication_not_configured", false);
+      }
+      const health = await refreshStorageNodeHealth(server.prisma, config);
+      // L7-07: refresh measured capacity for healthy nodes during the
+      // same sweep so placement decisions never rely on stale data.
+      // Capacity is fetched from each node's real /v1/metrics; nodes
+      // without a probe tenant scope are skipped (stay null).
+      const healthyNodes = await server.prisma.storageNode.findMany({
+        where: { enabled: true, status: "HEALTHY" },
+        select: { id: true, endpoint: true, credentialRef: true },
+        take: 100,
+      });
+      let capacityRefreshed = 0;
+      for (const node of healthyNodes) {
+        const task = await server.prisma.storageReplicationTask.findFirst({
+          where: { targetNodeId: node.id },
+          orderBy: { createdAt: "asc" },
+          select: { organizationId: true, bucketId: true },
+        });
+        if (!task) continue;
+        const capacity = await refreshNodeCapacity(
+          server.prisma,
+          config,
+          node,
+          task.organizationId,
+          task.bucketId,
+        );
+        if (capacity.capacityBytes !== null) capacityRefreshed += 1;
+      }
+      return { ...health, capacityRefreshed };
+    }
+    case "STORAGE_RECOVERY": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("limit" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      if (!server.customerStorage) {
+        throw new QueueExecutionError("storage_not_configured", false);
+      }
+      const config = replicationConfigFor(server);
+      if (!config) {
+        throw new QueueExecutionError("replication_not_configured", false);
+      }
+      const taskId = "taskId" in payload ? payload.taskId : undefined;
+      if (taskId) {
+        return executeRecoveryTask(server.prisma, server.customerStorage, config, taskId);
+      }
+      return runDueRecoveryTasks(server.prisma, server.customerStorage, config, {
+        limit: payload.limit,
+      });
+    }
+    case "STORAGE_REBALANCE": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("limit" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const config = replicationConfigFor(server);
+      if (!config) {
+        throw new QueueExecutionError("replication_not_configured", false);
+      }
+      // Bounded replica audit per healthy node; findings enqueue RESYNC
+      // recovery tasks (executed by STORAGE_RECOVERY). No deletions.
+      const nodes = await server.prisma.storageNode.findMany({
+        where: { enabled: true, status: "HEALTHY" },
+        select: { id: true },
+        take: 10,
+      });
+      const audits = [];
+      for (const node of nodes) {
+        audits.push(await auditNodeReplicas(server.prisma, config, node.id, { limit: payload.limit }));
+      }
+      return { nodesAudited: audits.length, audits };
+    }
+  }
+}
+
+function replicationConfigFor(server: FastifyInstance) {
+  const sourceNodeId = server.appConfig.storageReplicationSourceNodeId;
+  if (!sourceNodeId) return null;
+  const credentials = server.appConfig.storageReplicationCredentials;
+  return {
+    sourceNodeId,
+    requestTimeoutMs: server.appConfig.storageReplicationTimeoutMs,
+    resolveCredential: (credentialRef: string | null): string | null => {
+      if (!credentialRef) return null;
+      return credentials[credentialRef] ?? null;
+    },
+  };
+}
+
+function storageHealthContextFor(server: FastifyInstance) {
+  return {
+    prisma: server.prisma,
+    storage: server.customerStorage,
+    storageDirectory: server.appConfig.storageDirectory,
+    storageMaximumBytes: server.appConfig.storageMaximumBytes,
+  };
+}
+
+function hostContextFor(server: FastifyInstance) {
+  return defaultHostCollectorContext({
+    storageDirectory: server.appConfig.storageDirectory,
+    processLabel: "worker",
+    instanceId: server.appConfig.instanceId,
+  });
+}
+
+async function scheduleDueHostMetricsCollection(
+  server: FastifyInstance,
+  credentials: QueueWorkerCredentials,
+): Promise<void> {
+  const now = new Date();
+  const minuteBucket = new Date(now);
+  minuteBucket.setUTCSeconds(0, 0);
+  try {
+    await enqueuePersistentJob(server.prisma, {
+      organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+      jobType: "HOST_METRICS_COLLECTION",
+      payload: { trigger: "sweep" },
+      idempotencyKey: `host-metrics:${minuteBucket.toISOString()}`,
+      workerCredentials: credentials,
+    });
+  } catch (error) {
+    if (!(error instanceof QueueCapacityError)) throw error;
+    server.log.warn("Host metrics collection was held because the queue is at capacity");
+  }
+  // Daily retention: hourly rollup compaction (L4-08) replaces the
+  // old flat 30-day prune; raw samples now live 7d, hourly rows 90d.
+  if (minuteBucket.getUTCHours() === 3 && minuteBucket.getUTCMinutes() === 0) {
+    await rollupHostMetricSamples(server.prisma, now).catch(() => undefined);
+  }
+  // Storage health snapshot every 5 minutes; integrity scan daily at 04:00.
+  if (minuteBucket.getUTCMinutes() % 5 === 0) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        jobType: "STORAGE_HEALTH_COLLECTION",
+        payload: { trigger: "sweep" },
+        idempotencyKey: `storage-health:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn("Storage health collection was held because the queue is at capacity");
+    }
+  }
+  if (
+    minuteBucket.getUTCHours() === server.appConfig.storageIntegrityScanHourUtc &&
+    minuteBucket.getUTCMinutes() === 0
+  ) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        jobType: "STORAGE_INTEGRITY_SCAN",
+        payload: { batchSize: 100, maxBatches: 10 },
+        idempotencyKey: `storage-scan:daily:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn("Storage integrity scan was held because the queue is at capacity");
+    }
+    // L5-08: prune findings of scans completed >90d ago (bounded).
+    await pruneIntegrityFindings(server.prisma, 90, now).catch(() => undefined);
+  }
+  // Replication execution + node health (only when nodes are registered).
+  const hasNodes = await server.prisma.storageNode.count({ where: { enabled: true } });
+  if (hasNodes > 0) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        jobType: "STORAGE_REPLICATION",
+        payload: { limit: 20 },
+        idempotencyKey: `storage-replication:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn("Storage replication was held because the queue is at capacity");
+    }
+    if (minuteBucket.getUTCMinutes() % server.appConfig.storageNodeHealthIntervalMinutes === 0) {
+      try {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+          jobType: "STORAGE_NODE_HEALTH",
+          payload: { trigger: "sweep" },
+          idempotencyKey: `storage-node-health:${minuteBucket.toISOString()}`,
+          workerCredentials: credentials,
+        });
+      } catch (error) {
+        if (!(error instanceof QueueCapacityError)) throw error;
+        server.log.warn("Storage node health was held because the queue is at capacity");
+      }
+    }
+    // Step 7: recovery execution every minute; replica audit hourly.
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        jobType: "STORAGE_RECOVERY",
+        payload: { limit: 20 },
+        idempotencyKey: `storage-recovery:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn("Storage recovery was held because the queue is at capacity");
+    }
+    if (minuteBucket.getUTCMinutes() === 0) {
+      try {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+          jobType: "STORAGE_REBALANCE",
+          payload: { limit: 100 },
+          idempotencyKey: `storage-rebalance:${minuteBucket.toISOString()}`,
+          workerCredentials: credentials,
+        });
+      } catch (error) {
+        if (!(error instanceof QueueCapacityError)) throw error;
+        server.log.warn("Storage rebalance audit was held because the queue is at capacity");
+      }
+    }
   }
 }
 
@@ -804,6 +1230,173 @@ async function scheduleDueDomainJobs(
   }
 }
 
+async function scheduleDueAnalyticsRollups(
+  server: FastifyInstance,
+  credentials: QueueWorkerCredentials,
+): Promise<void> {
+  const now = new Date();
+  const currentHour = new Date(now);
+  currentHour.setUTCMinutes(0, 0, 0);
+  // Organizations with minute data in a closed hour that has no rollup yet.
+  const due = await server.prisma.$queryRaw<Array<{ organizationId: string }>>`
+    SELECT DISTINCT m."organizationId" AS "organizationId"
+    FROM "ProxyTrafficMinute" m
+    WHERE m."bucketAt" < ${currentHour}
+      AND NOT EXISTS (
+        SELECT 1 FROM "ProxyTrafficRollup" r
+        WHERE r."organizationId" = m."organizationId"
+          AND r."granularity" = 'HOUR'
+          AND r."periodStart" = date_trunc('hour', m."bucketAt")
+      )
+    LIMIT 100
+  `;
+  const capacityWarnings = new Set<string>();
+  for (const row of due) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: row.organizationId,
+        jobType: "ANALYTICS_ROLLUP",
+        payload: { granularity: "HOUR" },
+        idempotencyKey: `analytics-rollup:hour:${currentHour.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      if (!capacityWarnings.has(row.organizationId)) {
+        capacityWarnings.add(row.organizationId);
+        server.log.warn(
+          { organizationId: row.organizationId },
+          "Analytics rollup was held because the organization queue is at capacity",
+        );
+      }
+    }
+  }
+}
+
+async function scheduleDueBillingMeterSyncs(
+  server: FastifyInstance,
+  credentials: QueueWorkerCredentials,
+): Promise<void> {
+  const now = new Date();
+  const currentHour = new Date(now);
+  currentHour.setUTCMinutes(0, 0, 0);
+  const previousHour = new Date(currentHour.getTime() - 3_600_000);
+  // Organizations with closed-hour telemetry (any source) whose managed
+  // meter events for the previous hour are missing or stale. The sync
+  // itself is idempotent, so re-enqueueing is safe; the deterministic
+  // idempotency key bounds duplicates per hour.
+  const due = await server.prisma.$queryRaw<Array<{ organizationId: string }>>`
+    SELECT DISTINCT src."organizationId" AS "organizationId"
+    FROM (
+      SELECT "organizationId" FROM "ProxyTrafficRollup"
+        WHERE "granularity" = 'HOUR' AND "periodStart" = ${previousHour}
+      UNION
+      SELECT "organizationId" FROM "DnsQueryMinute"
+        WHERE "bucketAt" >= ${previousHour} AND "bucketAt" < ${currentHour}
+      UNION
+      SELECT "organizationId" FROM "ApiUsageMinute"
+        WHERE "bucketAt" >= ${previousHour} AND "bucketAt" < ${currentHour}
+      UNION
+      SELECT "organizationId" FROM "StorageTransferMinute"
+        WHERE "bucketAt" >= ${previousHour} AND "bucketAt" < ${currentHour}
+    ) src
+    LIMIT 100
+  `;
+  const capacityWarnings = new Set<string>();
+  for (const row of due) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: row.organizationId,
+        jobType: "BILLING_METER_SYNC",
+        payload: { granularity: "HOUR" },
+        idempotencyKey: `billing-meter-sync:hour:${currentHour.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      if (!capacityWarnings.has(row.organizationId)) {
+        capacityWarnings.add(row.organizationId);
+        server.log.warn(
+          { organizationId: row.organizationId },
+          "Billing meter sync was held because the organization queue is at capacity",
+        );
+      }
+    }
+  }
+  // Daily reconciliation sweep (L2-09): repair managed meter events for
+  // the same due organizations at 03:00 UTC. Idempotent per day.
+  if (now.getUTCHours() === 3 && now.getUTCMinutes() === 0) {
+    const dayKey = currentHour.toISOString().slice(0, 10);
+    for (const row of due) {
+      try {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: row.organizationId,
+          jobType: "BILLING_RECONCILIATION",
+          payload: { granularity: "HOUR", repair: true },
+          idempotencyKey: `billing-reconciliation:day:${dayKey}`,
+          workerCredentials: credentials,
+        });
+      } catch (error) {
+        if (!(error instanceof QueueCapacityError)) throw error;
+        server.log.warn(
+          { organizationId: row.organizationId },
+          "Billing reconciliation was held because the organization queue is at capacity",
+        );
+      }
+    }
+  }
+}
+
+async function scheduleDueAlertEvaluations(
+  server: FastifyInstance,
+  credentials: QueueWorkerCredentials,
+): Promise<void> {
+  const now = new Date();
+  const minuteBucket = new Date(now);
+  minuteBucket.setUTCSeconds(0, 0);
+  const hasPlatformRules = await server.prisma.alertRule.count({
+    where: { scope: "PLATFORM", enabled: true },
+  });
+  if (hasPlatformRules > 0) {
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        jobType: "ALERT_EVALUATION",
+        payload: { scope: "PLATFORM" },
+        idempotencyKey: `alert-eval:platform:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn("Platform alert evaluation was held because the queue is at capacity");
+    }
+  }
+  const orgs = await server.prisma.alertRule.findMany({
+    where: { scope: "ORGANIZATION", enabled: true, organizationId: { not: null } },
+    select: { organizationId: true },
+    distinct: ["organizationId"],
+    take: 100,
+  });
+  for (const row of orgs) {
+    if (!row.organizationId) continue;
+    try {
+      await enqueuePersistentJob(server.prisma, {
+        organizationId: row.organizationId,
+        jobType: "ALERT_EVALUATION",
+        payload: { scope: "ORGANIZATION" },
+        idempotencyKey: `alert-eval:org:${minuteBucket.toISOString()}`,
+        workerCredentials: credentials,
+      });
+    } catch (error) {
+      if (!(error instanceof QueueCapacityError)) throw error;
+      server.log.warn(
+        { organizationId: row.organizationId },
+        "Organization alert evaluation was held because the queue is at capacity",
+      );
+    }
+  }
+}
+
 export function startPersistentQueueWorker(
   server: FastifyInstance,
   options: WorkerOptions,
@@ -872,8 +1465,14 @@ export function startPersistentQueueWorker(
     maintenanceRunning = true;
     try {
       await withQueueDatabaseRetry(async () => {
-        await recoverExpiredPersistentJobs(server.prisma, credentials);
+        await recoverExpiredPersistentJobs(server.prisma, credentials, 100, {
+          jobTypes: backgroundQueueJobTypes,
+        });
         await scheduleDueDomainJobs(server, credentials);
+        await scheduleDueAnalyticsRollups(server, credentials);
+        await scheduleDueBillingMeterSyncs(server, credentials);
+        await scheduleDueAlertEvaluations(server, credentials);
+        await scheduleDueHostMetricsCollection(server, credentials);
         const staleAt = new Date(Date.now() - 90_000);
         await server.prisma.$transaction(async (transaction) => {
           await assertQueueWorkerAuthenticated(transaction, credentials);
@@ -987,6 +1586,7 @@ export function startPersistentQueueWorker(
               server.prisma,
               credentials,
               leaseDurationMs,
+              { jobTypes: backgroundQueueJobTypes },
             ),
           );
           if (!job) break;

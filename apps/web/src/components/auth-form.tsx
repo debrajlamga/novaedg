@@ -18,7 +18,20 @@ export function AuthForm({ mode }: AuthFormProps) {
   const [submitting, setSubmitting] = useState(false);
   const [otpCode, setOtpCode] = useState("");
   const [otpRequested, setOtpRequested] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
+  const [recoveryCode, setRecoveryCode] = useState("");
   const isRegister = mode === "register";
+
+  function navigateAfterAuthentication() {
+    const pendingInvitation = window.sessionStorage.getItem(
+      "novaedge.organization-invitation-token",
+    );
+    router.push(
+      pendingInvitation
+        ? "/organization-invitation/accept"
+        : "/dashboard",
+    );
+  }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -28,13 +41,18 @@ export function AuthForm({ mode }: AuthFormProps) {
     try {
       const result = await apiRequest<{ verificationRequired?: boolean }>(
         `/auth/${isRegister ? "register" : "login"}`,
-        apiJson("POST", { email, password }),
+        apiJson("POST", {
+          email,
+          password,
+          ...(!isRegister && mfaCode ? { mfaCode } : {}),
+          ...(!isRegister && recoveryCode ? { recoveryCode } : {}),
+        }),
       );
       if (isRegister && result.verificationRequired) {
         setStatus("Check your email for a verification link before signing in.");
         return;
       }
-      router.push("/dashboard");
+      navigateAfterAuthentication();
     } catch (reason) {
       setError(
         reason instanceof Error
@@ -66,8 +84,13 @@ export function AuthForm({ mode }: AuthFormProps) {
     setStatus("");
     setSubmitting(true);
     try {
-      await apiRequest("/auth/otp/verify", apiJson("POST", { email, code: otpCode }));
-      router.push("/dashboard");
+      await apiRequest("/auth/otp/verify", apiJson("POST", {
+        email,
+        code: otpCode,
+        ...(mfaCode ? { mfaCode } : {}),
+        ...(recoveryCode ? { recoveryCode } : {}),
+      }));
+      navigateAfterAuthentication();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not verify the email code.");
     } finally {
@@ -123,6 +146,26 @@ export function AuthForm({ mode }: AuthFormProps) {
           />
           {isRegister && (
             <p className="account-form__hint">Use at least 12 characters.</p>
+          )}
+          {!isRegister && (
+            <>
+              <label htmlFor="login-mfa-code">Authenticator code (if MFA is enabled)</label>
+              <input
+                id="login-mfa-code"
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                value={mfaCode}
+                onChange={(event) => setMfaCode(event.target.value)}
+              />
+              <label htmlFor="login-recovery-code">Recovery code (if needed)</label>
+              <input
+                id="login-recovery-code"
+                maxLength={32}
+                value={recoveryCode}
+                onChange={(event) => setRecoveryCode(event.target.value)}
+              />
+            </>
           )}
           {error && <p className="form-alert" role="alert">{error}</p>}
           {status && <p className="account-form__hint" role="status">{status}</p>}

@@ -184,7 +184,7 @@ function attachmentValues(
   };
 }
 
-async function requireSupportAgent(
+export async function requireSupportAgent(
   server: FastifyInstance,
   request: FastifyRequest,
   reply: FastifyReply,

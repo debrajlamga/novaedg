@@ -11,7 +11,7 @@ import { createOpaqueToken, digestToken } from "./security.js";
 
 const createApiKeySchema = z.object({
   name: z.string().trim().min(2).max(120),
-  scopes: z.array(z.literal("projects:read")).min(1).max(10),
+  scopes: z.array(z.enum(["projects:read", "storage:read", "storage:write"])).min(1).max(10),
   expiresAt: z.iso.datetime().optional(),
 });
 

@@ -130,6 +130,17 @@ export async function generateProxyApplicationConfiguration(
     where: { enabled: true, deletedAt: null },
     orderBy: [{ priority: "asc" }, { id: "asc" }],
   });
+  // Origin shield policy is control-plane data only: the snapshot carries
+  // region policy references, never an endpoint URL or credential. Endpoint
+  // addressing is operator deployment configuration on each proxy node.
+  const originShields = await database.cdnOriginShield.findMany({
+    where: {
+      organizationId,
+      proxyApplicationId,
+      status: "ACTIVE",
+    },
+    orderBy: [{ regionId: "asc" }],
+  });
   for (const origin of origins) {
     if (!secretReferenceIsValid(origin.secretReference)) {
       throw new ProxyControlError("invalid_secret_reference", "Origin secret reference is invalid");
@@ -183,7 +194,12 @@ export async function generateProxyApplicationConfiguration(
       readonly literals: readonly string[];
     }> = [];
     for (const rule of managedRules) {
-      if (rule.action === "CHALLENGE") continue;
+      if (rule.action === "CHALLENGE") {
+        throw new ProxyControlError(
+          "unsupported_waf_action",
+          "Managed WAF rules with the CHALLENGE action are not supported by the proxy runtime",
+        );
+      }
       if (
         (policy.managedSensitivity === "LOW" && rule.priority > 120) ||
         (policy.managedSensitivity === "STANDARD" && rule.priority > 150)
@@ -198,7 +214,12 @@ export async function generateProxyApplicationConfiguration(
       });
     }
     for (const rule of policy.customRules) {
-      if (rule.action === "CHALLENGE") continue;
+      if (rule.action === "CHALLENGE") {
+        throw new ProxyControlError(
+          "unsupported_waf_action",
+          "Custom WAF rules with the CHALLENGE action are not supported by the proxy runtime; disable or delete the rule",
+        );
+      }
       rules.push({
         id: rule.id,
         version: rule.version,
@@ -228,6 +249,20 @@ export async function generateProxyApplicationConfiguration(
         organizationId: application.organizationId,
         hostname: hostname.hostname,
         enabled: true,
+        ...(originShields.length > 0
+          ? {
+            shield: {
+              organizationId: application.organizationId,
+              applicationId: application.id,
+              hostname: hostname.hostname,
+              policies: originShields.map((shield) => ({
+                regionId: shield.regionId,
+                deduplicateOriginRequests: shield.deduplicateOriginRequests,
+                fillConcurrency: shield.fillConcurrency,
+              })),
+            },
+          }
+          : {}),
         waf: (() => {
           const policy = policyForHostname(hostname.hostname);
           return {
@@ -393,6 +428,10 @@ export async function generateProxyApplicationConfiguration(
           enabled: application.cacheEnabled,
           defaultTtlSeconds: application.cacheDefaultTtlSeconds,
           maxTtlSeconds: application.cacheMaxTtlSeconds,
+          browserTtlSeconds: application.cacheBrowserTtlSeconds ?? null,
+          queryStringMode: application.cacheQueryStringMode === "IGNORE_ALL"
+            ? "IGNORE_ALL"
+            : "INCLUDE_SORTED",
           bypassPathPrefixes: application.cacheBypassPathPrefixes,
           bypassQueryKeys: application.cacheBypassQueryKeys,
         },

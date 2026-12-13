@@ -63,6 +63,7 @@ const ruleSchema = z.object({
 });
 
 const policyUpdateSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
   hostname: z.string().trim().min(1).max(253).nullable(),
   enabled: z.boolean(),
   defaultAction: z.enum(["ALLOW", "LOG"]),
@@ -83,9 +84,28 @@ const policyUpdateSchema = z.object({
     ids.add(rule.id);
   }
 });
-const policyVersionSnapshotSchema = policyUpdateSchema.extend({
+const policyVersionSnapshotSchema = z.object({
+  hostname: z.string().trim().min(1).max(253).nullable(),
+  enabled: z.boolean(),
+  defaultAction: z.enum(["ALLOW", "LOG"]),
+  frequencyLimit: z.number().int().min(10).max(10_000),
+  burstIntervalMs: z.number().int().min(10).max(10_000).default(100),
+  mitigationSeconds: z.number().int().min(1).max(300),
+  rules: z.array(ruleSchema).max(100),
   version: z.number().int().positive(),
-}).strict();
+}).strict().superRefine((input, context) => {
+  const ids = new Set<string>();
+  for (const [index, rule] of input.rules.entries()) {
+    if (ids.has(rule.id)) {
+      context.addIssue({
+        code: "custom",
+        path: ["rules", index, "id"],
+        message: "Bot rule IDs must be unique",
+      });
+    }
+    ids.add(rule.id);
+  }
+});
 type BotPolicyUpdate = z.infer<typeof policyUpdateSchema>;
 
 function rulesToJson(rules: BotPolicyUpdate["rules"]): Prisma.InputJsonArray {
@@ -254,7 +274,8 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
       }
     }
 
-    const rules = rulesToJson(request.body.rules);
+    const { expectedVersion, ...policyFields } = request.body;
+    const rules = rulesToJson(policyFields.rules);
     const result = await server.prisma.$transaction(async (transaction) => {
       await transaction.$queryRaw<Array<{ locked: string }>>`
         SELECT pg_advisory_xact_lock(
@@ -275,6 +296,7 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
           },
       });
       if (!existing) {
+        if (expectedVersion !== undefined) return "stale" as const;
         const count = await transaction.botManagementPolicy.count({
           where: {
             organizationId: application.organizationId,
@@ -282,15 +304,17 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
           },
         });
         if (count >= 100) return null;
+      } else if (expectedVersion !== undefined && expectedVersion !== existing.version) {
+        return "stale" as const;
       }
       const data = {
         hostname,
-        enabled: request.body.enabled,
-        defaultAction: request.body.defaultAction,
+        enabled: policyFields.enabled,
+        defaultAction: policyFields.defaultAction,
         rules,
-        frequencyLimit: request.body.frequencyLimit,
-        burstIntervalMs: request.body.burstIntervalMs,
-        mitigationSeconds: request.body.mitigationSeconds,
+        frequencyLimit: policyFields.frequencyLimit,
+        burstIntervalMs: policyFields.burstIntervalMs,
+        mitigationSeconds: policyFields.mitigationSeconds,
         status: "PENDING" as const,
         desiredHash: null,
         failureCode: null,
@@ -350,11 +374,14 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
           hostname,
           enabled: policy.enabled,
           version: policy.version,
-          ruleCount: request.body.rules.length,
+          ruleCount: policyFields.rules.length,
         },
       });
       return policy;
     });
+    if (result === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "Bot policy was changed by another request; reload and retry");
+    }
     if (!result) {
       return sendApiError(reply, request.id, 409, "policy_limit_reached", "An application may configure at most 100 bot policies");
     }
@@ -605,7 +632,10 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
       tags: ["Bot Management"],
       params: z.object({ applicationId: z.uuid(), policyId: z.uuid() }),
       querystring: z.object({ organizationId: z.uuid() }),
-      body: z.object({ version: z.number().int().positive() }).strict(),
+      body: z.object({
+        version: z.number().int().positive(),
+        expectedVersion: z.number().int().positive().optional(),
+      }).strict(),
     },
   }, async (request, reply) => {
     const application = await findApplication(
@@ -638,6 +668,12 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
         },
       });
       if (!policy) return { error: "not_found" as const };
+      if (
+        request.body.expectedVersion !== undefined &&
+        request.body.expectedVersion !== policy.version
+      ) {
+        return { error: "stale" as const };
+      }
       const historicalVersion = await transaction.botManagementPolicyVersion.findFirst({
         where: {
           organizationId: application.organizationId,
@@ -762,6 +798,9 @@ export async function registerBotManagementRoutes(server: FastifyInstance): Prom
     });
 
     if ("error" in result) {
+      if (result.error === "stale") {
+        return sendApiError(reply, request.id, 409, "stale_policy_version", "Bot policy was changed by another request; reload and retry");
+      }
       if (result.error === "not_found" || result.error === "version_not_found") {
         return sendApiError(reply, request.id, 404, "not_found", "Bot policy version not found");
       }

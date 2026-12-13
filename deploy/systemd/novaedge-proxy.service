@@ -1,0 +1,25 @@
+[Unit]
+Description=NOVAEDGE Reverse Proxy (customer traffic data-plane)
+After=network.target postgresql.service novaedge-api.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=novaedge
+Group=novaedge
+WorkingDirectory=/opt/novaedge
+EnvironmentFile=/etc/novaedge/proxy.env
+ExecStart=/usr/bin/node apps/api/dist/proxy-server.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/novaedge/storage /var/log/novaedge
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

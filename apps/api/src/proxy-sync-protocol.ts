@@ -78,6 +78,8 @@ export interface ProxyRuntimeCacheMetrics {
     readonly enabled: boolean;
     readonly defaultTtlSeconds: number;
     readonly maxTtlSeconds: number;
+    readonly browserTtlSeconds?: number | null | undefined;
+    readonly queryStringMode?: "INCLUDE_SORTED" | "IGNORE_ALL" | undefined;
     readonly bypassPathPrefixes: readonly string[];
     readonly bypassQueryKeys: readonly string[];
   };
@@ -90,6 +92,7 @@ export interface ProxyRuntimeCacheMetrics {
     readonly misses: number;
     readonly bypasses: number;
     readonly expired: number;
+    readonly revalidated?: number | undefined;
     readonly stored: number;
     readonly evictions: number;
     readonly storageErrors: number;
@@ -104,6 +107,14 @@ export type ProxyCachePurgeCommand =
     readonly scope: "URL";
     readonly hostname: string;
     readonly requestTarget: string;
+  }
+  | {
+    readonly id: string;
+    readonly organizationId: string;
+    readonly applicationId: string;
+    readonly scope: "PREFIX";
+    readonly hostname: string;
+    readonly pathPrefix: string;
   }
   | {
     readonly id: string;
@@ -166,6 +177,8 @@ const acknowledgementSchema = z.object({
       enabled: z.boolean(),
       defaultTtlSeconds: z.number().int().min(1).max(31_536_000),
       maxTtlSeconds: z.number().int().min(1).max(31_536_000),
+      browserTtlSeconds: z.number().int().min(0).max(31_536_000).nullable().optional(),
+      queryStringMode: z.enum(["INCLUDE_SORTED", "IGNORE_ALL"]).optional(),
       bypassPathPrefixes: z.array(z.string().max(512)).max(100),
       bypassQueryKeys: z.array(z.string().max(128)).max(100),
     }).strict(),
@@ -178,6 +191,7 @@ const acknowledgementSchema = z.object({
       misses: z.number().int().nonnegative(),
       bypasses: z.number().int().nonnegative(),
       expired: z.number().int().nonnegative(),
+      revalidated: z.number().int().nonnegative().optional(),
       stored: z.number().int().nonnegative(),
       evictions: z.number().int().nonnegative(),
       storageErrors: z.number().int().nonnegative(),
@@ -201,6 +215,22 @@ const cachePurgeCommandSchema = z.discriminatedUnion("scope", [
         !value.includes("#") &&
         !value.includes("\\") &&
         !/[\u0000-\u001f\u007f]/.test(value),
+      ),
+  }).strict(),
+  z.object({
+    id: z.string().uuid(),
+    organizationId: z.string().uuid(),
+    applicationId: z.string().uuid(),
+    scope: z.literal("PREFIX"),
+    hostname: z.string().min(1).max(253)
+      .transform((value) => normalizeProxyHostname(value)),
+    pathPrefix: z.string().startsWith("/").max(2_048)
+      .refine((value) =>
+        !value.startsWith("//") &&
+        !value.includes("?") &&
+        !value.includes("#") &&
+        !value.includes("\\") &&
+        !/[\u0000-\u0020\u007f]/.test(value),
       ),
   }).strict(),
   z.object({

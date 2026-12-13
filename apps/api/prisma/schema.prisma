@@ -14,6 +14,161 @@ enum OrganizationRole {
   VIEWER
 }
 
+enum EdgeRegionStatus {
+  ACTIVE
+  DEGRADED
+  OFFLINE
+  MAINTENANCE
+}
+
+enum EdgeNodeStatus {
+  REGISTERED
+  HEALTHY
+  DEGRADED
+  QUARANTINED
+  DRAINING
+  DECOMMISSIONED
+}
+
+enum EdgeConfigSyncStatus {
+  PENDING
+  SYNCHRONIZING
+  SYNCHRONIZED
+  STALE
+  FAILED
+  ROLLED_BACK
+}
+
+enum EdgePurgeStatus {
+  PENDING
+  PROPAGATING
+  ACKNOWLEDGED
+  FAILED
+  EXPIRED
+}
+
+enum EdgeRoutingPolicyStatus {
+  ACTIVE
+  DISABLED
+}
+
+enum CdnCacheTierStatus {
+  ACTIVE
+  DISABLED
+  DEGRADED
+}
+
+enum CdnPurgeScope {
+  URL
+  PREFIX
+  HOSTNAME
+  ZONE
+  APPLICATION
+}
+
+enum CdnPurgeJobStatus {
+  PENDING
+  PROPAGATING
+  PARTIAL
+  COMPLETE
+  FAILED
+  EXPIRED
+}
+
+enum CdnImageFormat {
+  ORIGINAL
+  WEBP
+  AVIF
+  JPEG
+  PNG
+}
+
+enum BillingPlanCode {
+  FREE
+  PRO
+  BUSINESS
+  ENTERPRISE
+}
+
+enum BillingProvider {
+  RAZORPAY
+}
+
+enum BillingCycle {
+  MONTHLY
+  YEARLY
+}
+
+enum BillingSubscriptionStatus {
+  TRIALING
+  ACTIVE
+  PAST_DUE
+  GRACE
+  CANCELLED
+  SUSPENDED
+  EXPIRED
+}
+
+enum BillingPaymentStatus {
+  CREATED
+  AUTHORIZED
+  CAPTURED
+  FAILED
+  CANCELLED
+  EXPIRED
+  RECONCILED
+}
+
+enum BillingTransactionStatus {
+  PENDING
+  SUCCEEDED
+  FAILED
+  REFUND_PENDING
+  REFUNDED
+  RECONCILED
+}
+
+enum BillingRefundStatus {
+  REQUESTED
+  PROCESSING
+  SUCCEEDED
+  FAILED
+  REJECTED
+}
+
+enum BillingInvoiceStatus {
+  DRAFT
+  ISSUED
+  PAID
+  PARTIAL
+  VOID
+  CREDITED
+}
+
+enum BillingWebhookStatus {
+  RECEIVED
+  VERIFIED
+  PROCESSED
+  IGNORED
+  FAILED
+  REJECTED
+}
+
+enum BillingUsageMeter {
+  CDN_BANDWIDTH
+  REQUESTS
+  DNS_QUERIES
+  PROXY_TRAFFIC
+  CACHE_USAGE
+  API_USAGE
+  DOMAINS
+  ZONES
+  STORAGE
+  STORAGE_UPLOAD
+  STORAGE_DOWNLOAD
+  OTHER
+}
+
 enum PersistentJobType {
   DOMAIN_MONITOR
   DOMAIN_VERIFICATION
@@ -21,6 +176,19 @@ enum PersistentJobType {
   MAIL_DELIVERY
   SUPPORT_SLA_CHECK
   SUPPORT_ATTACHMENT_SCAN
+  NATIVE_STORAGE_REPLICATION
+  ANALYTICS_ROLLUP
+  BILLING_METER_SYNC
+  BILLING_RECONCILIATION
+  ALERT_EVALUATION
+  ALERT_NOTIFICATION_DELIVERY
+  HOST_METRICS_COLLECTION
+  STORAGE_HEALTH_COLLECTION
+  STORAGE_INTEGRITY_SCAN
+  STORAGE_REPLICATION
+  STORAGE_NODE_HEALTH
+  STORAGE_RECOVERY
+  STORAGE_REBALANCE
 }
 
 enum SupportTicketCategory {
@@ -330,6 +498,7 @@ enum ProxySynchronizationStatus {
 
 enum ProxyCachePurgeScope {
   URL
+  PREFIX
   HOSTNAME
   APPLICATION
 }
@@ -528,17 +697,26 @@ model User {
   createdApiSchemaVersions       ApiSchemaVersion[]
   createdApiSecurityVersions     ApiSecurityPolicyVersion[]
   createdPersistentJobs          PersistentJob[]
+  storageBucketsCreated          StorageBucket[]
+  storageObjectsCreated          StorageObject[]
+  storageMultipartUploadsCreated StorageMultipartUpload[]
+  storageSignedUrlsCreated       StorageSignedUrl[]
   emailTokens                    EmailToken[]
   emailSmtpCredentials           EmailSmtpCredential[]
   createdEmailMessages           EmailMessage[]               @relation("EmailMessageCreator")
   supportTickets                 SupportTicket[]              @relation("SupportTicketCreator")
   supportMessages                SupportMessage[]
   supportAgent                   SupportAgent?
+  createdAlertRules              AlertRule[]
+  acknowledgedAlertIncidents     AlertIncident[]
   assignedSupportTickets         SupportTicket[]              @relation("SupportTicketAssignee")
   supportAssignments             SupportAssignment[]
   assignedSupportAssignments     SupportAssignment[]          @relation("SupportAssignmentAssignee")
   supportAuditEvents             SupportAuditEvent[]
   supportStaffInvitations        SupportStaffInvitation[]     @relation("SupportStaffInvitationCreator")
+  organizationInvitationsCreated OrganizationInvitation[]      @relation("OrganizationInvitationCreator")
+  mfaCredential                  MfaCredential?
+  recoveryCodes                  RecoveryCode[]
 }
 
 model Organization {
@@ -548,6 +726,7 @@ model Organization {
   createdAt                  DateTime                     @default(now()) @db.Timestamptz(6)
   updatedAt                  DateTime                     @updatedAt @db.Timestamptz(6)
   members                    OrganizationMember[]
+  invitations                OrganizationInvitation[]
   projects                   Project[]
   apiKeys                    ApiKey[]
   auditLogs                  AuditLog[]
@@ -590,6 +769,16 @@ model Organization {
   apiSecurityPolicyVersions  ApiSecurityPolicyVersion[]
   apiAbuseEvents             ApiAbuseEvent[]
   persistentJobs             PersistentJob[]
+  storageBuckets             StorageBucket[]
+  storageObjects             StorageObject[]
+  storageMultipartUploads    StorageMultipartUpload[]
+  storageSignedUrls          StorageSignedUrl[]
+  storageUsageCounters       StorageUsageCounter[]
+  proxyTrafficRollups        ProxyTrafficRollup[]
+  dnsQueryMinutes            DnsQueryMinute[]
+  apiUsageMinutes            ApiUsageMinute[]
+  storageUsageSnapshots      StorageUsageSnapshot[]
+  storageTransferMinutes     StorageTransferMinute[]
   emailSenderDomains         EmailSenderDomain[]
   emailSmtpCredentials       EmailSmtpCredential[]
   emailMessages              EmailMessage[]
@@ -597,6 +786,29 @@ model Organization {
   supportTickets             SupportTicket[]
   supportTeams               SupportTeam[]
   supportSlaPolicies         SupportSlaPolicy[]
+  billingPlanSubscriptions   BillingSubscription[]
+  billingPaymentIntents      BillingPaymentIntent[]
+  billingTransactions        BillingTransaction[]
+  billingRefunds             BillingRefund[]
+  billingInvoices            BillingInvoice[]
+  billingUsageEvents         BillingUsageEvent[]
+  billingUsageAggregates     BillingUsageAggregate[]
+  billingMeterSyncRuns       BillingMeterSyncRun[]
+  billingReconciliationRuns  BillingReconciliationRun[]
+  alertRules                 AlertRule[]
+  alertIncidents             AlertIncident[]
+  edgeRegions                EdgeRegion[]
+  edgeNodes                  EdgeNode[]
+  edgeRoutingPolicies        EdgeRoutingPolicy[]
+  edgePurgeEvents            EdgePurgeEvent[]
+  cdnCacheTiers              CdnCacheTier[]
+  cdnOriginShields           CdnOriginShield[]
+  cdnPurgeJobs               CdnPurgeJob[]
+  cdnImagePolicies           CdnImagePolicy[]
+  cdnRegionalPolicies        CdnRegionalCachePolicy[]
+  proxyCacheObjects          ProxyCacheObject[]
+  proxyCacheGenerations      ProxyCacheGeneration[]
+  proxyCacheFillLeases        ProxyCacheFillLease[]
 }
 
 model OrganizationMember {
@@ -612,6 +824,25 @@ model OrganizationMember {
   @@unique([organizationId, userId])
   @@index([userId])
   @@index([organizationId, role])
+}
+
+model OrganizationInvitation {
+  id            String           @id @default(uuid()) @db.Uuid
+  organizationId String          @db.Uuid
+  email         String           @db.VarChar(320)
+  role          OrganizationRole
+  tokenHash     String           @unique @db.Char(64)
+  invitedById   String           @db.Uuid
+  expiresAt     DateTime         @db.Timestamptz(6)
+  acceptedAt    DateTime?        @db.Timestamptz(6)
+  revokedAt     DateTime?        @db.Timestamptz(6)
+  createdAt     DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime         @updatedAt @db.Timestamptz(6)
+  organization  Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  invitedBy     User             @relation("OrganizationInvitationCreator", fields: [invitedById], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, email, createdAt])
+  @@index([expiresAt, acceptedAt, revokedAt])
 }
 
 model Project {
@@ -655,6 +886,8 @@ model ProxyApplication {
   cacheEnabled                 Boolean                     @default(false)
   cacheDefaultTtlSeconds       Int                         @default(60)
   cacheMaxTtlSeconds           Int                         @default(3600)
+  cacheBrowserTtlSeconds       Int?
+  cacheQueryStringMode         String                      @default("INCLUDE_SORTED") @db.VarChar(24)
   cacheBypassPathPrefixes      String[]                    @default([])
   cacheBypassQueryKeys         String[]                    @default([])
   archivedAt                   DateTime?                   @db.Timestamptz(6)
@@ -671,6 +904,7 @@ model ProxyApplication {
   synchronization              ProxySynchronization?
   cachePurgeRequests           ProxyCachePurgeRequest[]
   trafficMinutes               ProxyTrafficMinute[]
+  trafficRollups               ProxyTrafficRollup[]
   tlsCertificates              TlsCertificate[]
   wafPolicies                  WafPolicy[]
   wafSecurityEvents            WafSecurityEvent[]
@@ -688,6 +922,10 @@ model ProxyApplication {
   apiSchemas                   ApiSchema[]
   apiSecurityPolicies          ApiSecurityPolicy[]
   apiAbuseEvents               ApiAbuseEvent[]
+  cacheObjects                 ProxyCacheObject[]
+  cacheGenerations             ProxyCacheGeneration[]
+  cacheFillLeases              ProxyCacheFillLease[]
+  cdnOriginShields             CdnOriginShield[]
 
   @@unique([organizationId, slug])
   @@unique([organizationId, id])
@@ -1855,12 +2093,42 @@ model RefreshToken {
   revokedAt         DateTime?     @db.Timestamptz(6)
   replacedByTokenId String?       @unique @db.Uuid
   createdAt         DateTime      @default(now()) @db.Timestamptz(6)
+  lastActiveAt      DateTime      @default(now()) @db.Timestamptz(6)
+  ipAddress         String?       @db.VarChar(100)
+  userAgent         String?       @db.VarChar(512)
   user              User          @relation(fields: [userId], references: [id], onDelete: Cascade)
   replacedBy        RefreshToken? @relation("RefreshRotation", fields: [replacedByTokenId], references: [id], onDelete: SetNull)
   replaces          RefreshToken? @relation("RefreshRotation")
 
   @@index([userId, expiresAt])
   @@index([familyId, revokedAt])
+}
+
+model MfaCredential {
+  id                String   @id @default(uuid()) @db.Uuid
+  userId            String   @unique @db.Uuid
+  secretCiphertext  Bytes
+  secretIv          Bytes
+  secretTag         Bytes
+  keyVersion        Int
+  enabled           Boolean  @default(false)
+  enrolledAt        DateTime @default(now()) @db.Timestamptz(6)
+  enabledAt         DateTime? @db.Timestamptz(6)
+  user              User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([enabled])
+}
+
+model RecoveryCode {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  codeHash  String    @unique @db.Char(64)
+  usedAt    DateTime? @db.Timestamptz(6)
+  revokedAt DateTime? @db.Timestamptz(6)
+  createdAt DateTime  @default(now()) @db.Timestamptz(6)
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, usedAt, revokedAt])
 }
 
 model AuditLog {
@@ -1954,6 +2222,360 @@ model QueueWorkerCredential {
   identity  QueueWorkerIdentity @relation(fields: [workerId], references: [id], onDelete: Cascade)
 
   @@index([workerId, revokedAt, expiresAt])
+}
+
+model EdgeRegion {
+  id                   String            @id @default(uuid()) @db.Uuid
+  organizationId       String            @db.Uuid
+  code                 String            @db.VarChar(32)
+  displayName          String            @db.VarChar(100)
+  locationDescription  String            @db.VarChar(200)
+  status               EdgeRegionStatus  @default(ACTIVE)
+  priority             Int               @default(100)
+  weight               Int               @default(100)
+  capacityMetadataJson Json?
+  createdAt            DateTime          @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime          @updatedAt @db.Timestamptz(6)
+  organization         Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  nodes                EdgeNode[]
+  routingPolicies      EdgeRoutingPolicy[]
+  purgeEvents          EdgePurgeEvent[]
+  cdnOriginShields     CdnOriginShield[]
+
+  @@unique([organizationId, code])
+  @@unique([organizationId, id])
+  @@index([organizationId, status, priority])
+}
+
+model EdgeNode {
+  id                    String       @id @default(uuid()) @db.Uuid
+  organizationId        String       @db.Uuid
+  regionId              String       @db.Uuid
+  name                  String       @db.VarChar(100)
+  publicKeyFingerprint  String?      @db.Char(64)
+  softwareVersion       String       @db.VarChar(64)
+  compatibilityVersion  Int          @default(1)
+  status                EdgeNodeStatus @default(REGISTERED)
+  credentialExpiresAt   DateTime     @db.Timestamptz(6)
+  credentialRevokedAt   DateTime?    @db.Timestamptz(6)
+  lastHeartbeatAt       DateTime?    @db.Timestamptz(6)
+  lastSyncedAt          DateTime?    @db.Timestamptz(6)
+  configurationVersion  Int?
+  configurationHash     String?      @db.Char(64)
+  drainRequestedAt      DateTime?    @db.Timestamptz(6)
+  decommissionedAt      DateTime?    @db.Timestamptz(6)
+  createdAt             DateTime     @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime     @updatedAt @db.Timestamptz(6)
+  organization          Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  region                EdgeRegion   @relation(fields: [organizationId, regionId], references: [organizationId, id], onDelete: Restrict, map: "EdgeNode_region_fkey")
+  credentials           EdgeNodeCredential[]
+  heartbeats            EdgeNodeHeartbeat[]
+  configSyncs           EdgeNodeConfigSync[]
+  purgeAcks             EdgePurgeAcknowledgement[]
+
+  @@unique([organizationId, name])
+  @@unique([organizationId, id])
+  @@index([organizationId, regionId, status])
+  @@index([status, lastHeartbeatAt])
+}
+
+model EdgeNodeCredential {
+  id          String    @id @default(uuid()) @db.Uuid
+  nodeId      String    @db.Uuid
+  tokenHash   String    @unique @db.Char(64)
+  expiresAt   DateTime  @db.Timestamptz(6)
+  revokedAt   DateTime?  @db.Timestamptz(6)
+  createdAt   DateTime  @default(now()) @db.Timestamptz(6)
+  node        EdgeNode  @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@index([nodeId, revokedAt, expiresAt])
+}
+
+model EdgeNodeHeartbeat {
+  id              String   @id @default(uuid()) @db.Uuid
+  nodeId          String   @db.Uuid
+  softwareVersion String   @db.VarChar(64)
+  configurationVersion Int?
+  configurationHash String? @db.Char(64)
+  requestCount    BigInt   @default(0)
+  errorCount      BigInt   @default(0)
+  receivedAt      DateTime @default(now()) @db.Timestamptz(6)
+  node            EdgeNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@index([nodeId, receivedAt])
+  @@index([receivedAt])
+}
+
+model EdgeNodeConfigSync {
+  id               String               @id @default(uuid()) @db.Uuid
+  nodeId           String               @db.Uuid
+  configurationVersion Int
+  configurationHash String              @db.Char(64)
+  status           EdgeConfigSyncStatus @default(PENDING)
+  attemptCount     Int                  @default(0)
+  lastAttemptAt    DateTime?            @db.Timestamptz(6)
+  lastSuccessAt    DateTime?            @db.Timestamptz(6)
+  staleAt          DateTime?            @db.Timestamptz(6)
+  errorCode        String?              @db.VarChar(80)
+  createdAt        DateTime             @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime             @updatedAt @db.Timestamptz(6)
+  node             EdgeNode             @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([nodeId, configurationVersion])
+  @@index([nodeId, status, updatedAt])
+}
+
+model EdgeRoutingPolicy {
+  id             String                  @id @default(uuid()) @db.Uuid
+  organizationId String                  @db.Uuid
+  regionId       String                  @db.Uuid
+  name           String                  @db.VarChar(100)
+  status         EdgeRoutingPolicyStatus @default(ACTIVE)
+  priority       Int                     @default(100)
+  weight         Int                     @default(100)
+  failoverRegionId String?               @db.Uuid
+  createdAt      DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime                @updatedAt @db.Timestamptz(6)
+  organization   Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  region         EdgeRegion              @relation(fields: [organizationId, regionId], references: [organizationId, id], onDelete: Cascade, map: "EdgeRoutingPolicy_region_fkey")
+
+  @@unique([organizationId, name])
+  @@index([organizationId, status, priority])
+}
+
+model EdgePurgeEvent {
+  id              String         @id @default(uuid()) @db.Uuid
+  organizationId  String         @db.Uuid
+  regionId        String         @db.Uuid
+  eventKey        String         @db.VarChar(128)
+  scope           String         @db.VarChar(32)
+  targetHash      String         @db.Char(64)
+  status          EdgePurgeStatus @default(PENDING)
+  expiresAt       DateTime       @db.Timestamptz(6)
+  createdAt       DateTime       @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime       @updatedAt @db.Timestamptz(6)
+  organization    Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  region          EdgeRegion     @relation(fields: [organizationId, regionId], references: [organizationId, id], onDelete: Cascade, map: "EdgePurgeEvent_region_fkey")
+  acknowledgements EdgePurgeAcknowledgement[]
+
+  @@unique([organizationId, eventKey])
+  @@index([regionId, status, expiresAt])
+}
+
+model EdgePurgeAcknowledgement {
+  id         String   @id @default(uuid()) @db.Uuid
+  purgeId    String   @db.Uuid
+  nodeId     String   @db.Uuid
+  entriesRemoved Int   @default(0)
+  bytesRemoved BigInt @default(0)
+  errorCode  String?  @db.VarChar(80)
+  acknowledgedAt DateTime @default(now()) @db.Timestamptz(6)
+  purge      EdgePurgeEvent @relation(fields: [purgeId], references: [id], onDelete: Cascade)
+  node       EdgeNode       @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@unique([purgeId, nodeId])
+  @@index([nodeId, acknowledgedAt])
+}
+
+model CdnCacheTier {
+  id                 String              @id @default(uuid()) @db.Uuid
+  organizationId     String              @db.Uuid
+  regionId           String?             @db.Uuid
+  name               String              @db.VarChar(100)
+  status             CdnCacheTierStatus  @default(ACTIVE)
+  priority           Int                 @default(100)
+  maximumBytes       BigInt              @default(536870912)
+  maximumObjectBytes BigInt              @default(8388608)
+  fillConcurrency    Int                 @default(4)
+  shieldRegionId     String?             @db.Uuid
+  createdAt          DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
+  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, name])
+  @@index([organizationId, regionId, status, priority])
+}
+
+model ProxyCacheObject {
+  id                 String          @id @default(uuid()) @db.Uuid
+  organizationId     String          @db.Uuid
+  proxyApplicationId String          @db.Uuid
+  hostname           String          @db.VarChar(253)
+  requestTarget      String          @db.VarChar(2048)
+  baseHash           String          @db.Char(64)
+  entryHash          String          @db.Char(64)
+  objectKey          String          @db.VarChar(1024)
+  metadataJson       Json            @db.JsonB
+  bodySha256         String          @db.Char(64)
+  bodyLength         Int
+  generation         BigInt
+  fencingToken       BigInt
+  expiresAt          DateTime        @db.Timestamptz(6)
+  createdAt          DateTime        @default(now()) @db.Timestamptz(6)
+  organization       Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId, entryHash])
+  @@unique([objectKey])
+  @@index([organizationId, proxyApplicationId, baseHash, expiresAt])
+  @@index([organizationId, proxyApplicationId, hostname, requestTarget])
+  @@index([organizationId, proxyApplicationId, createdAt])
+  @@index([expiresAt])
+}
+
+model ProxyCacheGeneration {
+  id                 String           @id @default(uuid()) @db.Uuid
+  organizationId     String           @db.Uuid
+  proxyApplicationId String           @db.Uuid
+  generation         BigInt           @default(0)
+  updatedAt          DateTime         @updatedAt @db.Timestamptz(6)
+  organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId])
+}
+
+model ProxyCacheFillLease {
+  id                 String           @id @default(uuid()) @db.Uuid
+  organizationId     String           @db.Uuid
+  proxyApplicationId String           @db.Uuid
+  fillKey            String           @db.Char(64)
+  ownerToken         String?          @db.Uuid
+  fencingToken       BigInt           @default(0)
+  generation         BigInt           @default(0)
+  leaseUntil         DateTime         @db.Timestamptz(6)
+  waiterCount        Int              @default(0)
+  updatedAt          DateTime         @updatedAt @db.Timestamptz(6)
+  organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application        ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId, fillKey])
+  @@index([organizationId, proxyApplicationId, leaseUntil])
+}
+
+model ProxyCacheObjectCleanup {
+  id            String   @id @default(uuid()) @db.Uuid
+  objectKey     String   @unique @db.VarChar(1024)
+  attemptCount  Int      @default(0)
+  nextAttemptAt DateTime @default(now()) @db.Timestamptz(6)
+  lastErrorCode String?  @db.VarChar(80)
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @db.Timestamptz(6)
+
+  @@index([nextAttemptAt, createdAt])
+}
+
+model OriginShieldNonce {
+  nonceHash String   @id @db.Char(64)
+  claimedAt DateTime @db.Timestamptz(6)
+  expiresAt DateTime @db.Timestamptz(6)
+
+  @@index([expiresAt])
+}
+
+model CdnOriginShield {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  proxyApplicationId String @db.Uuid
+  regionId       String   @db.Uuid
+  status         CdnCacheTierStatus @default(ACTIVE)
+  deduplicateOriginRequests Boolean @default(true)
+  fillConcurrency Int      @default(4)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  proxyApplication ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade, map: "CdnOriginShield_proxyApplication_fkey")
+  region         EdgeRegion @relation(fields: [organizationId, regionId], references: [organizationId, id], onDelete: Restrict, map: "CdnOriginShield_region_fkey")
+
+  @@unique([organizationId, proxyApplicationId, regionId])
+  @@index([organizationId, proxyApplicationId, status])
+}
+
+model CdnPurgeJob {
+  id             String             @id @default(uuid()) @db.Uuid
+  organizationId String             @db.Uuid
+  proxyApplicationId String?        @db.Uuid
+  scope          CdnPurgeScope
+  targetHash     String             @db.Char(64)
+  targetValue    String             @db.VarChar(2048)
+  targetHostname String?            @db.VarChar(253)
+  regionIds      String[]           @default([]) @db.Uuid
+  status         CdnPurgeJobStatus  @default(PENDING)
+  errorCode      String?            @db.VarChar(80)
+  idempotencyKey String             @db.VarChar(128)
+  attemptCount   Int                @default(0)
+  expiresAt      DateTime           @db.Timestamptz(6)
+  completedAt    DateTime?          @db.Timestamptz(6)
+  createdAt      DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime           @updatedAt @db.Timestamptz(6)
+  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  acknowledgements CdnPurgeNodeAck[]
+
+  @@unique([organizationId, idempotencyKey])
+  @@index([organizationId, status, createdAt])
+  @@index([status, expiresAt])
+}
+
+model CdnPurgeNodeAck {
+  id          String   @id @default(uuid()) @db.Uuid
+  purgeJobId  String   @db.Uuid
+  regionId    String   @db.Uuid
+  nodeId      String   @db.Uuid
+  status      CdnPurgeJobStatus
+  attemptCount Int     @default(0)
+  entriesRemoved Int    @default(0)
+  bytesRemoved BigInt  @default(0)
+  errorCode   String?  @db.VarChar(80)
+  lastAttemptAt DateTime? @db.Timestamptz(6)
+  nextAttemptAt DateTime? @db.Timestamptz(6)
+  leaseUntil  DateTime? @db.Timestamptz(6)
+  acknowledgedAt DateTime? @db.Timestamptz(6)
+  createdAt   DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt   DateTime @updatedAt @db.Timestamptz(6)
+  purgeJob    CdnPurgeJob @relation(fields: [purgeJobId], references: [id], onDelete: Cascade)
+
+  @@unique([purgeJobId, regionId, nodeId])
+  @@index([purgeJobId, status])
+  @@index([nodeId, acknowledgedAt])
+}
+
+model CdnImagePolicy {
+  id             String  @id @default(uuid()) @db.Uuid
+  organizationId String  @db.Uuid
+  proxyApplicationId String? @db.Uuid
+  hostname       String? @db.VarChar(253)
+  enabled        Boolean @default(false)
+  allowedFormats CdnImageFormat[] @default([ORIGINAL, WEBP, AVIF])
+  defaultQuality Int     @default(82)
+  maximumWidth   Int     @default(4096)
+  maximumHeight  Int     @default(4096)
+  maximumInputBytes BigInt @default(20971520)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId, hostname])
+  @@index([organizationId, enabled])
+}
+
+model CdnRegionalCachePolicy {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  regionId       String   @db.Uuid
+  proxyApplicationId String @db.Uuid
+  hostname       String?  @db.VarChar(253)
+  pathPrefix     String   @db.VarChar(2048)
+  defaultTtlSeconds Int
+  maximumTtlSeconds Int
+  bypass         Boolean  @default(false)
+  version        Int      @default(1)
+  enabled        Boolean  @default(false)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, regionId, proxyApplicationId, hostname, pathPrefix, version], map: "CdnRegionalCachePolicy_scope_key")
+  @@index([organizationId, proxyApplicationId, regionId, enabled], map: "CdnRegionalCachePolicy_scope_enabled_idx")
 }
 
 model QueueWorkerHeartbeat {
@@ -2139,6 +2761,565 @@ model EmailDeliveryQuota {
 
   @@id([organizationId, scopeKey, windowStart])
   @@index([windowStart])
+}
+
+model BillingPlan {
+  id                   String           @id @default(uuid()) @db.Uuid
+  code                 BillingPlanCode  @unique
+  name                 String           @db.VarChar(100)
+  description          String           @db.VarChar(500)
+  active               Boolean          @default(true)
+  currency             String           @default("INR") @db.Char(3)
+  monthlyPriceMinor    BigInt           @default(0)
+  yearlyPriceMinor     BigInt           @default(0)
+  trialDays            Int              @default(0)
+  gracePeriodDays      Int              @default(7)
+  entitlements         Json
+  limits               Json
+  razorpayMonthlyPlanId String?         @db.VarChar(128)
+  razorpayYearlyPlanId  String?         @db.VarChar(128)
+  createdAt            DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt            DateTime         @updatedAt @db.Timestamptz(6)
+  subscriptions        BillingSubscription[]
+
+  @@index([active, code])
+}
+
+model BillingSubscription {
+  id                    String                     @id @default(uuid()) @db.Uuid
+  organizationId        String                     @db.Uuid
+  idempotencyKey        String?                    @db.VarChar(128)
+  planId                String                     @db.Uuid
+  provider              BillingProvider
+  billingCycle          BillingCycle
+  status                BillingSubscriptionStatus @default(ACTIVE)
+  providerSubscriptionId String?                   @db.VarChar(128)
+  providerCustomerId    String?                    @db.VarChar(128)
+  currentPeriodStart    DateTime                   @db.Timestamptz(6)
+  currentPeriodEnd      DateTime                   @db.Timestamptz(6)
+  trialEndAt            DateTime?                  @db.Timestamptz(6)
+  graceEndsAt           DateTime?                  @db.Timestamptz(6)
+  cancelAt              DateTime?                  @db.Timestamptz(6)
+  cancelledAt           DateTime?                  @db.Timestamptz(6)
+  suspendedAt           DateTime?                  @db.Timestamptz(6)
+  reactivatedAt         DateTime?                  @db.Timestamptz(6)
+  createdAt             DateTime                   @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime                   @updatedAt @db.Timestamptz(6)
+  organization          Organization               @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  plan                  BillingPlan                @relation(fields: [planId], references: [id], onDelete: Restrict)
+  paymentIntents        BillingPaymentIntent[]
+  transactions          BillingTransaction[]
+  refunds               BillingRefund[]
+  invoices              BillingInvoice[]
+
+  @@unique([organizationId])
+  @@unique([organizationId, idempotencyKey])
+  @@index([provider, status])
+  @@index([status, currentPeriodEnd])
+  @@index([providerSubscriptionId])
+}
+
+model BillingPaymentIntent {
+  id                 String              @id @default(uuid()) @db.Uuid
+  organizationId     String              @db.Uuid
+  subscriptionId     String?             @db.Uuid
+  provider           BillingProvider
+  internalReference  String              @unique @db.VarChar(128)
+  providerOrderId    String?             @db.VarChar(128)
+  providerReference  String?             @db.VarChar(128)
+  amountMinor        BigInt
+  currency           String              @db.Char(3)
+  status             BillingPaymentStatus @default(CREATED)
+  expiresAt          DateTime            @db.Timestamptz(6)
+  completedAt        DateTime?           @db.Timestamptz(6)
+  idempotencyKey     String              @db.VarChar(128)
+  createdAt          DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime            @updatedAt @db.Timestamptz(6)
+  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription       BillingSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  transactions       BillingTransaction[]
+
+  @@unique([organizationId, idempotencyKey])
+  @@index([provider, providerOrderId])
+  @@index([organizationId, status, createdAt])
+}
+
+model BillingTransaction {
+  id                  String                  @id @default(uuid()) @db.Uuid
+  organizationId      String                  @db.Uuid
+  intentId            String?                 @db.Uuid
+  subscriptionId      String?                 @db.Uuid
+  provider            BillingProvider
+  providerTransactionId String?                @db.VarChar(128)
+  internalReference   String                  @unique @db.VarChar(128)
+  transactionType     String                  @db.VarChar(32)
+  status              BillingTransactionStatus @default(PENDING)
+  amountMinor         BigInt
+  currency            String                  @db.Char(3)
+  feeMinor            BigInt                  @default(0)
+  settlementCurrency  String?                 @db.Char(3)
+  settlementMinor     BigInt?
+  exchangeRate        Decimal?                @db.Decimal(20, 8)
+  reconciledAt        DateTime?                @db.Timestamptz(6)
+  providerPayloadHash String?                 @db.Char(64)
+  createdAt           DateTime                @default(now()) @db.Timestamptz(6)
+  updatedAt           DateTime                @updatedAt @db.Timestamptz(6)
+  organization        Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  intent              BillingPaymentIntent?   @relation(fields: [intentId], references: [id], onDelete: SetNull)
+  subscription        BillingSubscription?    @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  refunds             BillingRefund[]
+
+  @@unique([provider, providerTransactionId])
+  @@index([organizationId, status, createdAt])
+  @@index([provider, status, reconciledAt])
+}
+
+model BillingRefund {
+  id                 String             @id @default(uuid()) @db.Uuid
+  organizationId     String             @db.Uuid
+  transactionId      String             @db.Uuid
+  subscriptionId     String?            @db.Uuid
+  provider           BillingProvider
+  providerRefundId   String?            @db.VarChar(128)
+  internalReference  String             @unique @db.VarChar(128)
+  amountMinor        BigInt
+  currency           String             @db.Char(3)
+  status             BillingRefundStatus @default(REQUESTED)
+  reasonCode         String             @db.VarChar(80)
+  requestedById      String?            @db.Uuid
+  providerPayloadHash String?            @db.Char(64)
+  processedAt        DateTime?           @db.Timestamptz(6)
+  createdAt          DateTime           @default(now()) @db.Timestamptz(6)
+  updatedAt          DateTime           @updatedAt @db.Timestamptz(6)
+  organization       Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  transaction        BillingTransaction  @relation(fields: [transactionId], references: [id], onDelete: Restrict)
+  subscription       BillingSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+
+  @@unique([provider, providerRefundId])
+  @@index([organizationId, status, createdAt])
+  @@index([provider, status])
+}
+
+model BillingInvoice {
+  id                String              @id @default(uuid()) @db.Uuid
+  organizationId    String              @db.Uuid
+  subscriptionId    String?             @db.Uuid
+  invoiceNumber     String              @unique @db.VarChar(64)
+  currency          String              @db.Char(3)
+  subtotalMinor     BigInt
+  taxMinor          BigInt              @default(0)
+  totalMinor        BigInt
+  status            BillingInvoiceStatus @default(DRAFT)
+  issuedAt          DateTime?            @db.Timestamptz(6)
+  dueAt             DateTime?            @db.Timestamptz(6)
+  paidAt            DateTime?            @db.Timestamptz(6)
+  voidedAt          DateTime?            @db.Timestamptz(6)
+  pdfObjectKey      String?             @db.VarChar(512)
+  billingName       String?             @db.VarChar(200)
+  billingAddressJson Json?
+  taxDetailsJson    Json?
+  createdAt         DateTime            @default(now()) @db.Timestamptz(6)
+  updatedAt         DateTime            @updatedAt @db.Timestamptz(6)
+  organization      Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  subscription      BillingSubscription? @relation(fields: [subscriptionId], references: [id], onDelete: SetNull)
+  lines             BillingInvoiceLine[]
+
+  @@index([organizationId, status, issuedAt])
+  @@index([organizationId, invoiceNumber])
+}
+
+model BillingInvoiceLine {
+  id           String         @id @default(uuid()) @db.Uuid
+  invoiceId    String         @db.Uuid
+  description  String         @db.VarChar(500)
+  quantity     Decimal        @db.Decimal(20, 6)
+  unitMinor    BigInt
+  subtotalMinor BigInt
+  taxMinor     BigInt         @default(0)
+  totalMinor   BigInt
+  taxCode      String?        @db.VarChar(64)
+  invoice      BillingInvoice @relation(fields: [invoiceId], references: [id], onDelete: Cascade)
+
+  @@index([invoiceId])
+}
+
+model BillingUsageEvent {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  meter          BillingUsageMeter
+  eventKey       String           @db.VarChar(128)
+  quantity       Decimal          @db.Decimal(20, 6)
+  unit           String           @db.VarChar(32)
+  occurredAt     DateTime         @db.Timestamptz(6)
+  sourceSystem   String           @db.VarChar(80)
+  sourceReference String?         @db.VarChar(128)
+  createdAt      DateTime         @default(now()) @db.Timestamptz(6)
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, eventKey])
+  @@index([organizationId, meter, occurredAt])
+  @@index([occurredAt])
+}
+
+model BillingUsageAggregate {
+  id             String           @id @default(uuid()) @db.Uuid
+  organizationId String           @db.Uuid
+  meter          BillingUsageMeter
+  periodStart    DateTime         @db.Timestamptz(6)
+  periodEnd      DateTime         @db.Timestamptz(6)
+  quantity       Decimal          @db.Decimal(20, 6)
+  unit           String           @db.VarChar(32)
+  finalizedAt    DateTime?        @db.Timestamptz(6)
+  createdAt      DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime         @updatedAt @db.Timestamptz(6)
+  organization   Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, meter, periodStart, periodEnd], map: "BillingUsageAggregate_org_meter_period_key")
+  @@index([organizationId, periodStart, periodEnd])
+}
+
+model BillingMeterSyncRun {
+  id               String           @id @default(uuid()) @db.Uuid
+  organizationId   String           @db.Uuid
+  trigger          String           @db.VarChar(32)
+  status           String           @db.VarChar(24)
+  periodsProcessed Int              @default(0)
+  eventsCreated    Int              @default(0)
+  eventsUpdated    Int              @default(0)
+  eventsUnchanged  Int              @default(0)
+  lagMinutes       Int?
+  errorCode        String?          @db.VarChar(80)
+  startedAt        DateTime         @default(now()) @db.Timestamptz(6)
+  completedAt      DateTime?        @db.Timestamptz(6)
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, startedAt], map: "BillingMeterSyncRun_org_started_idx")
+}
+
+model BillingReconciliationRun {
+  id               String           @id @default(uuid()) @db.Uuid
+  organizationId   String           @db.Uuid
+  trigger          String           @db.VarChar(32)
+  status           String           @db.VarChar(24)
+  periodsChecked   Int              @default(0)
+  discrepancies    Int              @default(0)
+  eventsRepaired   Int              @default(0)
+  aggregatesChecked Int             @default(0)
+  aggregatesRepaired Int            @default(0)
+  detailsJson      Json?
+  errorCode        String?          @db.VarChar(80)
+  startedAt        DateTime         @default(now()) @db.Timestamptz(6)
+  completedAt      DateTime?        @db.Timestamptz(6)
+  organization     Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, startedAt], map: "BillingReconciliationRun_org_started_idx")
+}
+
+model AlertRule {
+  id                    String           @id @default(uuid()) @db.Uuid
+  organizationId        String?          @db.Uuid
+  scope                 String           @db.VarChar(16)
+  name                  String           @db.VarChar(120)
+  signal                String           @db.VarChar(48)
+  comparator            String           @db.VarChar(8)
+  threshold             Decimal          @db.Decimal(20, 6)
+  recoveryThreshold     Decimal?         @db.Decimal(20, 6)
+  severity              String           @db.VarChar(16)
+  windowMinutes         Int              @default(5)
+  evaluationIntervalSec Int              @default(60)
+  cooldownMinutes       Int              @default(15)
+  escalationAfterMinutes Int             @default(60)
+  escalationLevels      Int?
+  escalationIntervalMinutes Int?
+  notify                Boolean          @default(true)
+  enabled               Boolean          @default(true)
+  createdById           String?          @db.Uuid
+  createdAt             DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt             DateTime         @updatedAt @db.Timestamptz(6)
+  organization          Organization?    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy             User?            @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  incidents             AlertIncident[]
+  evaluations           AlertEvaluation[]
+
+  @@index([organizationId, enabled], map: "AlertRule_org_enabled_idx")
+  @@index([scope, enabled], map: "AlertRule_scope_enabled_idx")
+}
+
+model AlertIncident {
+  id              String           @id @default(uuid()) @db.Uuid
+  ruleId          String           @db.Uuid
+  organizationId  String?          @db.Uuid
+  scope           String           @db.VarChar(16)
+  fingerprint     String           @db.VarChar(160)
+  status          String           @db.VarChar(16)
+  severity        String           @db.VarChar(16)
+  title           String           @db.VarChar(200)
+  observedValue   Decimal?         @db.Decimal(20, 6)
+  threshold       Decimal          @db.Decimal(20, 6)
+  signal          String           @db.VarChar(48)
+  firstSeenAt     DateTime         @default(now()) @db.Timestamptz(6)
+  lastSeenAt      DateTime         @default(now()) @db.Timestamptz(6)
+  acknowledgedAt  DateTime?
+  acknowledgedById String?         @db.Uuid
+  resolvedAt      DateTime?
+  escalatedAt     DateTime?
+  escalationLevel Int              @default(0)
+  suppressedUntil DateTime?
+  createdAt       DateTime         @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime         @updatedAt @db.Timestamptz(6)
+  rule            AlertRule        @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+  organization    Organization?    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  acknowledgedBy  User?            @relation(fields: [acknowledgedById], references: [id], onDelete: SetNull)
+  notifications   AlertNotification[]
+
+  @@index([organizationId, status, lastSeenAt], map: "AlertIncident_org_status_seen_idx")
+  @@index([scope, status, lastSeenAt], map: "AlertIncident_scope_status_seen_idx")
+  @@index([ruleId, status], map: "AlertIncident_rule_status_idx")
+}
+
+model AlertNotification {
+  id              String        @id @default(uuid()) @db.Uuid
+  incidentId      String        @db.Uuid
+  kind            String        @db.VarChar(24)
+  channel         String        @db.VarChar(16)
+  recipient       String        @db.VarChar(320)
+  status          String        @db.VarChar(16)
+  attemptCount    Int           @default(0)
+  emailMessageId  String?       @db.Uuid
+  lastErrorCode   String?       @db.VarChar(80)
+  createdAt       DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime      @updatedAt @db.Timestamptz(6)
+  incident        AlertIncident @relation(fields: [incidentId], references: [id], onDelete: Cascade)
+
+  @@index([incidentId, createdAt], map: "AlertNotification_incident_created_idx")
+  @@index([status, createdAt], map: "AlertNotification_status_created_idx")
+}
+
+model AlertEvaluation {
+  id              String    @id @default(uuid()) @db.Uuid
+  ruleId          String    @db.Uuid
+  organizationId  String?   @db.Uuid
+  scope           String    @db.VarChar(16)
+  signal          String    @db.VarChar(48)
+  observedValue   Decimal?  @db.Decimal(20, 6)
+  threshold       Decimal   @db.Decimal(20, 6)
+  breached        Boolean
+  unavailable     Boolean   @default(false)
+  incidentId      String?   @db.Uuid
+  evaluatedAt     DateTime  @default(now()) @db.Timestamptz(6)
+  rule            AlertRule @relation(fields: [ruleId], references: [id], onDelete: Cascade)
+
+  @@index([ruleId, evaluatedAt], map: "AlertEvaluation_rule_evaluated_idx")
+  @@index([organizationId, evaluatedAt], map: "AlertEvaluation_org_evaluated_idx")
+}
+
+model HostMetricSample {
+  id            String   @id @default(uuid()) @db.Uuid
+  scope         String   @db.VarChar(16)
+  subject       String   @db.VarChar(64)
+  metric        String   @db.VarChar(48)
+  value         Decimal  @db.Decimal(20, 6)
+  unit          String   @db.VarChar(16)
+  labelsJson    Json?
+  collectedAt   DateTime @db.Timestamptz(6)
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+
+  @@unique([scope, subject, metric, collectedAt], map: "HostMetricSample_scope_subject_metric_time_key")
+  @@index([scope, subject, metric, collectedAt], map: "HostMetricSample_scope_subject_metric_time_idx")
+  @@index([collectedAt], map: "HostMetricSample_collectedAt_idx")
+}
+
+model HostCollectionRun {
+  id             String    @id @default(uuid()) @db.Uuid
+  trigger        String    @db.VarChar(32)
+  status         String    @db.VarChar(16)
+  samplesWritten Int       @default(0)
+  failuresJson   Json?
+  startedAt      DateTime  @default(now()) @db.Timestamptz(6)
+  completedAt    DateTime?
+
+  @@index([startedAt], map: "HostCollectionRun_startedAt_idx")
+}
+
+model StorageNode {
+  id              String    @id @db.Uuid
+  name            String    @db.VarChar(120)
+  endpoint        String    @db.VarChar(512)
+  status          String    @db.VarChar(16)
+  enabled         Boolean   @default(true)
+  credentialRef   String?   @db.VarChar(128)
+  lastSeenAt      DateTime?
+  lastHealthyAt   DateTime?
+  consecutiveFailures Int   @default(0)
+  capacityBytes   BigInt?
+  usedBytes       BigInt?
+  objectCount     BigInt?
+  capacityObservedAt DateTime?
+  backoffBaseMs   Int?
+  backoffMaxMs    Int?
+  maxAttempts     Int?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  tasks           StorageReplicationTask[]
+  healthEvents    StorageNodeHealthEvent[]
+  recoveryTasks   StorageRecoveryTask[]
+
+  @@index([status, enabled], map: "StorageNode_status_enabled_idx")
+}
+
+model StorageNodeHealthEvent {
+  id                  String    @id @default(uuid()) @db.Uuid
+  nodeId              String    @db.Uuid
+  previousStatus      String    @db.VarChar(16)
+  newStatus           String    @db.VarChar(16)
+  consecutiveFailures Int
+  probeStatus         String    @db.VarChar(64)
+  createdAt           DateTime  @default(now()) @db.Timestamptz(6)
+  node                StorageNode @relation(fields: [nodeId], references: [id], onDelete: Cascade)
+
+  @@index([nodeId, createdAt], map: "StorageNodeHealthEvent_node_created_idx")
+}
+
+model StorageRecoveryTask {
+  id              String    @id @default(uuid()) @db.Uuid
+  organizationId  String    @db.Uuid
+  bucketId        String    @db.Uuid
+  objectId        String    @db.Uuid
+  nativeObjectId  String    @db.Char(64)
+  generation      Int
+  fencingToken    Int
+  bodySha256      String    @db.Char(64)
+  bodyLength      BigInt
+  targetNodeId    String    @db.Uuid
+  kind            String    @db.VarChar(16)
+  reason          String    @db.VarChar(32)
+  requestId       String    @unique @db.VarChar(64)
+  status          String    @db.VarChar(16)
+  attemptCount    Int       @default(0)
+  nextAttemptAt   DateTime?
+  lastErrorCode   String?   @db.VarChar(80)
+  verifiedAt      DateTime?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  targetNode      StorageNode @relation(fields: [targetNodeId], references: [id], onDelete: Cascade)
+
+  @@unique([targetNodeId, nativeObjectId, generation, kind], map: "StorageRecoveryTask_target_object_gen_kind_key")
+  @@index([status, nextAttemptAt], map: "StorageRecoveryTask_status_next_idx")
+  @@index([organizationId, createdAt], map: "StorageRecoveryTask_org_created_idx")
+}
+
+model StorageReplicationTask {
+  id              String    @id @default(uuid()) @db.Uuid
+  organizationId  String    @db.Uuid
+  bucketId        String    @db.Uuid
+  objectId        String    @db.Uuid
+  nativeObjectId  String    @db.Char(64)
+  operation       String    @db.VarChar(16)
+  generation      Int
+  fencingToken    Int
+  bodySha256      String    @db.Char(64)
+  bodyLength      BigInt
+  targetNodeId    String    @db.Uuid
+  requestId       String    @unique @db.VarChar(64)
+  status          String    @db.VarChar(16)
+  attemptCount    Int       @default(0)
+  nextAttemptAt   DateTime?
+  lastErrorCode   String?   @db.VarChar(80)
+  acknowledgedAt  DateTime?
+  verifiedAt      DateTime?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt       DateTime  @updatedAt @db.Timestamptz(6)
+  targetNode      StorageNode @relation(fields: [targetNodeId], references: [id], onDelete: Cascade)
+
+  @@unique([targetNodeId, nativeObjectId, generation, operation], map: "StorageReplicationTask_target_object_gen_op_key")
+  @@index([status, nextAttemptAt], map: "StorageReplicationTask_status_next_idx")
+  @@index([organizationId, createdAt], map: "StorageReplicationTask_org_created_idx")
+  @@index([targetNodeId, status], map: "StorageReplicationTask_target_status_idx")
+}
+
+model StorageHealthSnapshot {
+  id                     String   @id @default(uuid()) @db.Uuid
+  trigger                String   @db.VarChar(32)
+  available              Boolean
+  initialized            Boolean
+  usedBytes              BigInt   @default(0)
+  maximumBytes           BigInt   @default(0)
+  utilizationPercent     Decimal? @db.Decimal(20, 6)
+  objectCount            BigInt   @default(0)
+  corruptObjectCount     BigInt   @default(0)
+  dbObjectCount          BigInt   @default(0)
+  dbTotalBytes           BigInt   @default(0)
+  missingObjectCount     BigInt   @default(0)
+  metadataMismatchCount  BigInt   @default(0)
+  interruptedMultipartCount BigInt @default(0)
+  staleMultipartCount    BigInt   @default(0)
+  versionInconsistentCount BigInt @default(0)
+  replicationStatus      String   @db.VarChar(32)
+  readLatencyMs          Decimal? @db.Decimal(20, 6)
+  writeLatencyMs         Decimal? @db.Decimal(20, 6)
+  readFailureCount       BigInt   @default(0)
+  writeFailureCount      BigInt   @default(0)
+  failuresJson           Json?
+  collectedAt            DateTime @db.Timestamptz(6)
+  createdAt              DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([collectedAt], map: "StorageHealthSnapshot_collectedAt_idx")
+}
+
+model StorageIntegrityScan {
+  id               String    @id @default(uuid()) @db.Uuid
+  trigger          String    @db.VarChar(32)
+  status           String    @db.VarChar(16)
+  cursorObjectId   String?   @db.Uuid
+  scannedCount     Int       @default(0)
+  verifiedCount    Int       @default(0)
+  corruptCount     Int       @default(0)
+  missingCount     Int       @default(0)
+  metadataMismatchCount Int  @default(0)
+  orphanCount      Int       @default(0)
+  errorCount       Int       @default(0)
+  supersededScannedCount Int @default(0)
+  supersededVerifiedCount Int @default(0)
+  tombstonedCount  Int       @default(0)
+  batchSize        Int       @default(100)
+  startedAt        DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt        DateTime  @updatedAt @db.Timestamptz(6)
+  completedAt      DateTime?
+  findings         StorageIntegrityFinding[]
+
+  @@index([status, startedAt], map: "StorageIntegrityScan_status_started_idx")
+}
+
+model StorageIntegrityFinding {
+  id             String   @id @default(uuid()) @db.Uuid
+  scanId         String   @db.Uuid
+  organizationId String   @db.Uuid
+  bucketId       String   @db.Uuid
+  objectId       String   @db.Uuid
+  nativeObjectId String   @db.Char(64)
+  kind           String   @db.VarChar(32)
+  detail         String?  @db.VarChar(300)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  scan           StorageIntegrityScan @relation(fields: [scanId], references: [id], onDelete: Cascade)
+
+  @@index([scanId, kind], map: "StorageIntegrityFinding_scan_kind_idx")
+  @@index([organizationId, createdAt], map: "StorageIntegrityFinding_org_created_idx")
+}
+
+model BillingWebhookEvent {
+  id                 String             @id @default(uuid()) @db.Uuid
+  provider           BillingProvider
+  eventId            String             @db.VarChar(128)
+  payloadHash        String             @db.Char(64)
+  signatureVerified  Boolean            @default(false)
+  status             BillingWebhookStatus @default(RECEIVED)
+  attemptCount       Int                @default(0)
+  lastErrorCode      String?            @db.VarChar(80)
+  receivedAt         DateTime           @default(now()) @db.Timestamptz(6)
+  processedAt        DateTime?          @db.Timestamptz(6)
+
+  @@unique([provider, eventId])
+  @@index([provider, status, receivedAt])
 }
 
 model RateLimitEvent {
@@ -2673,4 +3854,206 @@ model ApiAbuseEvent {
   @@index([organizationId, hostname, createdAt], map: "ApiAbuseEvent_hostname_created_idx")
   @@index([policyId, createdAt], map: "ApiAbuseEvent_policy_created_idx")
   @@index([createdAt])
+}
+
+enum StorageBucketVisibility {
+  PRIVATE
+  PUBLIC_READ
+}
+
+model StorageBucket {
+  id             String                @id @default(uuid()) @db.Uuid
+  organizationId String                @db.Uuid
+  name           String                @db.VarChar(63)
+  visibility     StorageBucketVisibility @default(PRIVATE)
+  quotaBytes     BigInt                @default(10737418240)
+  corsJson       Json                  @default("[]") @db.JsonB
+  lifecycleJson  Json                  @default("[]") @db.JsonB
+  versioningEnabled Boolean            @default(false)
+  createdById    String?               @db.Uuid
+  createdAt      DateTime              @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime              @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime?             @db.Timestamptz(6)
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy      User?                 @relation(fields: [createdById], references: [id], onDelete: SetNull)
+  objects        StorageObject[]
+  multipartUploads StorageMultipartUpload[]
+  signedUrls     StorageSignedUrl[]
+  usageSnapshots StorageUsageSnapshot[]
+  transferMinutes StorageTransferMinute[]
+
+  @@unique([organizationId, name], map: "StorageBucket_org_name_key")
+  @@unique([organizationId, id], map: "StorageBucket_org_id_key")
+  @@index([organizationId, deletedAt])
+}
+
+model StorageObject {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  bucketId       String        @db.Uuid
+  key            String        @db.VarChar(1024)
+  nativeObjectId String        @db.Char(64)
+  generation     Int
+  fencingToken   Int
+  sizeBytes      BigInt
+  sha256         String        @db.Char(64)
+  contentType    String        @default("application/octet-stream") @db.VarChar(255)
+  etag           String        @db.VarChar(128)
+  metadataJson   Json          @default("{}") @db.JsonB
+  isLatest       Boolean       @default(true)
+  createdById    String?       @db.Uuid
+  createdAt      DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime      @updatedAt @db.Timestamptz(6)
+  deletedAt      DateTime?     @db.Timestamptz(6)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         StorageBucket @relation(fields: [organizationId, bucketId], references: [organizationId, id], onDelete: Cascade, map: "StorageObject_bucket_fkey")
+  createdBy      User?         @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@unique([bucketId, key, generation], map: "StorageObject_bucket_key_generation_key")
+  @@index([organizationId, bucketId, key])
+  @@index([organizationId, deletedAt])
+}
+
+model StorageMultipartUpload {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  bucketId       String        @db.Uuid
+  key            String        @db.VarChar(1024)
+  nativeUploadId String        @db.Char(64)
+  status         String        @default("INITIATED") @db.VarChar(32)
+  contentType    String        @default("application/octet-stream") @db.VarChar(255)
+  metadataJson   Json          @default("{}") @db.JsonB
+  createdById    String?       @db.Uuid
+  createdAt      DateTime      @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime      @updatedAt @db.Timestamptz(6)
+  completedAt    DateTime?     @db.Timestamptz(6)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         StorageBucket @relation(fields: [organizationId, bucketId], references: [organizationId, id], onDelete: Cascade, map: "StorageMultipartUpload_bucket_fkey")
+  createdBy      User?         @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, bucketId, status])
+  @@index([organizationId, createdAt])
+}
+
+model StorageSignedUrl {
+  id             String        @id @default(uuid()) @db.Uuid
+  organizationId String        @db.Uuid
+  bucketId       String        @db.Uuid
+  objectKey      String        @db.VarChar(1024)
+  tokenHash      String        @unique @db.Char(64)
+  operation      String        @db.VarChar(16)
+  expiresAt      DateTime      @db.Timestamptz(6)
+  createdById    String?       @db.Uuid
+  createdAt      DateTime      @default(now()) @db.Timestamptz(6)
+  revokedAt      DateTime?     @db.Timestamptz(6)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         StorageBucket @relation(fields: [organizationId, bucketId], references: [organizationId, id], onDelete: Cascade, map: "StorageSignedUrl_bucket_fkey")
+  createdBy      User?         @relation(fields: [createdById], references: [id], onDelete: SetNull)
+
+  @@index([organizationId, bucketId, expiresAt])
+  @@index([expiresAt])
+}
+
+model StorageUsageCounter {
+  organizationId String       @id @db.Uuid
+  bucketCount    Int          @default(0)
+  objectCount    BigInt       @default(0)
+  totalBytes     BigInt       @default(0)
+  updatedAt      DateTime     @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+model ProxyTrafficRollup {
+  id                       String   @id @default(uuid()) @db.Uuid
+  organizationId           String   @db.Uuid
+  proxyApplicationId       String   @db.Uuid
+  granularity              String   @db.VarChar(8)
+  periodStart              DateTime @db.Timestamptz(6)
+  hostname                 String   @db.VarChar(253)
+  method                   String   @db.VarChar(10)
+  statusCode               Int
+  cacheStatus              String   @db.VarChar(8)
+  requestCount             BigInt   @default(0)
+  incomingBytes            BigInt   @default(0)
+  outgoingBytes            BigInt   @default(0)
+  originLatencyTotalMs     BigInt   @default(0)
+  originLatencyCount       BigInt   @default(0)
+  processingLatencyTotalMs BigInt   @default(0)
+  processingLatencyCount   BigInt   @default(0)
+  createdAt                DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt                DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  organization             Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  application              ProxyApplication @relation(fields: [organizationId, proxyApplicationId], references: [organizationId, id], onDelete: Cascade)
+
+  @@unique([organizationId, proxyApplicationId, granularity, periodStart, hostname, method, statusCode, cacheStatus], map: "ProxyTrafficRollup_scope_period_dimensions_key")
+  @@index([organizationId, proxyApplicationId, granularity, periodStart], map: "ProxyTrafficRollup_scope_granularity_period_idx")
+  @@index([organizationId, granularity, periodStart], map: "ProxyTrafficRollup_org_granularity_period_idx")
+}
+
+model DnsQueryMinute {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  zoneName       String   @db.VarChar(253)
+  bucketAt       DateTime @db.Timestamptz(6)
+  queryType      String   @db.VarChar(16)
+  rcode          String   @db.VarChar(16)
+  queryCount     BigInt   @default(0)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, zoneName, bucketAt, queryType, rcode], map: "DnsQueryMinute_scope_bucket_dimensions_key")
+  @@index([organizationId, bucketAt], map: "DnsQueryMinute_org_bucket_idx")
+  @@index([bucketAt], map: "DnsQueryMinute_bucket_idx")
+}
+
+model ApiUsageMinute {
+  id            String   @id @default(uuid()) @db.Uuid
+  organizationId String  @db.Uuid
+  bucketAt      DateTime @db.Timestamptz(6)
+  routeGroup    String   @db.VarChar(128)
+  method        String   @db.VarChar(10)
+  statusClass   String   @db.VarChar(8)
+  requestCount  BigInt   @default(0)
+  latencyTotalMs BigInt  @default(0)
+  latencyCount  BigInt   @default(0)
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  organization  Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@unique([organizationId, bucketAt, routeGroup, method, statusClass], map: "ApiUsageMinute_scope_bucket_dimensions_key")
+  @@index([organizationId, bucketAt], map: "ApiUsageMinute_org_bucket_idx")
+}
+
+model StorageUsageSnapshot {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  bucketId       String   @db.Uuid
+  capturedAt     DateTime @db.Timestamptz(6)
+  objectCount    BigInt   @default(0)
+  totalBytes     BigInt   @default(0)
+  versionCount   BigInt   @default(0)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         StorageBucket @relation(fields: [organizationId, bucketId], references: [organizationId, id], onDelete: Cascade, map: "StorageUsageSnapshot_bucket_fkey")
+
+  @@unique([bucketId, capturedAt], map: "StorageUsageSnapshot_bucket_captured_key")
+  @@index([organizationId, bucketId, capturedAt], map: "StorageUsageSnapshot_org_bucket_captured_idx")
+}
+
+model StorageTransferMinute {
+  id             String   @id @default(uuid()) @db.Uuid
+  organizationId String   @db.Uuid
+  bucketId       String   @db.Uuid
+  bucketAt       DateTime @db.Timestamptz(6)
+  operation      String   @db.VarChar(16)
+  requestCount   BigInt   @default(0)
+  bytesTotal     BigInt   @default(0)
+  createdAt      DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt      DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  bucket         StorageBucket @relation(fields: [organizationId, bucketId], references: [organizationId, id], onDelete: Cascade, map: "StorageTransferMinute_bucket_fkey")
+
+  @@unique([organizationId, bucketId, bucketAt, operation], map: "StorageTransferMinute_scope_bucket_dimensions_key")
+  @@index([organizationId, bucketAt], map: "StorageTransferMinute_org_bucket_idx")
 }

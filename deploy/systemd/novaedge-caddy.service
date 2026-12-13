@@ -1,0 +1,27 @@
+[Unit]
+Description=NOVAEDGE Caddy (public HTTPS ingress, native binary)
+After=network.target novaedge-web.service novaedge-api.service
+Wants=novaedge-web.service novaedge-api.service
+
+[Service]
+Type=simple
+User=novaedge
+Group=novaedge
+WorkingDirectory=/opt/novaedge
+EnvironmentFile=/etc/novaedge/caddy.env
+ExecStart=/usr/bin/caddy run --environ --config /opt/novaedge/Caddyfile.production --adapter caddyfile
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/caddy /var/log/novaedge
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

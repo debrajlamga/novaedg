@@ -217,9 +217,11 @@ export function BotManagementDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = policies.find((policy) => policy.id === selectedPolicyId);
       const data = await apiRequest<{ policy: BotPolicy }>(
         `/proxy-applications/${applicationId}/bots/policies?organizationId=${selectedOrganizationId}`,
         apiJson("PUT", {
+          ...(currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
           hostname: hostname.trim() || null,
           enabled,
           defaultAction,
@@ -266,9 +268,13 @@ export function BotManagementDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = policies.find((policy) => policy.id === selectedPolicyId);
       const result = await apiRequest<{ policy: BotPolicy }>(
         `/proxy-applications/${applicationId}/bots/policies/${selectedPolicyId}/rollback?organizationId=${selectedOrganizationId}`,
-        apiJson("POST", { version }),
+        apiJson("POST", {
+          version,
+          ...(currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
+        }),
       );
       setMessage(`Restored v${version} as policy v${result.policy.version}; runtime activation is pending.`);
       await load(applicationId);
@@ -427,11 +433,13 @@ export function BotManagementDashboard() {
             {selectedPolicyId && (
               <div>
                 {policies.filter((policy) => policy.id === selectedPolicyId).map((policy) => (
-                  <p key={policy.id}>
-                    Status: <strong>{policy.status}</strong> · Runtime generation: {policy.runtimeGeneration ?? "—"}
-                    {policy.failureCode ? ` · ${policy.failureCode}` : ""}
-                    {policy.runtimeHash ? " · acknowledged hash present" : " · no runtime hash"}
-                  </p>
+                  <div key={policy.id}>
+                    <p>Saved: v{policy.version}</p>
+                    <p>Pending: {policy.status === "PENDING" ? "awaiting runtime acknowledgement" : "no"}</p>
+                    <p>Active: {policy.status === "ACTIVE" ? `acknowledged${policy.runtimeGeneration ? ` · generation ${policy.runtimeGeneration}` : ""}` : "no"}</p>
+                    <p>Failed: {policy.status === "FAILED" ? (policy.failureCode ?? "failed") : "no"}</p>
+                    <p>Unsupported: CAPTCHA and browser challenges are not provided; decisions are ALLOW, LOG, RATE_LIMIT, or BLOCK only.</p>
+                  </div>
                 ))}
                 <h3>Policy history</h3>
                 {versions.length === 0 ? <p>No saved versions loaded.</p> : (

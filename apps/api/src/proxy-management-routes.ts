@@ -69,6 +69,8 @@ const applicationUpdateSchema = z.object({
   cacheEnabled: z.boolean().optional(),
   cacheDefaultTtlSeconds: z.number().int().min(1).max(31_536_000).optional(),
   cacheMaxTtlSeconds: z.number().int().min(1).max(31_536_000).optional(),
+  cacheBrowserTtlSeconds: z.number().int().min(0).max(31_536_000).nullable().optional(),
+  cacheQueryStringMode: z.enum(["INCLUDE_SORTED", "IGNORE_ALL"]).optional(),
   cacheBypassPathPrefixes: cacheBypassPathPrefixesSchema.optional(),
   cacheBypassQueryKeys: cacheBypassQueryKeysSchema.optional(),
 }).refine((value) => Object.keys(value).length > 0, "At least one field is required");
@@ -516,6 +518,8 @@ export async function registerProxyManagementRoutes(
               ...(request.body.cacheEnabled !== undefined ? { cacheEnabled: request.body.cacheEnabled } : {}),
               ...(request.body.cacheDefaultTtlSeconds !== undefined ? { cacheDefaultTtlSeconds: request.body.cacheDefaultTtlSeconds } : {}),
               ...(request.body.cacheMaxTtlSeconds !== undefined ? { cacheMaxTtlSeconds: request.body.cacheMaxTtlSeconds } : {}),
+              ...(request.body.cacheBrowserTtlSeconds !== undefined ? { cacheBrowserTtlSeconds: request.body.cacheBrowserTtlSeconds } : {}),
+              ...(request.body.cacheQueryStringMode !== undefined ? { cacheQueryStringMode: request.body.cacheQueryStringMode } : {}),
               ...(request.body.cacheBypassPathPrefixes !== undefined ? { cacheBypassPathPrefixes: request.body.cacheBypassPathPrefixes } : {}),
               ...(request.body.cacheBypassQueryKeys !== undefined ? { cacheBypassQueryKeys: request.body.cacheBypassQueryKeys } : {}),
             },

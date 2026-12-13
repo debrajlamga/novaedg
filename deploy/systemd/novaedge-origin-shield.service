@@ -1,0 +1,25 @@
+[Unit]
+Description=NOVAEDGE Origin Shield (optional, per shield host)
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=novaedge
+Group=novaedge
+WorkingDirectory=/opt/novaedge
+EnvironmentFile=/etc/novaedge/origin-shield.env
+ExecStart=/usr/bin/node apps/api/dist/origin-shield-main.js
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/novaedge/storage /var/log/novaedge
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

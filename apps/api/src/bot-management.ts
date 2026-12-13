@@ -121,7 +121,11 @@ function isApprovedHostname(hostname: string, crawler: string): boolean {
 }
 
 function normalizedIp(address: string): string {
-  return ipaddr.process(address).toString().toLowerCase();
+  try {
+    return ipaddr.process(address).toString().toLowerCase();
+  } catch {
+    return address.trim().toLowerCase();
+  }
 }
 
 export class ForwardConfirmedCrawlerVerifier {

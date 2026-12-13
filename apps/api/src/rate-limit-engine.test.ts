@@ -79,6 +79,47 @@ test("rate-limit evaluation delegates one derived identity to shared storage", a
   assert.equal(observedKey.length, 64);
 });
 
+test("source IP keys normalize IPv4-mapped and IPv6 textual forms", () => {
+  const identity = { organizationId: policy.organizationId, endpoint: "/api/v1/test" };
+  const keyFor = (sourceIp: string) => deriveRateLimitKey(policy, { ...identity, sourceIp }, "test-secret")?.key;
+  assert.equal(keyFor("::ffff:192.0.2.1"), keyFor("192.0.2.1"));
+  assert.equal(keyFor("2001:DB8::1"), keyFor("2001:db8::1"));
+  assert.equal(keyFor("2001:0db8:0000:0000:0000:0000:0000:0001"), keyFor("2001:db8::1"));
+  assert.notEqual(keyFor("192.0.2.1"), keyFor("192.0.2.2"));
+  assert.notEqual(keyFor("2001:db8::1"), keyFor("2001:db8::2"));
+});
+
+test("duplicate scopes do not change the derived key", () => {
+  const identity = { sourceIp: "192.0.2.1", organizationId: policy.organizationId, endpoint: "/api/v1/test" };
+  const single = deriveRateLimitKey(policy, identity, "test-secret")?.key;
+  const duplicated = deriveRateLimitKey(
+    { ...policy, scopeTypes: ["SOURCE_IP", "SOURCE_IP", "ORGANIZATION", "ORGANIZATION"] },
+    identity,
+    "test-secret",
+  )?.key;
+  assert.equal(duplicated, single);
+});
+
+test("malformed source IPs fall back without throwing and empty scopes skip evaluation", async () => {
+  const identity = { sourceIp: "not-an-ip", organizationId: policy.organizationId, endpoint: "/api/v1/test" };
+  assert.equal(typeof deriveRateLimitKey(policy, identity, "test-secret")?.key, "string");
+  let consumed = false;
+  const storage: RateLimitStorage = {
+    async consume() {
+      consumed = true;
+      return { allowed: true, remaining: 9, resetAt: new Date(), retryAfterAt: new Date(), limit: 10 };
+    },
+  };
+  const decision = await evaluateRateLimit(
+    { ...policy, scopeTypes: [] },
+    { sourceIp: "192.0.2.1", organizationId: policy.organizationId, endpoint: "/api/v1/test" },
+    "test-secret",
+    storage,
+  );
+  assert.equal(decision, null);
+  assert.equal(consumed, false);
+});
+
 test("rate-limit event paths drop query strings and redact high-entropy path segments", () => {
   assert.equal(
     normalizeRateLimitEventPath("/api/reset/5e884898da28047151d0e56f8dc62927/token?secret=hidden"),

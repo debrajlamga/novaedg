@@ -76,6 +76,51 @@ test("WAF supports BLOCK, LOG and ALLOW deterministic priority", () => {
   assert.equal(allowed.action, "ALLOW");
 });
 
+test("WAF LOG action is dry-run evaluation: it reports the would-be decision without blocking semantics", () => {
+  const rules: WafPolicyRuntime["rules"] = [
+    { id: "dry-run-sqli", version: 3, category: "SQLI", action: "LOG", priority: 10, literals: ["union select"] },
+  ];
+  const decision = inspectWafRequest(policy(rules), {
+    method: "GET", requestTarget: "/search?q=union%20select", headers: {},
+    correlationId: "test-dry-run",
+  });
+  assert.equal(decision.action, "LOG");
+  assert.equal(decision.ruleId, "dry-run-sqli");
+  assert.equal(decision.ruleVersion, 3);
+  assert.equal(decision.category, "SQLI");
+
+  const miss = inspectWafRequest(policy(rules), {
+    method: "GET", requestTarget: "/search?q=green-tea", headers: {},
+    correlationId: "test-dry-run-miss",
+  });
+  assert.equal(miss.action, "ALLOW");
+  assert.equal(miss.ruleId, null);
+});
+
+test("WAF priority decides between multiple matching rules deterministically", () => {
+  const rules: WafPolicyRuntime["rules"] = [
+    { id: "later-block", version: 1, category: "XSS", action: "BLOCK", priority: 20, literals: ["needle"] },
+    { id: "earlier-log", version: 2, category: "SQLI", action: "LOG", priority: 10, literals: ["needle"] },
+  ];
+  const decision = inspectWafRequest(policy(rules), {
+    method: "GET", requestTarget: "/?q=needle", headers: {},
+    correlationId: "test-priority",
+  });
+  assert.equal(decision.action, "LOG");
+  assert.equal(decision.ruleId, "earlier-log");
+
+  const reversed: WafPolicyRuntime["rules"] = [
+    { ...rules[0]!, priority: 5 },
+    { ...rules[1]!, priority: 50 },
+  ];
+  const blocked = inspectWafRequest(policy(reversed), {
+    method: "GET", requestTarget: "/?q=needle", headers: {},
+    correlationId: "test-priority-reversed",
+  });
+  assert.equal(blocked.action, "BLOCK");
+  assert.equal(blocked.ruleId, "later-block");
+});
+
 test("WAF disabled policy fails open only by explicit configuration", () => {
   const decision = inspectWafRequest(policy(defaultManagedWafRules(), false), {
     method: "GET", requestTarget: "/?q=<script>", headers: {},

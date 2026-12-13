@@ -1,0 +1,25 @@
+[Unit]
+Description=NOVAEDGE Backup Agent (base backup + WAL archiving)
+After=network.target postgresql.service
+Wants=postgresql.service
+
+[Service]
+Type=simple
+User=postgres
+Group=postgres
+WorkingDirectory=/opt/novaedge
+EnvironmentFile=/etc/novaedge/backup.env
+ExecStart=/usr/bin/node apps/api/scripts/backup-agent.mjs run
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=60
+KillSignal=SIGTERM
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/novaedge-backups /var/lib/novaedge-backup-state /var/lib/novaedge-backup-work /var/lib/novaedge-wal /var/log/novaedge
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

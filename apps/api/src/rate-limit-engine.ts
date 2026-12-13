@@ -1,5 +1,6 @@
 import { createHmac } from "node:crypto";
 import type { PrismaClient } from "./generated/prisma/client.js";
+import { normalizeFirewallNetwork } from "./firewall-ip.js";
 
 export type RateLimitAlgorithm = "SLIDING_WINDOW" | "TOKEN_BUCKET";
 export type RateLimitAction = "BLOCK" | "LOG";
@@ -71,17 +72,25 @@ export async function evaluateRateLimit(
   return { ...result, scopeType: derived.scopeType };
 }
 
+function normalizeSourceIpForKey(sourceIp: string): string {
+  try {
+    return normalizeFirewallNetwork(sourceIp).value;
+  } catch {
+    return sourceIp.trim().toLowerCase();
+  }
+}
+
 export function deriveRateLimitKey(
   policy: RateLimitPolicyConfig,
   identity: RateLimitIdentity,
   secret: string,
 ): { key: string; scopeType: RateLimitScope } | null {
   const values: string[] = [];
-  const orderedScopes = [...policy.scopeTypes].sort();
+  const orderedScopes = [...new Set(policy.scopeTypes)].sort();
   for (const scope of orderedScopes) {
     let value: string | undefined;
     switch (scope) {
-      case "SOURCE_IP": value = identity.sourceIp; break;
+      case "SOURCE_IP": value = identity.sourceIp === undefined ? undefined : normalizeSourceIpForKey(identity.sourceIp); break;
       case "USER": value = identity.userId; break;
       case "API_KEY": value = identity.apiKeyId; break;
       case "ORGANIZATION": value = identity.organizationId; break;

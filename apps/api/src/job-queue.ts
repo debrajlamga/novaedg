@@ -3,6 +3,7 @@ import { Prisma, type PrismaClient } from "./generated/prisma/client.js";
 import {
   assertQueueWorkerAuthenticated,
   requireQueueWorkerAuthenticated,
+  QueueWorkerAuthenticationError,
   type QueueWorkerCredentials,
 } from "./queue-worker-auth.js";
 import { z } from "zod";
@@ -28,6 +29,63 @@ const supportSlaPayload = z.object({
 const supportAttachmentScanPayload = z.object({
   attachmentId: z.uuid(),
 }).strict();
+const analyticsRollupPayload = z.object({
+  granularity: z.enum(["HOUR", "DAY"]),
+}).strict();
+const billingMeterSyncPayload = z.object({
+  granularity: z.enum(["HOUR", "DAY"]).default("HOUR"),
+}).strict();
+const billingReconciliationPayload = z.object({
+  granularity: z.enum(["HOUR", "DAY"]).default("HOUR"),
+  repair: z.boolean().default(true),
+}).strict();
+const alertEvaluationPayload = z.object({
+  scope: z.enum(["PLATFORM", "ORGANIZATION"]).default("PLATFORM"),
+}).strict();
+const alertNotificationDeliveryPayload = z.object({
+  notificationId: z.uuid(),
+}).strict();
+const hostMetricsCollectionPayload = z.object({
+  trigger: z.string().trim().min(1).max(32).default("job"),
+}).strict();
+const storageHealthCollectionPayload = z.object({
+  trigger: z.string().trim().min(1).max(32).default("job"),
+}).strict();
+const storageIntegrityScanPayload = z.object({
+  scanId: z.uuid().optional(),
+  batchSize: z.number().int().min(1).max(1000).default(100),
+  maxBatches: z.number().int().min(1).max(100).default(10),
+}).strict();
+const storageReplicationPayload = z.object({
+  taskId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+}).strict();
+const storageNodeHealthPayload = z.object({
+  trigger: z.string().trim().min(1).max(32).default("job"),
+}).strict();
+const storageRecoveryPayload = z.object({
+  taskId: z.uuid().optional(),
+  limit: z.number().int().min(1).max(100).default(20),
+}).strict();
+const storageRebalancePayload = z.object({
+  limit: z.number().int().min(1).max(100).default(20),
+}).strict();
+const nativeStorageReplicationPayload = z.object({
+  version: z.literal(1),
+  requestId: z.uuid(),
+  sourceNodeId: z.uuid(),
+  targetNodeId: z.uuid(),
+  organizationId: z.uuid(),
+  applicationId: z.uuid(),
+  objectId: z.string().regex(/^[a-f0-9]{64}$/u),
+  operation: z.enum(["PUT", "DELETE"]),
+  generation: z.number().int().safe().nonnegative(),
+  fencingToken: z.number().int().safe().nonnegative(),
+  bodySha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  bodyLength: z.number().int().safe().nonnegative().max(64 * 1024 * 1024),
+  configurationVersion: z.number().int().positive().optional(),
+  eligiblePeerNodeIds: z.array(z.uuid()).max(32).optional(),
+}).strict();
 
 export const queueJobTypes = [
   "DOMAIN_MONITOR",
@@ -36,15 +94,64 @@ export const queueJobTypes = [
   "MAIL_DELIVERY",
   "SUPPORT_SLA_CHECK",
   "SUPPORT_ATTACHMENT_SCAN",
+  "NATIVE_STORAGE_REPLICATION",
+  "ANALYTICS_ROLLUP",
+  "BILLING_METER_SYNC",
+  "BILLING_RECONCILIATION",
+  "ALERT_EVALUATION",
+  "ALERT_NOTIFICATION_DELIVERY",
+  "HOST_METRICS_COLLECTION",
+  "STORAGE_HEALTH_COLLECTION",
+  "STORAGE_INTEGRITY_SCAN",
+  "STORAGE_REPLICATION",
+  "STORAGE_NODE_HEALTH",
+  "STORAGE_RECOVERY",
+  "STORAGE_REBALANCE",
 ] as const;
 export type QueueJobType = (typeof queueJobTypes)[number];
+export const backgroundQueueJobTypes: readonly Exclude<
+  QueueJobType,
+  "NATIVE_STORAGE_REPLICATION"
+>[] = [
+  "DOMAIN_MONITOR",
+  "DOMAIN_VERIFICATION",
+  "TLS_RENEWAL_DISPATCH",
+  "MAIL_DELIVERY",
+  "SUPPORT_SLA_CHECK",
+  "SUPPORT_ATTACHMENT_SCAN",
+  "ANALYTICS_ROLLUP",
+  "BILLING_METER_SYNC",
+  "BILLING_RECONCILIATION",
+  "ALERT_EVALUATION",
+  "ALERT_NOTIFICATION_DELIVERY",
+  "HOST_METRICS_COLLECTION",
+  "STORAGE_HEALTH_COLLECTION",
+  "STORAGE_INTEGRITY_SCAN",
+  "STORAGE_REPLICATION",
+  "STORAGE_NODE_HEALTH",
+  "STORAGE_RECOVERY",
+  "STORAGE_REBALANCE",
+];
 export type QueueJobPayload =
   | z.infer<typeof domainMonitorPayload>
   | z.infer<typeof domainVerificationPayload>
   | z.infer<typeof tlsRenewalPayload>
   | z.infer<typeof mailDeliveryPayload>
   | z.infer<typeof supportSlaPayload>
-  | z.infer<typeof supportAttachmentScanPayload>;
+  | z.infer<typeof supportAttachmentScanPayload>
+  | z.infer<typeof nativeStorageReplicationPayload>
+  | z.infer<typeof analyticsRollupPayload>
+  | z.infer<typeof billingMeterSyncPayload>
+  | z.infer<typeof billingReconciliationPayload>
+  | z.infer<typeof alertEvaluationPayload>
+  | z.infer<typeof alertNotificationDeliveryPayload>
+  | z.infer<typeof hostMetricsCollectionPayload>
+  | z.infer<typeof storageHealthCollectionPayload>
+  | z.infer<typeof storageIntegrityScanPayload>
+  | z.infer<typeof storageReplicationPayload>
+  | z.infer<typeof storageNodeHealthPayload>
+  | z.infer<typeof storageRecoveryPayload>
+  | z.infer<typeof storageRebalancePayload>;
 
 export function parseQueueJobPayload(
   jobType: QueueJobType,
@@ -63,6 +170,32 @@ export function parseQueueJobPayload(
       return supportSlaPayload.parse(payload);
     case "SUPPORT_ATTACHMENT_SCAN":
       return supportAttachmentScanPayload.parse(payload);
+    case "NATIVE_STORAGE_REPLICATION":
+      return nativeStorageReplicationPayload.parse(payload);
+    case "ANALYTICS_ROLLUP":
+      return analyticsRollupPayload.parse(payload);
+    case "BILLING_METER_SYNC":
+      return billingMeterSyncPayload.parse(payload);
+    case "BILLING_RECONCILIATION":
+      return billingReconciliationPayload.parse(payload);
+    case "ALERT_EVALUATION":
+      return alertEvaluationPayload.parse(payload);
+    case "ALERT_NOTIFICATION_DELIVERY":
+      return alertNotificationDeliveryPayload.parse(payload);
+    case "HOST_METRICS_COLLECTION":
+      return hostMetricsCollectionPayload.parse(payload);
+    case "STORAGE_HEALTH_COLLECTION":
+      return storageHealthCollectionPayload.parse(payload);
+    case "STORAGE_INTEGRITY_SCAN":
+      return storageIntegrityScanPayload.parse(payload);
+    case "STORAGE_REPLICATION":
+      return storageReplicationPayload.parse(payload);
+    case "STORAGE_NODE_HEALTH":
+      return storageNodeHealthPayload.parse(payload);
+    case "STORAGE_RECOVERY":
+      return storageRecoveryPayload.parse(payload);
+    case "STORAGE_REBALANCE":
+      return storageRebalancePayload.parse(payload);
   }
 }
 
@@ -260,26 +393,64 @@ interface ClaimableJob {
   readonly maxAttempts: number;
 }
 
+export interface PersistentJobClaimFilter {
+  readonly jobTypes?: readonly QueueJobType[];
+  readonly payloadContains?: Readonly<Record<string, string>>;
+}
+
+function claimFilterSql(filter: PersistentJobClaimFilter = {}): Prisma.Sql {
+  const clauses: Prisma.Sql[] = [];
+  const jobTypes = filter.jobTypes ?? backgroundQueueJobTypes;
+  if (jobTypes.length === 0) {
+    clauses.push(Prisma.sql`AND FALSE`);
+  } else {
+    clauses.push(
+      Prisma.sql`AND "jobType"::text IN (${Prisma.join(jobTypes)})`,
+    );
+  }
+  if (filter.payloadContains) {
+    const entries = Object.entries(filter.payloadContains);
+    if (
+      entries.length === 0 ||
+      entries.length > 8 ||
+      entries.some(([key, value]) =>
+        !/^[A-Za-z][A-Za-z0-9]{0,63}$/u.test(key) ||
+        typeof value !== "string" ||
+        value.length > 256
+      )
+    ) {
+      throw new Error("Persistent job payload claim filter is invalid");
+    }
+    clauses.push(
+      Prisma.sql`AND "payload" @> ${JSON.stringify(filter.payloadContains)}::jsonb`,
+    );
+  }
+  return clauses.length > 0 ? Prisma.join(clauses, " ") : Prisma.empty;
+}
+
 export async function claimNextPersistentJob(
   prisma: PrismaClient,
   credentials: QueueWorkerCredentials,
   leaseDurationMs: number,
+  filter: PersistentJobClaimFilter = {},
 ): Promise<ClaimedQueueJob | null> {
   const now = new Date();
   const leaseToken = randomUUID();
+  const filterSql = claimFilterSql(filter);
   return prisma.$transaction(async (transaction) => {
     await assertQueueWorkerAuthenticated(transaction, credentials, now);
-    const [candidate] = await transaction.$queryRaw<ClaimableJob[]>`
+    const [candidate] = await transaction.$queryRaw<ClaimableJob[]>(Prisma.sql`
       SELECT "id", "organizationId", "jobType", "schemaVersion", "payload",
              "attemptCount", "maxAttempts"
       FROM "PersistentJob"
       WHERE "status" IN ('QUEUED', 'RETRY_SCHEDULED')
         AND "availableAt" <= ${now}
         AND "attemptCount" < "maxAttempts"
+        ${filterSql}
       ORDER BY "priority" DESC, "availableAt" ASC, "createdAt" ASC, "id" ASC
       LIMIT 1
       FOR UPDATE SKIP LOCKED
-    `;
+    `);
     if (!candidate) return null;
     const attemptCount = candidate.attemptCount + 1;
     const leaseUntil = new Date(now.getTime() + leaseDurationMs);
@@ -320,23 +491,26 @@ export async function recoverExpiredPersistentJobs(
   prisma: PrismaClient,
   credentials: QueueWorkerCredentials,
   batchSize = 100,
+  filter: PersistentJobClaimFilter = {},
 ): Promise<number> {
   const now = new Date();
+  const filterSql = claimFilterSql(filter);
   return prisma.$transaction(async (transaction) => {
     await assertQueueWorkerAuthenticated(transaction, credentials, now);
     const expired = await transaction.$queryRaw<Array<{
       id: string;
       attemptCount: number;
       maxAttempts: number;
-    }>>`
+    }>>(Prisma.sql`
       SELECT "id", "attemptCount", "maxAttempts"
       FROM "PersistentJob"
       WHERE "status" = 'RUNNING'
         AND ("leaseUntil" IS NULL OR "leaseUntil" <= ${now})
+        ${filterSql}
       ORDER BY "leaseUntil" ASC NULLS FIRST, "id" ASC
       LIMIT ${batchSize}
       FOR UPDATE SKIP LOCKED
-    `;
+    `);
     for (const job of expired) {
       const exhausted = job.attemptCount >= job.maxAttempts;
       await transaction.persistentJobAttempt.updateMany({
@@ -373,6 +547,9 @@ export async function renewPersistentJobLease(
   job: ClaimedQueueJob,
   leaseDurationMs: number,
 ): Promise<boolean> {
+  if (credentials.workerId !== job.leaseOwner) {
+    throw new QueueWorkerAuthenticationError();
+  }
   return prisma.$transaction(async (transaction) => {
     await assertQueueWorkerAuthenticated(transaction, credentials);
     const result = await transaction.persistentJob.updateMany({
@@ -404,6 +581,9 @@ export async function completePersistentJob(
   job: ClaimedQueueJob,
   result: unknown,
 ): Promise<boolean> {
+  if (credentials.workerId !== job.leaseOwner) {
+    throw new QueueWorkerAuthenticationError();
+  }
   const now = new Date();
   const safeResult = boundedJsonResult(result);
   return prisma.$transaction(async (transaction) => {
@@ -446,6 +626,9 @@ export async function failPersistentJob(
   job: ClaimedQueueJob,
   error: QueueExecutionError,
 ): Promise<"RETRY_SCHEDULED" | "FAILED" | "DEAD_LETTER" | "LEASE_LOST"> {
+  if (credentials.workerId !== job.leaseOwner) {
+    throw new QueueWorkerAuthenticationError();
+  }
   const now = new Date();
   const status = !error.retryable
     ? "FAILED"

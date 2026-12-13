@@ -47,6 +47,35 @@ test("proxy config validates explicit routes and applies loopback listener defau
   });
 });
 
+test("WAF runtime snapshots reject CHALLENGE actions instead of enforcing them as another action", () => {
+  const waf = {
+    enabled: true,
+    maxInspectionBodyBytes: 65_536,
+    rules: [{
+      id: "challenge-rule",
+      version: 1,
+      category: "SQLI",
+      action: "CHALLENGE",
+      priority: 100,
+      literals: ["union select"],
+    }],
+  };
+  assert.throws(
+    () => configuration({ routes: [{ ...route, waf }] }),
+    ProxyConfigurationError,
+  );
+  const supported = configuration({
+    routes: [{
+      ...route,
+      waf: {
+        ...waf,
+        rules: waf.rules.map((rule) => ({ ...rule, action: "LOG" as const })),
+      },
+    }],
+  });
+  assert.equal(supported.routes[0]?.waf?.rules[0]?.action, "LOG");
+});
+
 test("proxy rate-limit snapshots reject cross-tenant and mismatched application policy records", () => {
   const rateLimit = {
     id: "c345fe8a-6c47-4ae3-93ea-c0b16397e351",

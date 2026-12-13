@@ -127,7 +127,7 @@ export function RateLimitDashboard() {
     setBusy(true);
     setError("");
     try {
-      await apiRequest(`/rate-limits/policies/${policy.id}?organizationId=${selectedOrganizationId}`, apiJson("PATCH", { enabled }));
+      await apiRequest(`/rate-limits/policies/${policy.id}?organizationId=${selectedOrganizationId}`, apiJson("PATCH", { enabled, expectedVersion: policy.version }));
       await load();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not update policy.");
@@ -148,6 +148,7 @@ export function RateLimitDashboard() {
     setError("");
     try {
       await apiRequest(`/rate-limits/policies/${policy.id}?organizationId=${selectedOrganizationId}`, apiJson("PATCH", {
+        expectedVersion: policy.version,
         algorithm,
         action: String(form.get("action")),
         priority: Number(form.get("priority")),
@@ -215,6 +216,7 @@ export function RateLimitDashboard() {
         </article>
         <article className="dashboard-card"><h2>Response semantics</h2>
           <p>BLOCK policies return 429 with Retry-After. RateLimit-Limit is the configured capacity, Remaining is the immediate post-request capacity, and Reset is seconds until the limit replenishes.</p>
+          <p>USER and API_KEY scopes apply to API (non-proxy) policies only. Proxy policies cannot resolve user or API-key identities and reject those scopes; use SOURCE_IP, ORGANIZATION, APPLICATION, HOSTNAME, or ENDPOINT for proxy traffic.</p>
         </article>
       </div>
       <form className="dashboard-form" onSubmit={applyFilters} aria-label="Rate-limit event filters">
@@ -233,7 +235,9 @@ export function RateLimitDashboard() {
             {applications.map((application) => <option key={application.id} value={application.id}>{application.name}</option>)}
           </select>
           <select name="scope" defaultValue="SOURCE_IP">
-            {["SOURCE_IP", "USER", "API_KEY", "ORGANIZATION", "APPLICATION", "HOSTNAME", "ENDPOINT"].map((scope) => <option key={scope}>{scope}</option>)}
+            {["SOURCE_IP", "ORGANIZATION", "APPLICATION", "HOSTNAME", "ENDPOINT"].map((scope) => <option key={scope}>{scope}</option>)}
+            <option value="USER" disabled>USER (API policies only)</option>
+            <option value="API_KEY" disabled>API_KEY (API policies only)</option>
           </select>
           <input name="hostname" maxLength={253} placeholder="Optional proxy hostname" />
           <input name="endpoint" maxLength={512} placeholder="Exact route path (optional)" />
@@ -260,7 +264,13 @@ export function RateLimitDashboard() {
                 <td>{policy.scopeTypes.join(" + ")}</td>
                 <td>{application?.name ?? "API"}{policy.hostname ? ` · ${policy.hostname}` : ""}{policy.endpointPattern ? ` · ${policy.endpointPattern}` : ""}</td>
                 <td>{policy.action} {policy.enabled ? "· enabled" : "· disabled"}</td>
-                <td>v{policy.version} · {policy.activationStatus}{policy.activeVersion ? ` v${policy.activeVersion}` : ""}{policy.activationError ? ` · ${policy.activationError}` : ""}</td>
+                <td>
+                  <p>Saved: v{policy.version}</p>
+                  <p>Pending: {policy.activationStatus === "PENDING" ? "awaiting runtime acknowledgement" : "no"}</p>
+                  <p>Active: {policy.activationStatus === "ACTIVE" && policy.activeVersion !== null ? `v${policy.activeVersion} acknowledged` : "no"}</p>
+                  <p>Failed: {policy.activationStatus === "FAILED" ? (policy.activationError ?? "failed") : "no"}</p>
+                  <p>Unsupported: {policy.proxyApplicationId !== null && policy.scopeTypes.some((scope) => scope === "USER" || scope === "API_KEY") ? "USER/API_KEY not resolvable by proxy" : "no"}</p>
+                </td>
                 <td><div className="dashboard-actions">
                   <button className="button button--small button--outline" type="button" disabled={busy} onClick={() => void updatePolicy(policy, !policy.enabled)}>{policy.enabled ? "Disable" : "Enable"}</button>
                   {application && <button className="button button--small button--outline" type="button" disabled={busy} onClick={() => void activate(application.id)}>Activate</button>}
@@ -273,8 +283,10 @@ export function RateLimitDashboard() {
                     <label>Action<select name="action" defaultValue={policy.action}><option>BLOCK</option><option>LOG</option></select></label>
                     <label>Priority<input name="priority" type="number" min={0} max={100000} defaultValue={policy.priority} /></label>
                     <label>Scopes<select name="scopeTypes" multiple defaultValue={[...policy.scopeTypes]}>
-                      {["SOURCE_IP", "USER", "API_KEY", "ORGANIZATION", "APPLICATION", "HOSTNAME", "ENDPOINT"].map((scope) => <option key={scope}>{scope}</option>)}
+                      {["SOURCE_IP", "ORGANIZATION", "APPLICATION", "HOSTNAME", "ENDPOINT"].map((scope) => <option key={scope}>{scope}</option>)}
+                      {policy.proxyApplicationId === null && ["USER", "API_KEY"].map((scope) => <option key={scope}>{scope}</option>)}
                     </select></label>
+                    {policy.proxyApplicationId !== null && <p>USER/API_KEY scopes are unsupported for proxy policies.</p>}
                     <label>Hostname<input name="hostname" maxLength={253} defaultValue={policy.hostname ?? ""} /></label>
                     <label>Exact endpoint<input name="endpointPattern" maxLength={512} defaultValue={policy.endpointPattern ?? ""} /></label>
                     <label>Methods (comma separated)<input name="methods" defaultValue={policy.methods.join(",")} /></label>

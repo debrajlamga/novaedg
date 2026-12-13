@@ -25,12 +25,32 @@ const policyUpdateSchema = z.object({
 const customRuleSchema = z.object({
   name: z.string().trim().min(2).max(120),
   category: z.enum(["SQLI","XSS","PATH_TRAVERSAL","COMMAND_INJECTION","LFI","RFI","MALICIOUS_HEADER","PROTOCOL_ANOMALY","SUSPICIOUS_METHOD","MALFORMED_ENCODING"]),
-  action: z.enum(["BLOCK","ALLOW","LOG"]),
+  action: z.enum(["BLOCK","ALLOW","LOG"], {
+    error: "WAF action must be BLOCK, ALLOW or LOG; CHALLENGE is not supported by the proxy runtime",
+  }),
   priority: z.number().int().min(0).max(100000),
   enabled: z.boolean().default(true),
   literal: z.string().trim().min(1).max(512)
     .refine((value) => !/[(?{\\*+|^$]/.test(value), "Custom rules accept literal text only"),
 }).strict();
+
+// PATCH must distinguish "enabled omitted" from "enabled: true": the create
+// schema's .default(true) would otherwise silently re-enable a disabled rule
+// on any partial update that omits the field.
+const customRuleUpdateSchema = z.object({
+  name: z.string().trim().min(2).max(120).optional(),
+  category: z.enum(["SQLI","XSS","PATH_TRAVERSAL","COMMAND_INJECTION","LFI","RFI","MALICIOUS_HEADER","PROTOCOL_ANOMALY","SUSPICIOUS_METHOD","MALFORMED_ENCODING"]).optional(),
+  action: z.enum(["BLOCK","ALLOW","LOG"], {
+    error: "WAF action must be BLOCK, ALLOW or LOG; CHALLENGE is not supported by the proxy runtime",
+  }).optional(),
+  priority: z.number().int().min(0).max(100000).optional(),
+  enabled: z.boolean().optional(),
+  literal: z.string().trim().min(1).max(512)
+    .refine((value) => !/[(?{\\*+|^$]/.test(value), "Custom rules accept literal text only")
+    .optional(),
+}).strict().refine((value) => Object.keys(value).length > 0, {
+  message: "At least one field must be provided",
+});
 
 async function findApplication(server: FastifyInstance, organizationId: string, applicationId: string) {
   return server.prisma.proxyApplication.findFirst({
@@ -95,6 +115,12 @@ export async function registerWafRoutes(server: FastifyInstance): Promise<void> 
           id: rule.id, name: rule.name, category: rule.category, action: rule.action,
           priority: rule.priority, enabled: rule.enabled, literal: rule.literal, version: rule.version,
         })),
+        unsupportedRules: policy.customRules
+          .filter((rule) => rule.action === "CHALLENGE")
+          .map((rule) => ({
+            id: rule.id, name: rule.name, category: rule.category, action: rule.action,
+            reason: "challenge_actions_require_a_separate_secure_challenge_flow",
+          })),
       })),
       challenge: { supported: false, reason: "challenge_actions_require_a_separate_secure_challenge_flow" },
     });
@@ -203,7 +229,7 @@ export async function registerWafRoutes(server: FastifyInstance): Promise<void> 
 
   app.patch("/proxy-applications/:applicationId/waf/rules/:ruleId", {
     preHandler: [requireSession, createRateLimit(20, 60_000)],
-    schema: { tags: ["WAF"], params: customParamsSchema, querystring: z.object({ organizationId: z.uuid() }), body: customRuleSchema.partial() },
+    schema: { tags: ["WAF"], params: customParamsSchema, querystring: z.object({ organizationId: z.uuid() }), body: customRuleUpdateSchema },
   }, async (request, reply) => {
     const application = await findApplication(server, request.query.organizationId, request.params.applicationId);
     if (!application) return sendApiError(reply, request.id, 404, "not_found", "Proxy application not found");

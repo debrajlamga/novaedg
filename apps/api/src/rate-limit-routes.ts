@@ -44,6 +44,7 @@ const policySchema = z.object(policyShape).strict().superRefine((policy, context
 });
 
 const policyPatchSchema = z.object({
+  expectedVersion: z.number().int().positive().optional(),
   algorithm: z.enum(["SLIDING_WINDOW", "TOKEN_BUCKET"]).optional(),
   enabled: z.boolean().optional(),
   action: z.enum(["BLOCK", "LOG"]).optional(),
@@ -228,6 +229,16 @@ export async function registerRateLimitRoutes(server: FastifyInstance): Promise<
       if (!assigned) return sendApiError(reply, request.id, 404, "hostname_not_found", "Hostname is not assigned to this application");
     }
     const policy = await server.prisma.$transaction(async (transaction) => {
+      await transaction.$queryRaw<Array<{ locked: string }>>`
+        SELECT pg_advisory_xact_lock(hashtextextended(${"rate-limit-policy:" + current.id}, 0))::text AS "locked"
+      `;
+      const locked = await transaction.rateLimitPolicy.findUniqueOrThrow({
+        where: { id: current.id },
+        select: { version: true },
+      });
+      if (patch.expectedVersion !== undefined && patch.expectedVersion !== locked.version) {
+        return "stale" as const;
+      }
       const updated = await transaction.rateLimitPolicy.update({
         where: { id: current.id },
         data: {
@@ -261,6 +272,9 @@ export async function registerRateLimitRoutes(server: FastifyInstance): Promise<
       });
       return updated;
     });
+    if (policy === "stale") {
+      return sendApiError(reply, request.id, 409, "stale_policy_version", "Rate-limit policy was changed by another request; reload and retry");
+    }
     return reply.send({ policy });
   });
 

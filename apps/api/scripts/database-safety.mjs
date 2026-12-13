@@ -1,4 +1,6 @@
 import { isIP } from "node:net";
+import { readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
 import { Client } from "pg";
 
 const localHosts = new Set(["localhost", "127.0.0.1", "::1", "[::1]", "postgres", "postgres-shadow"]);
@@ -12,6 +14,34 @@ function requiredValue(environment, key) {
   const value = environment[key]?.trim();
   if (!value) throw new Error(`Missing required database safety setting: ${key}`);
   return value;
+}
+
+function configuredDatabaseUrl(environment, key, required = true) {
+  const directValue = environment[key]?.trim();
+  const fileVariable = `${key}_FILE`;
+  const filePath = environment[fileVariable]?.trim();
+  if (directValue && filePath) {
+    throw new Error(`Configure only one of ${key} and ${fileVariable}`);
+  }
+  if (!filePath) {
+    if (!directValue && required) {
+      throw new Error(`Missing required database safety setting: ${key}`);
+    }
+    return directValue || undefined;
+  }
+  if (!isAbsolute(filePath)) {
+    throw new Error(`${fileVariable} must be an absolute path`);
+  }
+  let value;
+  try {
+    value = readFileSync(filePath, "utf8").trim();
+  } catch {
+    throw new Error(`${fileVariable} could not be read`);
+  }
+  if (!value && required) {
+    throw new Error(`${fileVariable} must contain a value`);
+  }
+  return value || undefined;
 }
 
 function parseDatabaseUrl(value, variableName) {
@@ -70,7 +100,7 @@ function readExplicitTarget(environment, {
   systemIdentifierKey,
   expectedEnvironmentKey,
 }) {
-  const connectionString = requiredValue(environment, urlKey);
+  const connectionString = configuredDatabaseUrl(environment, urlKey);
   const databaseName = requiredValue(environment, nameKey);
   const host = requiredValue(environment, hostKey).toLowerCase();
   const portText = requiredValue(environment, portKey);
@@ -103,7 +133,7 @@ function readExplicitTarget(environment, {
 }
 
 function assertApplicationDatabaseUrlMatches(environment, target) {
-  const applicationUrl = environment.DATABASE_URL?.trim();
+  const applicationUrl = configuredDatabaseUrl(environment, "DATABASE_URL", false);
   if (applicationUrl) {
     assertUrlMatchesTarget(parseDatabaseUrl(applicationUrl, "DATABASE_URL"), target, "DATABASE_URL");
   }
@@ -190,7 +220,7 @@ export function getDevelopmentDatabaseTarget(environment) {
   assertNoConflictingTarget(environment, "development");
   if (
     environment.NODE_ENV !== "development"
-    || !["local_development", "local_docker"].includes(environment.DEPLOYMENT_ENVIRONMENT)
+    || environment.DEPLOYMENT_ENVIRONMENT !== "local_development"
   ) {
     throw new Error("Development migrations require an explicit local development environment");
   }
@@ -320,7 +350,9 @@ export function buildPrismaChildEnvironment(environment, target, operation, shad
   for (const key of Object.keys(childEnvironment)) {
     if (
       key === "DATABASE_URL"
+      || key === "DATABASE_URL_FILE"
       || key === "SHADOW_DATABASE_URL"
+      || key === "SHADOW_DATABASE_URL_FILE"
       || key.startsWith("NOVAEDGE_DATABASE_TARGET_")
       || key.startsWith("NOVAEDGE_VERIFIED_")
       || key === "NOVAEDGE_PRISMA_OPERATION"
@@ -359,7 +391,9 @@ export function buildTestProcessEnvironment(environment, target) {
   for (const key of Object.keys(childEnvironment)) {
     if (
       key === "DATABASE_URL"
+      || key === "DATABASE_URL_FILE"
       || key === "SHADOW_DATABASE_URL"
+      || key === "SHADOW_DATABASE_URL_FILE"
       || key.startsWith("TEST_DATABASE_")
       || key.startsWith("TEST_SHADOW_DATABASE_")
       || key.startsWith("DEVELOPMENT_DATABASE_")
@@ -438,10 +472,10 @@ export function resolvePrismaDatasourceUrl(argumentsList, environment) {
     }
     return target.connectionString;
   }
-  const testUrl = environment.TEST_DATABASE_URL?.trim();
+  const testUrl = configuredDatabaseUrl(environment, "TEST_DATABASE_URL", false);
   if (testUrl) {
     const parsedTestUrl = parseDatabaseUrl(testUrl, "TEST_DATABASE_URL");
-    const applicationUrl = environment.DATABASE_URL?.trim();
+    const applicationUrl = configuredDatabaseUrl(environment, "DATABASE_URL", false);
     if (applicationUrl) {
       assertUrlMatchesTarget(
         parseDatabaseUrl(applicationUrl, "DATABASE_URL"),
@@ -455,7 +489,7 @@ export function resolvePrismaDatasourceUrl(argumentsList, environment) {
     }
     return testUrl;
   }
-  return environment.DATABASE_URL?.trim() || prismaConfigFallbackUrl;
+  return configuredDatabaseUrl(environment, "DATABASE_URL", false) || prismaConfigFallbackUrl;
 }
 
 export function sanitizePrismaOutput(output) {

@@ -91,19 +91,31 @@ export async function resolveAuthentication(
   }
 
   if (payload.tokenType !== "access" || !payload.sub || !payload.sid) return null;
+  const now = new Date();
   const activeSession = await server.prisma.refreshToken.findFirst({
     where: {
       userId: payload.sub,
       familyId: payload.sid,
       revokedAt: null,
-      expiresAt: { gt: new Date() },
+      expiresAt: { gt: now },
       ...(server.appConfig.emailVerificationRequired
         ? { user: { is: { emailVerifiedAt: { not: null } } } }
         : {}),
     },
-    select: { id: true },
+    select: { id: true, lastActiveAt: true },
   });
   if (!activeSession) return null;
+  if (activeSession.lastActiveAt.getTime() < now.getTime() - 5 * 60_000) {
+    await server.prisma.refreshToken.updateMany({
+      where: {
+        id: activeSession.id,
+        revokedAt: null,
+        expiresAt: { gt: now },
+        lastActiveAt: activeSession.lastActiveAt,
+      },
+      data: { lastActiveAt: now },
+    });
+  }
   return { kind: "session", userId: payload.sub, familyId: payload.sid };
 }
 

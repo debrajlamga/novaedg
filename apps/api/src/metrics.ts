@@ -32,6 +32,23 @@ export interface MetricsServerOptions {
 }
 
 export interface RuntimeHealthMetrics {
+  readonly storageHealth?: () => Promise<{
+    readonly available: boolean | null;
+    readonly utilizationPercent: number | null;
+    readonly usedBytes: number | null;
+    readonly corruptObjects: number | null;
+    readonly missingObjects: number | null;
+    readonly interruptedMultipart: number | null;
+  }>;
+  readonly hostMetrics?: () => Promise<{
+    readonly cpuPercent: number | null;
+    readonly memoryPercent: number | null;
+    readonly diskPercent: number | null;
+    readonly containerMemoryPercent: number | null;
+    readonly processCpuPercent: number | null;
+    readonly processRssBytes: number | null;
+    readonly collectionLagMinutes: number | null;
+  }>;
   readonly attachmentScannerReady: () => Promise<boolean>;
   readonly authoritativeDnsStatus: () => {
     readonly listening: boolean;
@@ -388,6 +405,32 @@ export function createServiceMetrics(
     },
   });
   new Gauge({
+    name: "novaedge_proxy_cache_shared_state",
+    help: "Committed shared cache objects, bytes, active fill leases and pending object cleanup.",
+    labelNames: ["state"],
+    registers: [registry],
+    async collect() {
+      this.reset();
+      await collectSafely("proxy_cache_shared", async () => {
+        const now = new Date();
+        const [objects, activeLeases, pendingCleanup] = await Promise.all([
+          prisma.proxyCacheObject.aggregate({
+            _count: { _all: true },
+            _sum: { bodyLength: true },
+          }),
+          prisma.proxyCacheFillLease.count({
+            where: { ownerToken: { not: null }, leaseUntil: { gt: now } },
+          }),
+          prisma.proxyCacheObjectCleanup.count(),
+        ]);
+        this.set({ state: "objects" }, objects._count._all);
+        this.set({ state: "bytes" }, objects._sum.bodyLength ?? 0);
+        this.set({ state: "active_fill_leases" }, activeLeases);
+        this.set({ state: "pending_cleanup" }, pendingCleanup);
+      });
+    },
+  });
+  new Gauge({
     name: "novaedge_proxy_requests_recent",
     help: "Persisted proxy requests in the last five minutes by bounded cache and status classes.",
     labelNames: ["cache_state", "status_class"],
@@ -451,6 +494,64 @@ export function createServiceMetrics(
       });
     },
   });
+  if (runtimeHealth.hostMetrics) {
+    const hostGauges: Array<{
+      readonly name: string;
+      readonly help: string;
+      readonly pick: (m: Awaited<ReturnType<NonNullable<RuntimeHealthMetrics["hostMetrics"]>>>) => number | null;
+    }> = [
+      { name: "novaedge_host_cpu_percent", help: "Host CPU utilization percent (latest persisted sample).", pick: (m) => m.cpuPercent },
+      { name: "novaedge_host_memory_percent", help: "Host memory utilization percent (latest persisted sample).", pick: (m) => m.memoryPercent },
+      { name: "novaedge_host_disk_percent", help: "Storage filesystem utilization percent (latest persisted sample).", pick: (m) => m.diskPercent },
+      { name: "novaedge_container_memory_percent", help: "Container memory utilization percent vs cgroup limit (latest persisted sample).", pick: (m) => m.containerMemoryPercent },
+      { name: "novaedge_process_cpu_percent", help: "Process CPU utilization percent (latest persisted sample).", pick: (m) => m.processCpuPercent },
+      { name: "novaedge_process_memory_rss_bytes", help: "Process resident set size bytes (latest persisted sample).", pick: (m) => m.processRssBytes },
+      { name: "novaedge_host_collection_lag_minutes", help: "Minutes since last successful host metrics collection.", pick: (m) => m.collectionLagMinutes },
+    ];
+    for (const gauge of hostGauges) {
+      new Gauge({
+        name: gauge.name,
+        help: gauge.help,
+        registers: [registry],
+        async collect() {
+          await collectSafely(gauge.name, async () => {
+            const metrics = await runtimeHealth.hostMetrics!();
+            const value = gauge.pick(metrics);
+            // Unavailable measurements are absent, never fake-zero.
+            if (value !== null && Number.isFinite(value)) this.set(value);
+          });
+        },
+      });
+    }
+  }
+  if (runtimeHealth.storageHealth) {
+    const storageGauges: Array<{
+      readonly name: string;
+      readonly help: string;
+      readonly pick: (m: Awaited<ReturnType<NonNullable<RuntimeHealthMetrics["storageHealth"]>>>) => number | null;
+    }> = [
+      { name: "novaedge_storage_available", help: "Native storage availability from latest health snapshot (1=available).", pick: (m) => (m.available === null ? null : m.available ? 1 : 0) },
+      { name: "novaedge_storage_utilization_percent", help: "Native storage utilization percent (latest health snapshot).", pick: (m) => m.utilizationPercent },
+      { name: "novaedge_storage_used_bytes", help: "Native storage used bytes (latest health snapshot).", pick: (m) => m.usedBytes },
+      { name: "novaedge_storage_corrupt_objects", help: "Corrupt native objects (latest health snapshot).", pick: (m) => m.corruptObjects },
+      { name: "novaedge_storage_missing_objects", help: "Missing native objects (latest completed integrity scan).", pick: (m) => m.missingObjects },
+      { name: "novaedge_storage_interrupted_multipart", help: "Stale INITIATED multipart uploads (latest health snapshot).", pick: (m) => m.interruptedMultipart },
+    ];
+    for (const gauge of storageGauges) {
+      new Gauge({
+        name: gauge.name,
+        help: gauge.help,
+        registers: [registry],
+        async collect() {
+          await collectSafely(gauge.name, async () => {
+            const metrics = await runtimeHealth.storageHealth!();
+            const value = gauge.pick(metrics);
+            if (value !== null && Number.isFinite(value)) this.set(value);
+          });
+        },
+      });
+    }
+  }
   new Gauge({
     name: "novaedge_attachment_scanner_ready",
     help: "Whether the attachment scanner completed its bounded readiness probe.",

@@ -112,6 +112,8 @@ interface ProxyCacheSettings {
   readonly enabled: boolean;
   readonly defaultTtlSeconds: number;
   readonly maxTtlSeconds: number;
+  readonly browserTtlSeconds?: number | null;
+  readonly queryStringMode?: "INCLUDE_SORTED" | "IGNORE_ALL";
   readonly bypassPathPrefixes: readonly string[];
   readonly bypassQueryKeys: readonly string[];
 }
@@ -152,7 +154,7 @@ interface ProxyCacheStatus {
 
 interface ProxyCachePurge {
   readonly id: string;
-  readonly scope: "URL" | "HOSTNAME" | "APPLICATION";
+  readonly scope: "URL" | "PREFIX" | "HOSTNAME" | "APPLICATION";
   readonly hostname: string | null;
   readonly status: "PENDING" | "SUCCEEDED" | "FAILED";
   readonly entriesRemoved: number | null;
@@ -264,6 +266,8 @@ export function ProxyApplicationDetails({
     readonly cacheEnabled: boolean;
     readonly cacheDefaultTtlSeconds: number;
     readonly cacheMaxTtlSeconds: number;
+    readonly cacheBrowserTtlSeconds: number | null;
+    readonly cacheQueryStringMode: "INCLUDE_SORTED" | "IGNORE_ALL";
     readonly cacheBypassPathPrefixes: readonly string[];
     readonly cacheBypassQueryKeys: readonly string[];
     readonly activeConfigurationVersion: {
@@ -321,11 +325,14 @@ export function ProxyApplicationDetails({
   const [cacheEnabled, setCacheEnabled] = useState(false);
   const [cacheDefaultTtlSeconds, setCacheDefaultTtlSeconds] = useState("60");
   const [cacheMaxTtlSeconds, setCacheMaxTtlSeconds] = useState("3600");
+  const [cacheBrowserTtlSeconds, setCacheBrowserTtlSeconds] = useState("");
+  const [cacheQueryStringMode, setCacheQueryStringMode] = useState<"INCLUDE_SORTED" | "IGNORE_ALL">("INCLUDE_SORTED");
   const [cacheBypassPathPrefixes, setCacheBypassPathPrefixes] = useState("");
   const [cacheBypassQueryKeys, setCacheBypassQueryKeys] = useState("");
-  const [cachePurgeScope, setCachePurgeScope] = useState<"URL" | "HOSTNAME" | "APPLICATION">("URL");
+  const [cachePurgeScope, setCachePurgeScope] = useState<"URL" | "PREFIX" | "HOSTNAME" | "APPLICATION">("URL");
   const [cachePurgeUrl, setCachePurgeUrl] = useState("");
   const [cachePurgeHostname, setCachePurgeHostname] = useState("");
+  const [cachePurgePrefix, setCachePurgePrefix] = useState("");
   const [editingHostnameId, setEditingHostnameId] = useState("");
   const [editingHostname, setEditingHostname] = useState("");
   const [editingHostnameEnabled, setEditingHostnameEnabled] = useState(false);
@@ -437,6 +444,17 @@ export function ProxyApplicationDetails({
       setCacheEnabled(applicationResult.application?.cacheEnabled ?? false);
       setCacheDefaultTtlSeconds(String(applicationResult.application?.cacheDefaultTtlSeconds ?? 60));
       setCacheMaxTtlSeconds(String(applicationResult.application?.cacheMaxTtlSeconds ?? 3600));
+      setCacheBrowserTtlSeconds(
+        applicationResult.application?.cacheBrowserTtlSeconds !== null &&
+          applicationResult.application?.cacheBrowserTtlSeconds !== undefined
+          ? String(applicationResult.application.cacheBrowserTtlSeconds)
+          : "",
+      );
+      setCacheQueryStringMode(
+        applicationResult.application?.cacheQueryStringMode === "IGNORE_ALL"
+          ? "IGNORE_ALL"
+          : "INCLUDE_SORTED",
+      );
       setCacheBypassPathPrefixes((applicationResult.application?.cacheBypassPathPrefixes ?? []).join("\n"));
       setCacheBypassQueryKeys((applicationResult.application?.cacheBypassQueryKeys ?? []).join("\n"));
       setHostnames(hostnameResult.hostnames);
@@ -554,6 +572,17 @@ export function ProxyApplicationDetails({
     setCacheEnabled(application?.cacheEnabled ?? false);
     setCacheDefaultTtlSeconds(String(application?.cacheDefaultTtlSeconds ?? 60));
     setCacheMaxTtlSeconds(String(application?.cacheMaxTtlSeconds ?? 3600));
+    setCacheBrowserTtlSeconds(
+      application?.cacheBrowserTtlSeconds !== null &&
+        application?.cacheBrowserTtlSeconds !== undefined
+        ? String(application.cacheBrowserTtlSeconds)
+        : "",
+    );
+    setCacheQueryStringMode(
+      application?.cacheQueryStringMode === "IGNORE_ALL"
+        ? "IGNORE_ALL"
+        : "INCLUDE_SORTED",
+    );
     setCacheBypassPathPrefixes((application?.cacheBypassPathPrefixes ?? []).join("\n"));
     setCacheBypassQueryKeys((application?.cacheBypassQueryKeys ?? []).join("\n"));
     setEditingApplication(false);
@@ -566,6 +595,15 @@ export function ProxyApplicationDetails({
     const timeoutBudgetMs = Number(failoverTimeoutMs);
     const defaultTtl = Number(cacheDefaultTtlSeconds);
     const maximumTtl = Number(cacheMaxTtlSeconds);
+    const browserTtlTrimmed = cacheBrowserTtlSeconds.trim();
+    const browserTtl = browserTtlTrimmed === "" ? null : Number(browserTtlTrimmed);
+    if (
+      browserTtl !== null &&
+      (!Number.isInteger(browserTtl) || browserTtl < 0 || browserTtl > 31_536_000)
+    ) {
+      setError("Browser cache TTL must be blank or a whole number between 0 and 31536000.");
+      return;
+    }
     const bypassPathPrefixes = cacheBypassPathPrefixes
       .split("\n")
       .map((value) => value.trim())
@@ -608,6 +646,8 @@ export function ProxyApplicationDetails({
           cacheEnabled,
           cacheDefaultTtlSeconds: defaultTtl,
           cacheMaxTtlSeconds: maximumTtl,
+          cacheBrowserTtlSeconds: browserTtl,
+          cacheQueryStringMode,
           cacheBypassPathPrefixes: bypassPathPrefixes,
           cacheBypassQueryKeys: bypassQueryKeys,
         }),
@@ -991,16 +1031,24 @@ export function ProxyApplicationDetails({
     event.preventDefault();
     const targetDescription = cachePurgeScope === "APPLICATION"
       ? "every cached response for this application"
-      : `every cached response for ${cachePurgeHostname.trim()}`;
+      : cachePurgeScope === "PREFIX"
+        ? `cached responses matching ${cachePurgePrefix.trim()} on ${cachePurgeHostname.trim()}`
+        : `every cached response for ${cachePurgeHostname.trim()}`;
     if (
       cachePurgeScope !== "URL" &&
       !window.confirm(`Confirm purge of ${targetDescription}?`)
     ) return;
     const body = cachePurgeScope === "URL"
       ? { scope: "URL" as const, url: cachePurgeUrl.trim() }
-      : cachePurgeScope === "HOSTNAME"
-        ? { scope: "HOSTNAME" as const, hostname: cachePurgeHostname.trim() }
-        : { scope: "APPLICATION" as const };
+      : cachePurgeScope === "PREFIX"
+        ? {
+          scope: "PREFIX" as const,
+          hostname: cachePurgeHostname.trim(),
+          pathPrefix: cachePurgePrefix.trim(),
+        }
+        : cachePurgeScope === "HOSTNAME"
+          ? { scope: "HOSTNAME" as const, hostname: cachePurgeHostname.trim() }
+          : { scope: "APPLICATION" as const };
     setSubmitting("cache-purge");
     setError("");
     setNotice("");
@@ -1233,6 +1281,17 @@ export function ProxyApplicationDetails({
                 <input type="number" min="1" max="31536000" step="1" value={cacheMaxTtlSeconds} onChange={(event) => setCacheMaxTtlSeconds(event.target.value)} required />
               </label>
               <label>
+                Browser cache TTL override (seconds, optional)
+                <input type="number" min="0" max="31536000" step="1" value={cacheBrowserTtlSeconds} onChange={(event) => setCacheBrowserTtlSeconds(event.target.value)} placeholder="Respect origin Cache-Control" />
+              </label>
+              <label>
+                Query-string cache key mode
+                <select value={cacheQueryStringMode} onChange={(event) => setCacheQueryStringMode(event.target.value as "INCLUDE_SORTED" | "IGNORE_ALL")}>
+                  <option value="INCLUDE_SORTED">Include sorted query parameters</option>
+                  <option value="IGNORE_ALL">Ignore all query parameters</option>
+                </select>
+              </label>
+              <label>
                 Cache-bypass path prefixes (one per line)
                 <textarea value={cacheBypassPathPrefixes} onChange={(event) => setCacheBypassPathPrefixes(event.target.value)} rows={3} placeholder="/account&#10;/api/private" />
               </label>
@@ -1371,6 +1430,7 @@ export function ProxyApplicationDetails({
               Purge scope
               <select value={cachePurgeScope} onChange={(event) => setCachePurgeScope(event.target.value as typeof cachePurgeScope)}>
                 <option value="URL">Exact URL</option>
+                <option value="PREFIX">Path prefix</option>
                 <option value="HOSTNAME">Hostname</option>
                 <option value="APPLICATION">Entire application</option>
               </select>
@@ -1380,6 +1440,22 @@ export function ProxyApplicationDetails({
                 Exact URL
                 <input type="url" value={cachePurgeUrl} onChange={(event) => setCachePurgeUrl(event.target.value)} placeholder="https://app.example.test/path?key=value" required />
               </label>
+            ) : cachePurgeScope === "PREFIX" ? (
+              <>
+                <label>
+                  Application hostname
+                  <select value={cachePurgeHostname} onChange={(event) => setCachePurgeHostname(event.target.value)} required>
+                    <option value="">Select a hostname</option>
+                    {hostnames.filter((hostname) => hostname.status !== "REMOVED").map((hostname) => (
+                      <option key={hostname.id} value={hostname.hostname}>{hostname.hostname}</option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Path prefix
+                  <input type="text" value={cachePurgePrefix} onChange={(event) => setCachePurgePrefix(event.target.value)} placeholder="/assets" required />
+                </label>
+              </>
             ) : cachePurgeScope === "HOSTNAME" ? (
               <label>
                 Application hostname

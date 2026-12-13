@@ -248,9 +248,11 @@ export function ApiSecurityDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = policies.find((policy) => policy.id === selectedPolicyId);
       await apiRequest(
         `/proxy-applications/${applicationId}/api-security/policies?organizationId=${selectedOrganizationId}`,
         apiJson("PUT", {
+          ...(currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
           hostname: hostname.trim(),
           enabled: policyEnabled,
           mode: policyMode,
@@ -298,9 +300,10 @@ export function ApiSecurityDashboard() {
     setError("");
     setMessage("");
     try {
+      const currentPolicy = type === "policies" ? policies.find((policy) => policy.id === id) : undefined;
       await apiRequest(
         `/api-security/${type}/${id}/rollback/${version}?organizationId=${selectedOrganizationId}`,
-        apiJson("POST", {}),
+        apiJson("POST", currentPolicy ? { expectedVersion: currentPolicy.version } : {}),
       );
       setMessage(`Rollback requested from v${version}; a new version is PENDING.`);
       if (applicationId) await load(applicationId);
@@ -400,7 +403,15 @@ export function ApiSecurityDashboard() {
             {policies.map((policy) => <option key={policy.id} value={policy.id}>{policy.hostname} · v{policy.version} · {policy.status}</option>)}
           </select>
         </label>}
-        {selectedPolicy && <p>Runtime status: {selectedPolicy.status} · generation {selectedPolicy.runtimeGeneration ?? "not acknowledged"} · {selectedPolicy.failureCode ?? "no reported failure"}</p>}
+        {selectedPolicy && (
+          <div>
+            <p>Saved: v{selectedPolicy.version}</p>
+            <p>Pending: {selectedPolicy.status === "PENDING" ? "awaiting runtime acknowledgement" : "no"}</p>
+            <p>Active: {selectedPolicy.status === "ACTIVE" ? `acknowledged${selectedPolicy.runtimeGeneration ? ` · generation ${selectedPolicy.runtimeGeneration}` : ""}` : "no"}</p>
+            <p>Failed: {selectedPolicy.status === "FAILED" ? (selectedPolicy.failureCode ?? "failed") : "no"}</p>
+            <p>Unsupported: response-schema enforcement and authentication-policy enforcement are not provided; request validation, abuse thresholds, and discovery only.</p>
+          </div>
+        )}
         {canEdit && <form className="dashboard-form" onSubmit={(event) => void savePolicy(event)}>
           <label>Eligible hostname<input value={hostname} onChange={(event) => setHostname(event.target.value)} required maxLength={253} /></label>
           <label>Mode<select value={policyMode} onChange={(event) => setPolicyMode(event.target.value as "MONITOR" | "ENFORCE")}><option>MONITOR</option><option>ENFORCE</option></select></label>

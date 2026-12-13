@@ -457,12 +457,12 @@
       },
       "targets": [
         {
-          "expr": "rate(node_network_receive_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m])",
+          "expr": "rate(node_network_receive_bytes_total{device!~\"lo\"}[5m])",
           "legendFormat": "{{instance}} receive / {{device}}",
           "refId": "A"
         },
         {
-          "expr": "rate(node_network_transmit_bytes_total{device!~\"lo|veth.*|docker.*|br-.*\"}[5m])",
+          "expr": "rate(node_network_transmit_bytes_total{device!~\"lo\"}[5m])",
           "legendFormat": "{{instance}} transmit / {{device}}",
           "refId": "B"
         }

@@ -12,7 +12,7 @@ import {
 import { getTestDatabaseUrl, verifyTestDatabaseIdentity } from "./test-database-safety.js";
 
 function boundedWorkDuration(): number {
-  const raw = process.env.M171_BENCHMARK_WORK_MS ?? "1200";
+  const raw = process.env.QUEUE_BENCHMARK_WORK_MS ?? "1200";
   if (!/^[1-9]\d*$/.test(raw)) throw new Error("Benchmark work duration must be positive");
   const value = Number(raw);
   if (!Number.isInteger(value) || value < 1_000 || value > 2_000) {
@@ -32,7 +32,7 @@ async function main(): Promise<void> {
   if (!workerId || !token) throw new Error("Worker fixture credentials are required");
   const databaseUrl = getTestDatabaseUrl();
   const workerDatabaseUrl = new URL(databaseUrl);
-  workerDatabaseUrl.searchParams.set("application_name", `m171-worker-${workerId}`);
+  workerDatabaseUrl.searchParams.set("application_name", `queue-worker-${workerId}`);
   const prisma = createPrismaClient(workerDatabaseUrl.toString());
   const credentials = { workerId, token };
   const workMs = boundedWorkDuration();
@@ -139,7 +139,7 @@ async function main(): Promise<void> {
     });
   });
   process.stdout.write(`${JSON.stringify({
-    kind: "M171_WORKER_BENCHMARK_RESULT",
+    kind: "QUEUE_WORKER_BENCHMARK_RESULT",
     workerId,
     processId: process.pid,
     completedJobs,

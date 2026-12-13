@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   computeDdosThreshold,
   methodDistributionDeviationPercent,
+  normalizeDdosSourceIp,
 } from "./ddos-protection.js";
 
 test("adaptive DDoS threshold preserves configured minimum when no baseline exists", () => {
@@ -41,6 +42,17 @@ test("sensitivity changes threshold and emergency mode applies a lower floor", (
   assert.equal(high, 225);
   assert.equal(low, 450);
   assert.equal(emergency, 50);
+});
+
+test("DDoS source IPs normalize mapped and IPv6 textual forms to one identity", () => {
+  assert.equal(normalizeDdosSourceIp("::ffff:192.0.2.1"), "192.0.2.1");
+  assert.equal(normalizeDdosSourceIp("192.0.2.1"), "192.0.2.1");
+  assert.equal(normalizeDdosSourceIp("2001:DB8::1"), "2001:db8::1");
+  assert.equal(normalizeDdosSourceIp("2001:0db8:0000:0000:0000:0000:0000:0001"), "2001:db8::1");
+  assert.equal(normalizeDdosSourceIp("::ffff:c000:209"), "192.0.2.9");
+  assert.notEqual(normalizeDdosSourceIp("192.0.2.1"), normalizeDdosSourceIp("192.0.2.2"));
+  // Malformed values fall back deterministically instead of throwing.
+  assert.equal(normalizeDdosSourceIp("  NOT-AN-IP "), "not-an-ip");
 });
 
 test("method anomaly detection requires adequate samples and detects a material distribution shift", () => {

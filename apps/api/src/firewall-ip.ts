@@ -25,7 +25,12 @@ function normalizeAddress(address: string): ipaddr.IPv4 | ipaddr.IPv6 {
   if (isIP(address) === 0 || address.includes("%")) {
     throw new Error("Firewall source must be a valid IPv4 or IPv6 address");
   }
-  const parsed = ipaddr.parse(address);
+  let parsed: ipaddr.IPv4 | ipaddr.IPv6;
+  try {
+    parsed = ipaddr.parse(address);
+  } catch {
+    throw new Error("Firewall source must be a valid IPv4 or IPv6 address");
+  }
   if (parsed.kind() === "ipv6") {
     const ipv6 = parsed as ipaddr.IPv6;
     if (ipv6.isIPv4MappedAddress()) return ipv6.toIPv4Address();
@@ -38,10 +43,10 @@ export function normalizeFirewallNetwork(value: string): NormalizedFirewallNetwo
   if (parts.length > 2 || !parts[0]) {
     throw new Error("Firewall network must be an IP address or CIDR");
   }
-  const parsed = ipaddr.parse(parts[0]);
   if (isIP(parts[0]) === 0 || parts[0].includes("%")) {
     throw new Error("Firewall network must be a valid IPv4 or IPv6 address");
   }
+  const parsed = ipaddr.parse(parts[0]);
   const originalFamily = parsed.kind() === "ipv4" ? 4 : 6;
   const maximumPrefix = originalFamily === 4 ? 32 : 128;
   let prefixLength = parts[1] === undefined

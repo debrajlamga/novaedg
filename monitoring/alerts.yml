@@ -12,7 +12,7 @@ groups:
           description: "API scrape target {{ $labels.instance }} has been unavailable for 2 minutes. Check the API process, network, and metrics bearer-token configuration."
 
       - alert: NovaedgeApiReadinessFailed
-        expr: probe_success{job="novaedge-readiness", instance=~"http://api(-2)?:3001/health/ready"} == 0
+        expr: probe_success{job="novaedge-readiness", instance=~"http://127.0.0.1:300[12]/health/ready"} == 0
         for: 2m
         labels:
           severity: critical
@@ -109,7 +109,7 @@ groups:
           description: "The oldest queued job is {{ $value }} seconds old. Check worker heartbeat and queue attempt outcomes."
 
       - alert: NovaedgeWorkerReadinessFailed
-        expr: probe_success{job="novaedge-readiness", instance="http://worker:3002/health/ready"} == 0
+        expr: probe_success{job="novaedge-readiness", instance="http://127.0.0.1:3002/health/ready"} == 0
         for: 2m
         labels:
           severity: critical

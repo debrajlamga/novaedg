@@ -18,7 +18,7 @@ import {
   createTlsEncryptionKeyProvider,
   decryptTlsSecretWithProvider,
   encryptTlsSecretWithProvider,
-} from "./m9-tls.js";
+} from "./tls-crypto.js";
 import { rotateStoredTlsKeys } from "./tls-key-rotation.js";
 import { createPrismaClient } from "./database.js";
 import {
@@ -26,8 +26,17 @@ import {
   verifyTestDatabaseIdentity as verifyVerifiedTestDatabaseIdentity,
 } from "./test-database-safety.js";
 import { dnskeyDsDigest } from "./dnssec.js";
-import { ACCESS_COOKIE, digestToken } from "./security.js";
-import { SYSTEM_MAIL_ORGANIZATION_ID } from "./email-content.js";
+import {
+  ACCESS_COOKIE,
+  createOpaqueToken,
+  digestToken,
+  REFRESH_COOKIE,
+} from "./security.js";
+import {
+  decryptEmailPayload,
+  SYSTEM_MAIL_ORGANIZATION_ID,
+} from "./email-content.js";
+import { generateEmailDkimKey } from "./email-dkim.js";
 import {
   runDnssecSigningJobs,
   startDnssecSigningLeaseRenewal,
@@ -589,6 +598,34 @@ function cookieHeader(...cookies: string[]): string {
   return cookies.filter(Boolean).join("; ");
 }
 
+async function organizationInvitationToken(
+  prisma: PrismaClient,
+  config: ReturnType<typeof readConfig>,
+  recipient: string,
+): Promise<{ readonly idempotencyKey: string; readonly token: string }> {
+  const messages = await prisma.emailMessage.findMany({
+    where: {
+      organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+      idempotencyKey: { startsWith: "organization-invitation:" },
+    },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    take: 100,
+  });
+  for (const message of messages) {
+    const payload = decryptEmailPayload(config, message);
+    if (
+      payload.templateId !== "organization_invitation" ||
+      payload.recipients[0] !== recipient
+    ) {
+      continue;
+    }
+    const match = /#token=([A-Za-z0-9_-]{43})/.exec(payload.text ?? "");
+    assert.ok(match?.[1], "the invitation email must contain a fragment token");
+    return { idempotencyKey: message.idempotencyKey, token: match[1] };
+  }
+  throw new Error("Queued organization invitation email was not found");
+}
+
 async function waitForProxyManifestHash(
   directory: string,
   applicationHash: string,
@@ -767,6 +804,7 @@ async function clearTestData(prisma: PrismaClient): Promise<void> {
 }
 
 test("M2 API authentication, tenant authorization and API-key integration", async (suite) => {
+  const systemEmailDomainName = `m2-${randomUUID().slice(0, 8)}.system.example.test`;
   const config = readConfig({
     ...process.env,
     NODE_ENV: "test",
@@ -779,6 +817,9 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     DNS_LOOKUP_TIMEOUT_MS: "100",
     DNSSEC_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     CERTIFICATE_MASTER_KEY: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    EMAIL_ENCRYPTION_KEYRING_JSON: JSON.stringify({ 1: "2a".repeat(32) }),
+    EMAIL_FROM_ADDRESS: `noreply@${systemEmailDomainName}`,
+    WEB_URL: origin,
   });
   const prisma = createPrismaClient(config.databaseUrl);
   await prisma.$connect();
@@ -793,8 +834,80 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
 
   const app = createAppServer(config, prisma);
   await app.ready();
+  const systemInvitationEmailKeys = new Set<string>();
+  const quotaWindowStart = new Date();
+  quotaWindowStart.setUTCHours(0, 0, 0, 0);
+  const systemEmailQuotaSnapshot = await prisma.emailDeliveryQuota.findMany({
+    where: {
+      organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+      windowStart: quotaWindowStart,
+    },
+  });
+  const systemDkim = generateEmailDkimKey(config);
+  const systemDomain = await prisma.$transaction(async (transaction) => {
+    const domain = await transaction.emailSenderDomain.create({
+      data: {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        domain: systemEmailDomainName,
+        verificationTokenHash: randomUUID().replaceAll("-", "").padEnd(64, "0"),
+        verifiedAt: new Date(),
+      },
+    });
+    await transaction.emailDkimKey.create({
+      data: {
+        organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+        senderDomainId: domain.id,
+        selector: systemDkim.selector,
+        publicKey: systemDkim.publicKey,
+        privateKeyCiphertext: Uint8Array.from(systemDkim.encrypted.privateKeyCiphertext),
+        privateKeyIv: Uint8Array.from(systemDkim.encrypted.privateKeyIv),
+        privateKeyTag: Uint8Array.from(systemDkim.encrypted.privateKeyTag),
+        encryptionKeyVersion: systemDkim.encrypted.encryptionKeyVersion,
+        activatedAt: new Date(),
+      },
+    });
+    return domain;
+  });
   suite.after(async () => {
     try {
+      if (systemInvitationEmailKeys.size > 0) {
+        const messages = await prisma.emailMessage.findMany({
+          where: {
+            organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+            idempotencyKey: { in: [...systemInvitationEmailKeys] },
+          },
+          select: { id: true },
+        });
+        const messageIds = messages.map((message) => message.id);
+        await prisma.emailDeliveryAttempt.deleteMany({
+          where: { messageId: { in: messageIds } },
+        });
+        await prisma.emailMessage.deleteMany({
+          where: {
+            organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+            idempotencyKey: { in: [...systemInvitationEmailKeys] },
+          },
+        });
+      }
+      await prisma.emailDkimKey.deleteMany({
+        where: { senderDomainId: systemDomain.id },
+      });
+      await prisma.emailSenderDomain.delete({
+        where: { id: systemDomain.id },
+      });
+      await prisma.$transaction(async (transaction) => {
+        await transaction.emailDeliveryQuota.deleteMany({
+          where: {
+            organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+            windowStart: quotaWindowStart,
+          },
+        });
+        if (systemEmailQuotaSnapshot.length > 0) {
+          await transaction.emailDeliveryQuota.createMany({
+            data: systemEmailQuotaSnapshot,
+          });
+        }
+      });
       await clearTestData(prisma);
     } finally {
       await app.close();
@@ -1204,6 +1317,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       payload: { email: "outsider@example.test", password },
     });
     assert.equal(outsider.statusCode, 201);
+    const outsiderUser = outsider.json<{ user: { id: string } }>().user;
     const outsiderCookie = cookieHeader(
       responseCookie(outsider.headers, "novaedge_access"),
       responseCookie(outsider.headers, "novaedge_refresh"),
@@ -1316,6 +1430,33 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     });
     assert.equal(createdProject.statusCode, 201);
     const projectId = createdProject.json<{ project: { id: string } }>().project.id;
+    const outsiderOrganizationResponse = await app.inject({
+      method: "POST",
+      url: "/api/v1/organizations",
+      headers: { origin, cookie: outsiderCookie },
+      payload: { name: "Outsider workspace", slug: "outsider-workspace" },
+    });
+    assert.equal(outsiderOrganizationResponse.statusCode, 201);
+    const outsiderOrganizationId = outsiderOrganizationResponse.json<{
+      organization: { id: string };
+    }>().organization.id;
+    const outsiderProjectResponse = await app.inject({
+      method: "POST",
+      url: `/api/v1/organizations/${outsiderOrganizationId}/projects`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { name: "Outsider project", slug: "outsider-project" },
+    });
+    assert.equal(outsiderProjectResponse.statusCode, 201);
+    const outsiderProjectId = outsiderProjectResponse.json<{
+      project: { id: string };
+    }>().project.id;
+    const crossOrganizationOrgUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/organizations/${organizationId}`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { name: "Cross-tenant organization update" },
+    });
+    assert.equal(crossOrganizationOrgUpdate.statusCode, 404);
     const developerProject = await app.inject({
       method: "POST",
       url: `/api/v1/organizations/${organizationId}/projects`,
@@ -1357,6 +1498,646 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       headers: { cookie: outsiderCookie },
     });
     assert.equal(crossOrganizationRead.statusCode, 404);
+    const viewerArchive = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: viewerCookie },
+    });
+    assert.equal(viewerArchive.statusCode, 403);
+    const crossOrganizationUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: outsiderCookie },
+      payload: { name: "Cross-tenant update" },
+    });
+    assert.equal(crossOrganizationUpdate.statusCode, 404);
+    const crossOrganizationArchive = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: outsiderCookie },
+    });
+    assert.equal(crossOrganizationArchive.statusCode, 404);
+    const ownerCrossOrganizationRead = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${outsiderProjectId}`,
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(ownerCrossOrganizationRead.statusCode, 404);
+    const ownerCrossOrganizationUpdate = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${outsiderProjectId}`,
+      headers: { origin, cookie: ownerCookie },
+      payload: { name: "Owner cross-tenant update" },
+    });
+    assert.equal(ownerCrossOrganizationUpdate.statusCode, 404);
+    const ownerCrossOrganizationArchive = await app.inject({
+      method: "DELETE",
+      url: `/api/v1/projects/${outsiderProjectId}`,
+      headers: { origin, cookie: ownerCookie },
+    });
+    assert.equal(ownerCrossOrganizationArchive.statusCode, 404);
+    const invalidProjectId = await app.inject({
+      method: "GET",
+      url: `/api/v1/projects/${randomUUID()}-invalid`,
+      headers: { cookie: ownerCookie },
+    });
+    assert.equal(invalidProjectId.statusCode, 400);
+    const attemptedProjectMove = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/projects/${projectId}`,
+      headers: { origin, cookie: ownerCookie },
+      payload: { organizationId: randomUUID() },
+    });
+    assert.equal(attemptedProjectMove.statusCode, 400);
+    const unchangedProjectOrganization = await prisma.project.findUniqueOrThrow({
+      where: { id: projectId },
+      select: { organizationId: true },
+    });
+    assert.equal(unchangedProjectOrganization.organizationId, organizationId);
+
+    await organizationSuite.test("organization invitations, membership permissions and ownership transfer", async () => {
+      const membershipRunId = randomUUID().slice(0, 8);
+      const createMembershipTestUser = async (email: string) => {
+        const user = await prisma.user.create({
+          data: {
+            email,
+            passwordHash: ownerRecord.passwordHash,
+            emailVerifiedAt: new Date(),
+          },
+        });
+        const familyId = randomUUID();
+        const refreshToken = createOpaqueToken();
+        await prisma.refreshToken.create({
+          data: {
+            userId: user.id,
+            familyId,
+            tokenHash: digestToken(refreshToken),
+            expiresAt: new Date(Date.now() + 60 * 60_000),
+          },
+        });
+        const accessToken = app.jwt.sign(
+          { sub: user.id, sid: familyId, tokenType: "access" },
+          { expiresIn: 15 * 60 },
+        );
+        return {
+          userId: user.id,
+          cookie: cookieHeader(
+            `${ACCESS_COOKIE}=${accessToken}`,
+            `${REFRESH_COOKIE}=${refreshToken}`,
+          ),
+        };
+      };
+      const invitedEmail = `member-${membershipRunId}@example.test`;
+      const invitee = await createMembershipTestUser(invitedEmail);
+      const verifiedAt = new Date();
+      await prisma.user.updateMany({
+        where: {
+          id: {
+            in: [
+              ownerUser.id,
+              viewerUser.id,
+              developerUser.id,
+              adminUser.id,
+              invitee.userId,
+            ],
+          },
+        },
+        data: { emailVerifiedAt: verifiedAt },
+      });
+
+      const csrfDenied = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "VIEWER" },
+      });
+      assert.equal(csrfDenied.statusCode, 403);
+      const invalidEmail = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: "not-an-email", role: "VIEWER" },
+      });
+      assert.equal(invalidEmail.statusCode, 400);
+      const ownerRoleInvitation = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "OWNER" },
+      });
+      assert.equal(ownerRoleInvitation.statusCode, 400);
+      const ownerInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "DEVELOPER" },
+      });
+      assert.equal(ownerInvite.statusCode, 201, ownerInvite.body);
+      assert.equal(ownerInvite.json<{ delivery: string }>().delivery, "queued");
+      assert.equal(JSON.stringify(ownerInvite.json()).includes("token"), false);
+      const invitationId = ownerInvite.json<{ invitation: { id: string } }>().invitation.id;
+      systemInvitationEmailKeys.add(`organization-invitation:${invitationId}`);
+      const inviteToken = await organizationInvitationToken(prisma, config, invitedEmail);
+      const invitationRecord = await prisma.organizationInvitation.findUniqueOrThrow({
+        where: { id: invitationId },
+      });
+      assert.equal(invitationRecord.tokenHash, digestToken(inviteToken.token));
+      assert.notEqual(invitationRecord.tokenHash, inviteToken.token);
+      assert.ok(await prisma.auditLog.findFirst({
+        where: {
+          organizationId,
+          action: "organization.invitation.created",
+          resourceId: invitationId,
+        },
+      }));
+      const anonymousAcceptance = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/accept",
+        headers: { origin },
+        payload: { token: inviteToken.token },
+      });
+      assert.equal(anonymousAcceptance.statusCode, 401);
+      const queuedEmail = await prisma.emailMessage.findUniqueOrThrow({
+        where: {
+          organizationId_id: {
+            organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+            id: (await prisma.emailMessage.findFirstOrThrow({
+              where: {
+                organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+                idempotencyKey: inviteToken.idempotencyKey,
+              },
+              select: { id: true },
+            })).id,
+          },
+        },
+        select: { status: true },
+      });
+      assert.equal(queuedEmail.status, "QUEUED");
+
+      const duplicateInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "VIEWER" },
+      });
+      assert.equal(duplicateInvite.statusCode, 409);
+      const existingMemberInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: "viewer@example.test", role: "VIEWER" },
+      });
+      assert.equal(existingMemberInvite.statusCode, 409);
+      const unauthorizedInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: viewerCookie },
+        payload: { email: `unauthorized-${membershipRunId}@example.test`, role: "VIEWER" },
+      });
+      assert.equal(unauthorizedInvite.statusCode, 403);
+      const crossTenantInvitations = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${outsiderOrganizationId}/invitations`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(crossTenantInvitations.statusCode, 404);
+      const outsiderInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { origin, cookie: outsiderCookie },
+        payload: { email: `cross-tenant-${membershipRunId}@example.test`, role: "VIEWER" },
+      });
+      assert.equal(outsiderInvite.statusCode, 404);
+
+      const wrongIdentityPreview = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/preview",
+        headers: { origin, cookie: ownerCookie },
+        payload: { token: inviteToken.token },
+      });
+      assert.equal(wrongIdentityPreview.statusCode, 403);
+      const preview = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/preview",
+        headers: { origin, cookie: invitee.cookie },
+        payload: { token: inviteToken.token },
+      });
+      assert.equal(preview.statusCode, 200, preview.body);
+      assert.equal(preview.json<{ invitation: { role: string } }>().invitation.role, "developer");
+      const accepted = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/accept",
+        headers: { origin, cookie: invitee.cookie },
+        payload: { token: inviteToken.token },
+      });
+      assert.equal(accepted.statusCode, 201, accepted.body);
+      assert.equal(accepted.json<{ membership: { role: string } }>().membership.role, "developer");
+      assert.equal(JSON.stringify(accepted.json()).includes(inviteToken.token), false);
+      const acceptedMember = await prisma.organizationMember.findUniqueOrThrow({
+        where: {
+          organizationId_userId: {
+            organizationId,
+            userId: invitee.userId,
+          },
+        },
+      });
+      assert.equal(acceptedMember.role, "DEVELOPER");
+      const replay = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/accept",
+        headers: { origin, cookie: invitee.cookie },
+        payload: { token: inviteToken.token },
+      });
+      assert.equal(replay.statusCode, 404);
+      const invitationAudit = await prisma.auditLog.findFirst({
+        where: {
+          organizationId,
+          action: "organization.invitation.accepted",
+          resourceId: invitationId,
+        },
+      });
+      assert.ok(invitationAudit);
+      const acceptedInvitationList = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${organizationId}/invitations`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        acceptedInvitationList.json<{
+          invitations: Array<{ id: string; status: string }>;
+        }>().invitations.find((item) => item.id === invitationId)?.status,
+        "accepted",
+      );
+
+      const unauthorizedRoleChange = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${developerUser.id}`,
+        headers: { origin, cookie: adminCookie },
+        payload: { role: "VIEWER" },
+      });
+      assert.equal(unauthorizedRoleChange.statusCode, 403);
+      const unauthorizedRemoval = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${organizationId}/members/${developerUser.id}`,
+        headers: { origin, cookie: viewerCookie },
+      });
+      assert.equal(unauthorizedRemoval.statusCode, 403);
+      const crossTenantRoleChange = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${developerUser.id}`,
+        headers: { origin, cookie: outsiderCookie },
+        payload: { role: "VIEWER" },
+      });
+      assert.equal(crossTenantRoleChange.statusCode, 404);
+      const crossTenantMemberRemoval = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${organizationId}/members/${developerUser.id}`,
+        headers: { origin, cookie: outsiderCookie },
+      });
+      assert.equal(crossTenantMemberRemoval.statusCode, 404);
+      const ownerAssignment = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${invitee.userId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { role: "OWNER" },
+      });
+      assert.equal(ownerAssignment.statusCode, 400);
+      const selfRoleChange = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${ownerUser.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { role: "ADMIN" },
+      });
+      assert.equal(selfRoleChange.statusCode, 400);
+      const ownerRemoval = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${organizationId}/members/${ownerUser.id}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(ownerRemoval.statusCode, 409);
+      const roleChange = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${invitee.userId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { role: "VIEWER" },
+      });
+      assert.equal(roleChange.statusCode, 200);
+      assert.equal(roleChange.json<{ member: { role: string } }>().member.role, "viewer");
+      assert.ok(await prisma.auditLog.findFirst({
+        where: {
+          organizationId,
+          action: "organization.member.role_changed",
+          resourceId: acceptedMember.id,
+        },
+      }));
+      const removedMember = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${organizationId}/members/${invitee.userId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(removedMember.statusCode, 204);
+      assert.equal(await prisma.organizationMember.count({
+        where: { organizationId, userId: invitee.userId },
+      }), 0);
+      assert.ok(await prisma.user.findUnique({ where: { id: invitee.userId } }));
+      assert.ok(await prisma.auditLog.findFirst({
+        where: {
+          organizationId,
+          action: "organization.member.removed",
+          resourceId: acceptedMember.id,
+        },
+      }));
+
+      const secondOrganizationResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          name: "Invitation lifecycle workspace",
+          slug: `invitation-${membershipRunId}`,
+        },
+      });
+      assert.equal(secondOrganizationResponse.statusCode, 201);
+      const secondOrganizationId = secondOrganizationResponse.json<{
+        organization: { id: string };
+      }>().organization.id;
+      const revokedInvitationResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${secondOrganizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "VIEWER" },
+      });
+      assert.equal(revokedInvitationResponse.statusCode, 201);
+      const revokedInvitationId = revokedInvitationResponse.json<{
+        invitation: { id: string };
+      }>().invitation.id;
+      systemInvitationEmailKeys.add(`organization-invitation:${revokedInvitationId}`);
+      const revokedToken = await organizationInvitationToken(prisma, config, invitedEmail);
+      const revoked = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${secondOrganizationId}/invitations/${revokedInvitationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(revoked.statusCode, 204);
+      const revokedPreview = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/preview",
+        headers: { origin, cookie: invitee.cookie },
+        payload: { token: revokedToken.token },
+      });
+      assert.equal(revokedPreview.statusCode, 404);
+      const revokedInvitationList = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${secondOrganizationId}/invitations`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(
+        revokedInvitationList.json<{
+          invitations: Array<{ id: string; status: string }>;
+        }>().invitations.find((item) => item.id === revokedInvitationId)?.status,
+        "revoked",
+      );
+      assert.ok(await prisma.auditLog.findFirst({
+        where: {
+          organizationId: secondOrganizationId,
+          action: "organization.invitation.revoked",
+          resourceId: revokedInvitationId,
+        },
+      }));
+
+      const expiredInvitationResponse = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${secondOrganizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: invitedEmail, role: "VIEWER" },
+      });
+      assert.equal(expiredInvitationResponse.statusCode, 201);
+      const expiredInvitationId = expiredInvitationResponse.json<{
+        invitation: { id: string };
+      }>().invitation.id;
+      systemInvitationEmailKeys.add(`organization-invitation:${expiredInvitationId}`);
+      const expiredToken = await organizationInvitationToken(prisma, config, invitedEmail);
+      await prisma.organizationInvitation.update({
+        where: { id: expiredInvitationId },
+        data: { expiresAt: new Date(Date.now() - 1_000) },
+      });
+      const expiredPreview = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations/invitations/preview",
+        headers: { origin, cookie: invitee.cookie },
+        payload: { token: expiredToken.token },
+      });
+      assert.equal(expiredPreview.statusCode, 404);
+      const invitationStates = await app.inject({
+        method: "GET",
+        url: `/api/v1/organizations/${secondOrganizationId}/invitations`,
+        headers: { cookie: ownerCookie },
+      });
+      assert.equal(invitationStates.statusCode, 200);
+      assert.equal(invitationStates.json<{
+        invitations: Array<{ id: string; status: string }>;
+      }>().invitations.find((item) => item.id === expiredInvitationId)?.status, "expired");
+      const rateLimitOrganizationResponse = await app.inject({
+        method: "POST",
+        url: "/api/v1/organizations",
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          name: "Invitation rate limit workspace",
+          slug: `invite-limit-${membershipRunId}`,
+        },
+      });
+      assert.equal(rateLimitOrganizationResponse.statusCode, 201);
+      const rateLimitOrganizationId = rateLimitOrganizationResponse.json<{
+        organization: { id: string };
+      }>().organization.id;
+      for (let index = 0; index < 5; index += 1) {
+        const rateLimitedInvite = await app.inject({
+          method: "POST",
+          url: `/api/v1/organizations/${rateLimitOrganizationId}/invitations`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            email: `rate-${index}-${membershipRunId}@example.test`,
+            role: "VIEWER",
+          },
+        });
+        assert.equal(rateLimitedInvite.statusCode, 201, rateLimitedInvite.body);
+        const rateLimitedInvitationId = rateLimitedInvite.json<{
+          invitation: { id: string };
+        }>().invitation.id;
+        systemInvitationEmailKeys.add(`organization-invitation:${rateLimitedInvitationId}`);
+      }
+      const overLimitInvite = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${rateLimitOrganizationId}/invitations`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { email: `rate-last-${membershipRunId}@example.test`, role: "VIEWER" },
+      });
+      assert.equal(overLimitInvite.statusCode, 429);
+
+      const invalidTarget = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          newOwnerUserId: outsiderUser.id,
+          organizationSlug: "incorrect-slug",
+        },
+      });
+      assert.equal(invalidTarget.statusCode, 400);
+      const nonMemberTarget = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          newOwnerUserId: outsiderUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(nonMemberTarget.statusCode, 404);
+      const nonOwnerTransfer = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: adminCookie },
+        payload: {
+          newOwnerUserId: developerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(nonOwnerTransfer.statusCode, 403);
+      const crossTenantTransfer = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: outsiderCookie },
+        payload: {
+          newOwnerUserId: ownerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(crossTenantTransfer.statusCode, 404);
+      const transfer = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          newOwnerUserId: developerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(transfer.statusCode, 200, transfer.body);
+      assert.equal(await prisma.organizationMember.count({
+        where: { organizationId, role: "OWNER" },
+      }), 1);
+      assert.equal((await prisma.organizationMember.findUniqueOrThrow({
+        where: {
+          organizationId_userId: {
+            organizationId,
+            userId: ownerUser.id,
+          },
+        },
+      })).role, "ADMIN");
+      const oldOwnerRoleChange = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/organizations/${organizationId}/members/${viewerUser.id}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { role: "ADMIN" },
+      });
+      assert.equal(oldOwnerRoleChange.statusCode, 403);
+      const oldOwnerRemoval = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/organizations/${organizationId}/members/${viewerUser.id}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(oldOwnerRemoval.statusCode, 403);
+      const oldOwnerTransfer = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {
+          newOwnerUserId: viewerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(oldOwnerTransfer.statusCode, 403);
+      const transferBack = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: developerCookie },
+        payload: {
+          newOwnerUserId: ownerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(transferBack.statusCode, 200, transferBack.body);
+      assert.equal(await prisma.organizationMember.count({
+        where: { organizationId, role: "OWNER" },
+      }), 1);
+      const simultaneousTransfers = await Promise.all([
+        app.inject({
+          method: "POST",
+          url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            newOwnerUserId: adminUser.id,
+            organizationSlug: "nova-test-workspace",
+          },
+        }),
+        app.inject({
+          method: "POST",
+          url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            newOwnerUserId: viewerUser.id,
+            organizationSlug: "nova-test-workspace",
+          },
+        }),
+      ]);
+      const winningTransfer = simultaneousTransfers.find((response) => response.statusCode === 200);
+      assert.ok(winningTransfer, "one concurrent ownership transfer should succeed");
+      assert.equal(simultaneousTransfers.filter((response) => response.statusCode === 200).length, 1);
+      assert.ok(
+        simultaneousTransfers.every((response) => [200, 403, 409].includes(response.statusCode)),
+        simultaneousTransfers.map((response) => response.body).join("\n"),
+      );
+      const winningTargetUserId = winningTransfer.json<{
+        transfer: { newOwnerUserId: string };
+      }>().transfer.newOwnerUserId;
+      const winningTargetCookie = winningTargetUserId === adminUser.id
+        ? adminCookie
+        : viewerCookie;
+      const restoreOwner = await app.inject({
+        method: "POST",
+        url: `/api/v1/organizations/${organizationId}/ownership-transfer`,
+        headers: { origin, cookie: winningTargetCookie },
+        payload: {
+          newOwnerUserId: ownerUser.id,
+          organizationSlug: "nova-test-workspace",
+        },
+      });
+      assert.equal(restoreOwner.statusCode, 200, restoreOwner.body);
+      assert.equal(await prisma.organizationMember.count({
+        where: { organizationId, role: "OWNER" },
+      }), 1);
+      for (const [userId, role] of [
+        [viewerUser.id, "VIEWER"],
+        [developerUser.id, "DEVELOPER"],
+        [adminUser.id, "ADMIN"],
+      ] as const) {
+        const restoreRole = await app.inject({
+          method: "PATCH",
+          url: `/api/v1/organizations/${organizationId}/members/${userId}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: { role },
+        });
+        assert.equal(restoreRole.statusCode, 200, restoreRole.body);
+        assert.equal(
+          restoreRole.json<{ member: { role: string } }>().member.role.toUpperCase(),
+          role,
+        );
+      }
+      assert.ok((await prisma.auditLog.count({
+        where: { organizationId, action: "organization.ownership.transferred" },
+      })) >= 4);
+    });
 
     await organizationSuite.test("rate-limit policy APIs enforce RBAC, tenant isolation, and real API limits", async (rateLimitSuite) => {
       rateLimitSuite.after(async () => {
@@ -1578,6 +2359,90 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         headers: { cookie: outsiderCookie },
       });
       assert.equal(outsiderAnalytics.statusCode, 404);
+
+      // Stale expectedVersion is rejected without overwriting the newer policy.
+      const currentPolicy = await prisma.rateLimitPolicy.findUniqueOrThrow({ where: { id: policyId } });
+      const stalePatch = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { priority: 99, expectedVersion: currentPolicy.version + 99 },
+      });
+      assert.equal(stalePatch.statusCode, 409);
+      assert.match(stalePatch.body, /stale_policy_version/);
+      const afterStale = await prisma.rateLimitPolicy.findUniqueOrThrow({ where: { id: policyId } });
+      assert.equal(afterStale.version, currentPolicy.version);
+      assert.equal(afterStale.priority, currentPolicy.priority);
+
+      // Matching expectedVersion succeeds and advances the version.
+      const freshPatch = await app.inject({
+        method: "PATCH",
+        url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { priority: 5, expectedVersion: currentPolicy.version },
+      });
+      assert.equal(freshPatch.statusCode, 200, freshPatch.body);
+      assert.equal(freshPatch.json<{ policy: { version: number } }>().policy.version, currentPolicy.version + 1);
+
+      // Proxy policies reject USER/API_KEY scopes; API policies accept them.
+      const proxyApplicationForScope = await prisma.proxyApplication.create({
+        data: { organizationId, name: "Rate-limit scope test", slug: `rl-scope-${randomUUID().slice(0, 8)}` },
+      });
+      try {
+        const proxyUserScope = await app.inject({
+          method: "POST",
+          url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            proxyApplicationId: proxyApplicationForScope.id,
+            scopeTypes: ["USER"],
+            algorithm: "SLIDING_WINDOW",
+            action: "BLOCK",
+            enabled: true,
+            priority: 1,
+            methods: [],
+            requestLimit: 10,
+            windowMs: 60_000,
+          },
+        });
+        assert.equal(proxyUserScope.statusCode, 400);
+        assert.match(proxyUserScope.body, /proxy_identity_unsupported/);
+        const proxyApiKeyScope = await app.inject({
+          method: "POST",
+          url: `/api/v1/rate-limits/policies?organizationId=${organizationId}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            proxyApplicationId: proxyApplicationForScope.id,
+            scopeTypes: ["API_KEY"],
+            algorithm: "TOKEN_BUCKET",
+            action: "BLOCK",
+            enabled: true,
+            priority: 1,
+            methods: [],
+            bucketCapacity: 10,
+            refillPerSecond: 1,
+          },
+        });
+        assert.equal(proxyApiKeyScope.statusCode, 400);
+        assert.match(proxyApiKeyScope.body, /proxy_identity_unsupported/);
+        // Cross-tenant policy read/delete are denied.
+        const crossTenantPatch = await app.inject({
+          method: "PATCH",
+          url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${randomUUID()}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: { priority: 7 },
+        });
+        assert.equal(crossTenantPatch.statusCode, 404);
+        const viewerDelete = await app.inject({
+          method: "DELETE",
+          url: `/api/v1/rate-limits/policies/${policyId}?organizationId=${organizationId}`,
+          headers: { origin, cookie: viewerCookie },
+        });
+        assert.equal(viewerDelete.statusCode, 403);
+      } finally {
+        await prisma.rateLimitPolicy.deleteMany({ where: { proxyApplicationId: proxyApplicationForScope.id } });
+        await prisma.proxyApplication.delete({ where: { id: proxyApplicationForScope.id } });
+      }
     });
 
     await organizationSuite.test("DDoS policy APIs enforce RBAC and tenant isolation", async (ddosSuite) => {
@@ -1705,6 +2570,64 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       });
       assert.equal(stillPending.status, "PENDING");
       assert.equal(stillPending.runtimeHash, null);
+
+      // Stale expectedVersion is rejected without overwriting the newer policy.
+      const staleWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, requestThreshold: 999, expectedVersion: stillPending.version + 99 },
+      });
+      assert.equal(staleWrite.statusCode, 409);
+      assert.match(staleWrite.body, /stale_policy_version/);
+      const afterStale = await prisma.ddosProtectionPolicy.findFirstOrThrow({
+        where: { proxyApplicationId },
+      });
+      assert.equal(afterStale.version, stillPending.version);
+      assert.equal(afterStale.requestThreshold, stillPending.requestThreshold);
+
+      // Matching expectedVersion succeeds and advances the version.
+      const freshWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, requestThreshold: 150, expectedVersion: stillPending.version },
+      });
+      assert.equal(freshWrite.statusCode, 200, freshWrite.body);
+      assert.equal(freshWrite.json<{ policy: { version: number } }>().policy.version, stillPending.version + 1);
+
+      // Manual mitigation expiry is tenant-scoped and audited; cross-tenant is denied.
+      const mitigation = await prisma.ddosMitigation.create({
+        data: {
+          organizationId,
+          proxyApplicationId,
+          policyId: afterStale.id,
+          hostname,
+          sourceKey: "a".repeat(64),
+          action: "BLOCK",
+          expiresAt: new Date(Date.now() + 60_000),
+        },
+      });
+      const crossTenantExpire = await app.inject({
+        method: "DELETE",
+        url: `${endpoint}/mitigations/${mitigation.id}?organizationId=${randomUUID()}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(crossTenantExpire.statusCode, 404);
+      const viewerExpire = await app.inject({
+        method: "DELETE",
+        url: `${endpoint}/mitigations/${mitigation.id}?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+      });
+      assert.equal(viewerExpire.statusCode, 403);
+      const ownerExpire = await app.inject({
+        method: "DELETE",
+        url: `${endpoint}/mitigations/${mitigation.id}?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(ownerExpire.statusCode, 204);
+      const expired = await prisma.ddosMitigation.findUniqueOrThrow({ where: { id: mitigation.id } });
+      assert.ok(expired.expiresAt.getTime() <= Date.now());
     });
 
     await organizationSuite.test("bot management policy APIs enforce RBAC, tenant scope and pending activation", async (botSuite) => {
@@ -1856,6 +2779,39 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
         (await prisma.botManagementPolicy.findUniqueOrThrow({ where: { id: saved.id } })).status,
         "PENDING",
       );
+
+      // Stale expectedVersion is rejected without overwriting the newer policy.
+      const currentBotPolicy = await prisma.botManagementPolicy.findUniqueOrThrow({ where: { id: saved.id } });
+      const staleWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, frequencyLimit: 999, expectedVersion: currentBotPolicy.version + 99 },
+      });
+      assert.equal(staleWrite.statusCode, 409);
+      assert.match(staleWrite.body, /stale_policy_version/);
+      const afterStale = await prisma.botManagementPolicy.findUniqueOrThrow({ where: { id: saved.id } });
+      assert.equal(afterStale.version, currentBotPolicy.version);
+      assert.equal(afterStale.frequencyLimit, currentBotPolicy.frequencyLimit);
+
+      // Matching expectedVersion succeeds and advances the version.
+      const freshWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, frequencyLimit: 300, expectedVersion: currentBotPolicy.version },
+      });
+      assert.equal(freshWrite.statusCode, 200, freshWrite.body);
+      assert.equal(freshWrite.json<{ policy: { version: number } }>().policy.version, currentBotPolicy.version + 1);
+
+      // Cross-tenant rollback is denied.
+      const crossTenantRollback = await app.inject({
+        method: "POST",
+        url: `${endpoint}/policies/${saved.id}/rollback?organizationId=${randomUUID()}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(crossTenantRollback.statusCode, 404);
     });
 
     await organizationSuite.test("advanced firewall policies enforce tenant RBAC, normalization, history and acknowledgement state", async (firewallSuite) => {
@@ -2047,6 +3003,70 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       });
       assert.equal(stillPending.status, "PENDING");
       assert.equal(stillPending.runtimeHash, null);
+
+      // Stale expectedVersion is rejected without overwriting newer policy.
+      const currentVersion = stillPending.version;
+      const staleWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, defaultAction: "BLOCK", rules: [], expectedVersion: currentVersion + 99 },
+      });
+      assert.equal(staleWrite.statusCode, 409);
+      assert.match(staleWrite.body, /stale_policy_version/);
+      const afterStale = await prisma.firewallPolicy.findUniqueOrThrow({
+        where: { id: saved.id },
+      });
+      assert.equal(afterStale.version, currentVersion);
+
+      // Matching expectedVersion succeeds and advances the version.
+      const freshWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policy, defaultAction: "LOG", rules: [], expectedVersion: currentVersion },
+      });
+      assert.equal(freshWrite.statusCode, 200, freshWrite.body);
+      assert.equal(freshWrite.json<{ policy: { version: number } }>().policy.version, currentVersion + 1);
+
+      // Invalid IPv6 CIDR and malformed networks are rejected at the API boundary.
+      for (const network of ["2001:db8::/129", "192.0.2.01", "fe80::1%eth0", "not-an-ip"]) {
+        const invalid = await app.inject({
+          method: "PUT",
+          url: `${endpoint}/policies?organizationId=${organizationId}`,
+          headers: { origin, cookie: ownerCookie },
+          payload: {
+            ...policy,
+            rules: [{ ...policy.rules[0], network }],
+          },
+        });
+        assert.equal(invalid.statusCode, 400, network);
+      }
+
+      // Cross-tenant rollback and delete are denied; owner delete succeeds.
+      const crossTenantRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/firewall/policies/${saved.id}/rollback?organizationId=${randomUUID()}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { version: 1 },
+      });
+      assert.equal(crossTenantRollback.statusCode, 404);
+      const viewerDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/firewall/policies/${saved.id}?organizationId=${organizationId}`,
+        headers: { origin, cookie: viewerCookie },
+      });
+      assert.equal(viewerDelete.statusCode, 403);
+      const ownerDelete = await app.inject({
+        method: "DELETE",
+        url: `/api/v1/firewall/policies/${saved.id}?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+      });
+      assert.equal(ownerDelete.statusCode, 200, ownerDelete.body);
+      assert.equal(
+        await prisma.firewallPolicy.findUnique({ where: { id: saved.id } }),
+        null,
+      );
     });
 
     await organizationSuite.test("API security schemas and policies enforce organization isolation and Editor/Admin/Viewer roles", async (apiSecuritySuite) => {
@@ -2242,6 +3262,39 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       });
       assert.equal(storedPolicy.runtimeHash, null);
       assert.equal(storedPolicy.status, "PENDING");
+
+      // Stale expectedVersion is rejected without overwriting the newer policy.
+      const staleWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policyPayload, mode: "MONITOR", expectedVersion: storedPolicy.version + 99 },
+      });
+      assert.equal(staleWrite.statusCode, 409);
+      assert.match(staleWrite.body, /stale_policy_version/);
+      const afterStale = await prisma.apiSecurityPolicy.findUniqueOrThrow({
+        where: { id: savedPolicy.id },
+      });
+      assert.equal(afterStale.version, storedPolicy.version);
+
+      // Matching expectedVersion succeeds and advances the version.
+      const freshWrite = await app.inject({
+        method: "PUT",
+        url: `${endpoint}/policies?organizationId=${organizationId}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: { ...policyPayload, mode: "MONITOR", expectedVersion: storedPolicy.version },
+      });
+      assert.equal(freshWrite.statusCode, 200, freshWrite.body);
+      assert.equal(freshWrite.json<{ policy: { version: number } }>().policy.version, storedPolicy.version + 1);
+
+      // Cross-tenant policy rollback is denied.
+      const crossTenantRollback = await app.inject({
+        method: "POST",
+        url: `/api/v1/api-security/policies/${savedPolicy.id}/rollback/1?organizationId=${randomUUID()}`,
+        headers: { origin, cookie: ownerCookie },
+        payload: {},
+      });
+      assert.equal(crossTenantRollback.statusCode, 404);
     });
 
     const createdKey = await app.inject({
@@ -5030,6 +6083,9 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   });
 
   await suite.test("M8.2.4 proxy dashboard management APIs", async () => {
+      // Registration/auth rate-limit buckets are per-IP; the long suite
+      // exhausts them. Reset (same pattern as the DNS subtest above).
+      await prisma.rateLimitBucket.deleteMany();
     const organizationResponse = await app.inject({
       method: "POST",
       url: "/api/v1/organizations",
@@ -5425,6 +6481,9 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   });
 
   await suite.test("M8.3 origin health API, worker lifecycle and tenant isolation", async () => {
+      // Registration/auth rate-limit buckets are per-IP; the long suite
+      // exhausts them. Reset (same pattern as the DNS subtest above).
+      await prisma.rateLimitBucket.deleteMany();
     const organizationResponse = await app.inject({
       method: "POST",
       url: "/api/v1/organizations",
@@ -5897,6 +6956,9 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
   });
 
   await suite.test("M8.6 real proxy traffic persists and tenant analytics are bounded", async () => {
+      // Registration/auth rate-limit buckets are per-IP; the long suite
+      // exhausts them. Reset (same pattern as the DNS subtest above).
+      await prisma.rateLimitBucket.deleteMany();
     const suffix = Date.now().toString();
     const owner = await prisma.user.findUniqueOrThrow({
       where: { email: "owner@example.test" },
@@ -6177,7 +7239,7 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
       select: { id: true },
     });
     const organization = await prisma.organization.create({
-      data: { name: `TLS ${suffix}`, slug: `m9-tls-${suffix}` },
+      data: { name: `TLS ${suffix}`, slug: `tls-${suffix}` },
     });
     await prisma.organizationMember.create({
       data: { organizationId: organization.id, userId: owner.id, role: "OWNER" },
@@ -6668,6 +7730,44 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     assert.ok(list.json<{ items: Array<{ id: string }> }>().items.some(
       (entry) => entry.id === replacementId,
     ));
+
+    // Stale expectedUpdatedAt is rejected without overwriting renewal settings.
+    const currentCert = await prisma.tlsCertificate.findUniqueOrThrow({
+      where: { id: certificate.id },
+      select: { renewalDaysBefore: true, updatedAt: true },
+    });
+    const staleRenewal = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/tls/certificates/${certificate.id}/renewal`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        renewalDaysBefore: 21,
+        expectedUpdatedAt: new Date(currentCert.updatedAt.getTime() + 60_000).toISOString(),
+      },
+    });
+    assert.equal(staleRenewal.statusCode, 409);
+    assert.match(staleRenewal.body, /stale_certificate_version/);
+    const afterStale = await prisma.tlsCertificate.findUniqueOrThrow({
+      where: { id: certificate.id },
+      select: { renewalDaysBefore: true },
+    });
+    assert.equal(afterStale.renewalDaysBefore, currentCert.renewalDaysBefore);
+
+    // Matching expectedUpdatedAt succeeds.
+    const freshRenewal = await app.inject({
+      method: "PATCH",
+      url: `/api/v1/tls/certificates/${certificate.id}/renewal`,
+      headers: { origin, cookie: ownerCookieForCsrf },
+      payload: {
+        renewalDaysBefore: 21,
+        expectedUpdatedAt: currentCert.updatedAt.toISOString(),
+      },
+    });
+    assert.equal(freshRenewal.statusCode, 200, freshRenewal.body);
+    assert.equal(
+      freshRenewal.json<{ renewal: { renewalDaysBefore: number } }>().renewal.renewalDaysBefore,
+      21,
+    );
   });
 
   await suite.test("authentication throttling, CORS/CSRF checks and OpenAPI", async () => {

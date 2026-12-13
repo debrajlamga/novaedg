@@ -151,6 +151,8 @@ const cacheSettingsSchema = z.object({
   enabled: z.boolean(),
   defaultTtlSeconds: z.number().int().min(1).max(31_536_000),
   maxTtlSeconds: z.number().int().min(1).max(31_536_000),
+  browserTtlSeconds: z.number().int().min(0).max(31_536_000).nullable().optional(),
+  queryStringMode: z.enum(["INCLUDE_SORTED", "IGNORE_ALL"]).optional(),
   bypassPathPrefixes: z.array(
     z.string().min(1).max(512)
       .refine((value) =>
@@ -444,6 +446,24 @@ const apiSecuritySettingsSchema = z.object({
   operations: z.array(apiSchemaOperationSchema).max(1000).default([]),
 }).strict();
 
+const originShieldPolicyRuntimeSchema = z.object({
+  regionId: z.uuid(),
+  deduplicateOriginRequests: z.boolean(),
+  fillConcurrency: z.number().int().min(1).max(1_000),
+}).strict();
+
+const originShieldRuntimeSchema = z.object({
+  organizationId: z.uuid(),
+  applicationId: z.uuid(),
+  hostname: z.string().trim().min(1).max(maximumHostnameLength)
+    .transform((value) => normalizeProxyHostname(value)),
+  policies: z.array(originShieldPolicyRuntimeSchema).min(1).max(32)
+    .refine(
+      (policies) => new Set(policies.map((policy) => policy.regionId)).size === policies.length,
+      "Origin shield policy regions must be unique",
+    ),
+}).strict();
+
 function validateRateLimitRouteIdentity(
   route: {
     readonly applicationId?: string | undefined;
@@ -454,10 +474,27 @@ function validateRateLimitRouteIdentity(
     readonly botManagement?: z.infer<typeof botManagementRuntimeSchema> | undefined;
     readonly firewall?: z.infer<typeof firewallSettingsSchema> | undefined;
     readonly apiSecurity?: z.infer<typeof apiSecuritySettingsSchema> | undefined;
+    readonly shield?: z.infer<typeof originShieldRuntimeSchema> | undefined;
   },
   context: z.RefinementCtx,
 ): void {
   const seen = new Set<string>();
+  if (
+    route.shield &&
+    (
+      !route.applicationId ||
+      !route.organizationId ||
+      route.shield.applicationId !== route.applicationId ||
+      route.shield.organizationId !== route.organizationId ||
+      route.shield.hostname !== route.hostname
+    )
+  ) {
+    context.addIssue({
+      code: "custom",
+      path: ["shield"],
+      message: "Origin shield policy tenant, application, or hostname does not match the route",
+    });
+  }
   if (
     route.apiSecurity &&
     (
@@ -600,6 +637,7 @@ const legacyRouteSchema = z.object({
   botManagement: botManagementRuntimeSchema.optional(),
   firewall: firewallSettingsSchema.optional(),
   apiSecurity: apiSecuritySettingsSchema.optional(),
+  shield: originShieldRuntimeSchema.optional(),
   apiSchemaOperations: z.array(apiSchemaOperationSchema).max(1000).optional(),
 }).strict().superRefine(validateRateLimitRouteIdentity);
 
@@ -618,6 +656,7 @@ const multiOriginRouteSchema = z.object({
   botManagement: botManagementRuntimeSchema.optional(),
   firewall: firewallSettingsSchema.optional(),
   apiSecurity: apiSecuritySettingsSchema.optional(),
+  shield: originShieldRuntimeSchema.optional(),
   apiSchemaOperations: z.array(apiSchemaOperationSchema).max(1000).optional(),
 }).strict().superRefine((route, context) => {
   validateRateLimitRouteIdentity(route, context);
@@ -842,6 +881,8 @@ const proxyConfigurationSchema = z.object({
 
 export type ProxyOriginRouteConfiguration = z.infer<typeof originRouteSchema>;
 export type ProxyRouteConfiguration = z.infer<typeof routeSchema>;
+export type ProxyRouteOriginShield = z.infer<typeof originShieldRuntimeSchema>;
+export type ProxyRouteOriginShieldPolicy = z.infer<typeof originShieldPolicyRuntimeSchema>;
 export type ProxyConfiguration = z.infer<typeof proxyConfigurationSchema>;
 
 export interface ProxyRouteRoutingSettings {
@@ -860,6 +901,8 @@ export interface ProxyRouteCacheSettings {
   readonly enabled: boolean;
   readonly defaultTtlSeconds: number;
   readonly maxTtlSeconds: number;
+  readonly browserTtlSeconds?: number | null | undefined;
+  readonly queryStringMode?: "INCLUDE_SORTED" | "IGNORE_ALL" | undefined;
   readonly bypassPathPrefixes: readonly string[];
   readonly bypassQueryKeys: readonly string[];
 }
@@ -868,6 +911,8 @@ const disabledCacheSettings: ProxyRouteCacheSettings = {
   enabled: false,
   defaultTtlSeconds: 60,
   maxTtlSeconds: 3_600,
+  browserTtlSeconds: null,
+  queryStringMode: "INCLUDE_SORTED",
   bypassPathPrefixes: [],
   bypassQueryKeys: [],
 };
@@ -1057,21 +1102,20 @@ export async function loadProxyConfiguration(
   return configuration;
 }
 
-export async function validateResolvedOriginAddresses(
+async function validateResolvedTargetAddresses(
   configuration: ProxyConfiguration,
-  route: ProxyRouteConfiguration,
   resolver: OriginAddressResolver,
-  selectedOrigin: ProxyOriginRouteConfiguration = getProxyRouteOrigins(route)[0]!,
+  targetHostname: string,
 ): Promise<readonly ResolvedOriginAddress[]> {
   const allowedLocalAddresses = new Set(
     configuration.allowedLocalOriginAddresses,
   );
   let addresses: readonly ResolvedOriginAddress[];
-  const family = isIP(selectedOrigin.originHostname);
+  const family = isIP(targetHostname);
   try {
     addresses = family === 4 || family === 6
-      ? [{ address: selectedOrigin.originHostname, family }]
-      : await resolver(selectedOrigin.originHostname);
+      ? [{ address: targetHostname, family }]
+      : await resolver(targetHostname);
   } catch {
     throw new ProxyConfigurationError("Origin hostname resolution failed");
   }
@@ -1106,6 +1150,32 @@ export async function validateResolvedOriginAddresses(
     });
   }
   return [...unique.values()];
+}
+
+export async function validateResolvedOriginAddresses(
+  configuration: ProxyConfiguration,
+  route: ProxyRouteConfiguration,
+  resolver: OriginAddressResolver,
+  selectedOrigin: ProxyOriginRouteConfiguration = getProxyRouteOrigins(route)[0]!,
+): Promise<readonly ResolvedOriginAddress[]> {
+  return validateResolvedTargetAddresses(
+    configuration,
+    resolver,
+    selectedOrigin.originHostname,
+  );
+}
+
+/**
+ * Shield endpoints are operator-configured deployment addresses, validated
+ * with the same address policy as origins (production forbids loopback and
+ * private ranges unless explicitly allowlisted for local development).
+ */
+export async function validateResolvedShieldAddresses(
+  configuration: ProxyConfiguration,
+  resolver: OriginAddressResolver,
+  shieldHostname: string,
+): Promise<readonly ResolvedOriginAddress[]> {
+  return validateResolvedTargetAddresses(configuration, resolver, shieldHostname);
 }
 
 export const systemOriginAddressResolver: OriginAddressResolver = async (

@@ -21,6 +21,11 @@ import {
   queueTransactionalEmail,
   TransactionalEmailUnavailableError,
 } from "./email-outbox.js";
+import {
+  decryptMfaSecret,
+  recoveryCodeHash,
+  verifyTotp,
+} from "./security-mfa.js";
 
 const registerSchema = z.object({
   email: z.email().max(320).transform((email) => email.trim().toLowerCase()),
@@ -30,6 +35,8 @@ const registerSchema = z.object({
 const loginSchema = z.object({
   email: z.email().max(320).transform((email) => email.trim().toLowerCase()),
   password: z.string().min(1).max(128),
+  mfaCode: z.string().regex(/^\d{6}$/).optional(),
+  recoveryCode: z.string().min(10).max(32).optional(),
 });
 const opaqueTokenSchema = z.object({ token: z.string().min(32).max(128) });
 const passwordResetRequestSchema = z.object({
@@ -38,6 +45,8 @@ const passwordResetRequestSchema = z.object({
 const passwordResetSchema = z.object({
   token: z.string().min(32).max(128),
   newPassword: z.string().min(12).max(128),
+  mfaCode: z.string().regex(/^\d{6}$/).optional(),
+  recoveryCode: z.string().min(10).max(32).optional(),
 });
 const otpRequestSchema = z.object({
   email: z.email().max(320).transform((email) => email.trim().toLowerCase()),
@@ -45,6 +54,8 @@ const otpRequestSchema = z.object({
 const otpVerifySchema = z.object({
   email: z.email().max(320).transform((email) => email.trim().toLowerCase()),
   code: z.string().regex(/^\d{6}$/),
+  mfaCode: z.string().regex(/^\d{6}$/).optional(),
+  recoveryCode: z.string().min(10).max(32).optional(),
 });
 const emailChangeRequestSchema = z.object({
   newEmail: z.email().max(320).transform((email) => email.trim().toLowerCase()),
@@ -52,6 +63,8 @@ const emailChangeRequestSchema = z.object({
 });
 
 let missingUserPasswordHash: Promise<string> | undefined;
+
+class RecoveryCodeUnavailableError extends Error {}
 
 function createAccessToken(
   server: FastifyInstance,
@@ -81,25 +94,6 @@ function buildEmailActionUrl(
   }
   url.searchParams.set("token", token);
   return url.toString();
-}
-
-async function createRefreshToken(
-  server: FastifyInstance,
-  userId: string,
-  familyId: string,
-): Promise<{ id: string; token: string }> {
-  const id = createTokenId();
-  const token = createOpaqueToken();
-  await server.prisma.refreshToken.create({
-    data: {
-      id,
-      userId,
-      familyId,
-      tokenHash: digestToken(token),
-      expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000),
-    },
-  });
-  return { id, token };
 }
 
 async function createEmailToken(
@@ -188,14 +182,27 @@ export async function registerAuthRoutes(
               createdById: userId,
             });
           } else if (refreshToken) {
+            const now = new Date();
             await transaction.refreshToken.create({
               data: {
                 id: refreshId,
                 userId,
                 familyId,
                 tokenHash: digestToken(refreshToken),
-                expiresAt: new Date(Date.now() + REFRESH_TOKEN_TTL_SECONDS * 1000),
+                expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000),
+                lastActiveAt: now,
+                ipAddress: request.ip,
+                userAgent: typeof request.headers["user-agent"] === "string"
+                  ? request.headers["user-agent"].slice(0, 512)
+                  : null,
               },
+            });
+            await recordAudit(transaction, {
+              actorId: userId,
+              action: "auth.session.created",
+              resourceType: "session",
+              resourceId: familyId,
+              requestId: request.id,
             });
           }
           await recordAudit(transaction, {
@@ -258,7 +265,21 @@ export async function registerAuthRoutes(
     async (request, reply) => {
       const user = await server.prisma.user.findUnique({
         where: { email: request.body.email },
-        select: { id: true, email: true, passwordHash: true, emailVerifiedAt: true },
+        select: {
+          id: true,
+          email: true,
+          passwordHash: true,
+          emailVerifiedAt: true,
+          mfaCredential: {
+            select: {
+              enabled: true,
+              secretCiphertext: true,
+              secretIv: true,
+              secretTag: true,
+              keyVersion: true,
+            },
+          },
+        },
       });
       const passwordHash =
         user?.passwordHash ??
@@ -270,6 +291,15 @@ export async function registerAuthRoutes(
         request.body.password,
       );
       if (!user || !validPassword) {
+        if (user) {
+          await recordAudit(server.prisma, {
+            actorId: user.id,
+            action: "auth.login_failed",
+            resourceType: "user",
+            resourceId: user.id,
+            requestId: request.id,
+          });
+        }
         return sendApiError(
           reply,
           request.id,
@@ -288,19 +318,104 @@ export async function registerAuthRoutes(
         );
       }
 
+      let recoveryCodeId: string | null = null;
+      if (user.mfaCredential?.enabled) {
+        let valid = false;
+        if (request.body.mfaCode) {
+          try {
+            valid = verifyTotp(
+              decryptMfaSecret(server, user.mfaCredential),
+              request.body.mfaCode,
+            );
+          } catch {
+            valid = false;
+          }
+        } else if (request.body.recoveryCode) {
+          const recovery = await server.prisma.recoveryCode.findUnique({
+            where: { codeHash: recoveryCodeHash(request.body.recoveryCode) },
+          });
+          if (recovery && recovery.userId === user.id && !recovery.usedAt && !recovery.revokedAt) {
+            recoveryCodeId = recovery.id;
+            valid = true;
+          }
+        }
+        if (!valid) {
+          await recordAudit(server.prisma, {
+            actorId: user.id,
+            action: "auth.mfa.login_failed",
+            resourceType: "session",
+            resourceId: "login",
+            requestId: request.id,
+          });
+          return sendApiError(reply, request.id, 401, "mfa_required", "A valid authenticator code or recovery code is required");
+        }
+      }
+
       const familyId = randomUUID();
-      const refresh = await createRefreshToken(server, user.id, familyId);
-      await recordAudit(server.prisma, {
-        actorId: user.id,
-        action: "auth.login",
-        resourceType: "session",
-        resourceId: familyId,
-        requestId: request.id,
+      const refresh = createOpaqueToken();
+      const refreshId = createTokenId();
+      const now = new Date();
+      const sessionCreated = await server.prisma.$transaction(async (transaction) => {
+        if (recoveryCodeId) {
+          const consumed = await transaction.recoveryCode.updateMany({
+            where: { id: recoveryCodeId, userId: user.id, usedAt: null, revokedAt: null },
+            data: { usedAt: now },
+          });
+          if (consumed.count !== 1) return false;
+        }
+        await transaction.refreshToken.create({
+          data: {
+            id: refreshId,
+            userId: user.id,
+            familyId,
+            tokenHash: digestToken(refresh),
+            expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000),
+            lastActiveAt: now,
+            ipAddress: request.ip,
+            userAgent: typeof request.headers["user-agent"] === "string"
+              ? request.headers["user-agent"].slice(0, 512)
+              : null,
+          },
+        });
+        await recordAudit(transaction, {
+          actorId: user.id,
+          action: "auth.login",
+          resourceType: "session",
+          resourceId: familyId,
+          requestId: request.id,
+        });
+        await recordAudit(transaction, {
+          actorId: user.id,
+          action: "auth.session.created",
+          resourceType: "session",
+          resourceId: familyId,
+          requestId: request.id,
+        });
+        if (recoveryCodeId) {
+          await recordAudit(transaction, {
+            actorId: user.id,
+            action: "auth.recovery_code.used",
+            resourceType: "user",
+            resourceId: user.id,
+            requestId: request.id,
+          });
+        }
+        return true;
       });
+      if (!sessionCreated) {
+        await recordAudit(server.prisma, {
+          actorId: user.id,
+          action: "auth.mfa.login_failed",
+          resourceType: "session",
+          resourceId: "login",
+          requestId: request.id,
+        });
+        return sendApiError(reply, request.id, 401, "mfa_required", "A valid authenticator code or recovery code is required");
+      }
       setAuthCookies(
         reply,
         createAccessToken(server, user.id, familyId),
-        refresh.token,
+        refresh,
         server.appConfig,
       );
       return reply.send({ user: { id: user.id, email: user.email } });
@@ -431,7 +546,20 @@ export async function registerAuthRoutes(
     async (request, reply) => {
       const user = await server.prisma.user.findUnique({
         where: { email: request.body.email },
-        select: { id: true, email: true, emailVerifiedAt: true },
+        select: {
+          id: true,
+          email: true,
+          emailVerifiedAt: true,
+          mfaCredential: {
+            select: {
+              enabled: true,
+              secretCiphertext: true,
+              secretIv: true,
+              secretTag: true,
+              keyVersion: true,
+            },
+          },
+        },
       });
       if (!user) {
         return sendApiError(reply, request.id, 401, "invalid_otp", "Email code is invalid or expired");
@@ -462,13 +590,52 @@ export async function registerAuthRoutes(
             },
           });
         }
+        await recordAudit(server.prisma, {
+          actorId: user.id,
+          action: "auth.otp_failed",
+          resourceType: "user",
+          resourceId: user.id,
+          requestId: request.id,
+        });
         return sendApiError(reply, request.id, 401, "invalid_otp", "Email code is invalid or expired");
+      }
+
+      let recoveryCodeId: string | null = null;
+      if (user.mfaCredential?.enabled) {
+        let valid = false;
+        if (request.body.mfaCode) {
+          try {
+            valid = verifyTotp(decryptMfaSecret(server, user.mfaCredential), request.body.mfaCode);
+          } catch {
+            valid = false;
+          }
+        } else if (request.body.recoveryCode) {
+          const recovery = await server.prisma.recoveryCode.findUnique({
+            where: { codeHash: recoveryCodeHash(request.body.recoveryCode) },
+          });
+          if (recovery && recovery.userId === user.id && !recovery.usedAt && !recovery.revokedAt) {
+            recoveryCodeId = recovery.id;
+            valid = true;
+          }
+        }
+        if (!valid) {
+          await recordAudit(server.prisma, {
+            actorId: user.id,
+            action: "auth.mfa.otp_failed",
+            resourceType: "session",
+            resourceId: "otp",
+            requestId: request.id,
+          });
+          return sendApiError(reply, request.id, 401, "mfa_required", "A valid authenticator code or recovery code is required");
+        }
       }
 
       const familyId = randomUUID();
       const refreshToken = createOpaqueToken();
       const refreshId = createTokenId();
-      const result = await server.prisma.$transaction(async (transaction) => {
+      let result: { consumed: boolean; welcomeEmailQueued: boolean };
+      try {
+        result = await server.prisma.$transaction(async (transaction) => {
         const updated = await transaction.emailToken.updateMany({
           where: {
             id: challenge.id,
@@ -481,6 +648,13 @@ export async function registerAuthRoutes(
         });
         if (updated.count !== 1) {
           return { consumed: false, welcomeEmailQueued: false };
+        }
+        if (recoveryCodeId) {
+          const consumed = await transaction.recoveryCode.updateMany({
+            where: { id: recoveryCodeId, userId: user.id, usedAt: null, revokedAt: null },
+            data: { usedAt: now },
+          });
+          if (consumed.count !== 1) throw new RecoveryCodeUnavailableError();
         }
         if (!user.emailVerifiedAt) {
           await transaction.user.update({
@@ -495,6 +669,11 @@ export async function registerAuthRoutes(
             familyId,
             tokenHash: digestToken(refreshToken),
             expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000),
+            lastActiveAt: now,
+            ipAddress: request.ip,
+            userAgent: typeof request.headers["user-agent"] === "string"
+              ? request.headers["user-agent"].slice(0, 512)
+              : null,
           },
         });
         await recordAudit(transaction, {
@@ -504,6 +683,22 @@ export async function registerAuthRoutes(
           resourceId: familyId,
           requestId: request.id,
         });
+        await recordAudit(transaction, {
+          actorId: user.id,
+          action: "auth.session.created",
+          resourceType: "session",
+          resourceId: familyId,
+          requestId: request.id,
+        });
+        if (recoveryCodeId) {
+          await recordAudit(transaction, {
+            actorId: user.id,
+            action: "auth.recovery_code.used",
+            resourceType: "user",
+            resourceId: user.id,
+            requestId: request.id,
+          });
+        }
         let welcomeEmailQueued = false;
         if (!user.emailVerifiedAt) {
           try {
@@ -519,7 +714,11 @@ export async function registerAuthRoutes(
           }
         }
         return { consumed: true, welcomeEmailQueued };
-      });
+        });
+      } catch (error) {
+        if (!(error instanceof RecoveryCodeUnavailableError)) throw error;
+        return sendApiError(reply, request.id, 401, "mfa_required", "A valid authenticator code or recovery code is required");
+      }
       if (!result.consumed) {
         return sendApiError(reply, request.id, 401, "invalid_otp", "Email code is invalid or expired");
       }
@@ -592,7 +791,9 @@ export async function registerAuthRoutes(
       const tokenHash = digestToken(request.body.token);
       const passwordHash = await hashPassword(request.body.newPassword);
       const now = new Date();
-      const reset = await server.prisma.$transaction(async (transaction) => {
+      let reset: { readonly id: string; readonly email: string } | null;
+      try {
+        reset = await server.prisma.$transaction(async (transaction) => {
         const token = await transaction.emailToken.findUnique({
           where: { tokenHash },
           select: { id: true, userId: true, purpose: true, expiresAt: true, consumedAt: true },
@@ -603,6 +804,38 @@ export async function registerAuthRoutes(
           token.consumedAt ||
           token.expiresAt <= now
         ) return null;
+        const credential = await transaction.mfaCredential.findUnique({
+          where: { userId: token.userId },
+        });
+        let recoveryCodeId: string | null = null;
+        if (credential?.enabled) {
+          let valid = false;
+          if (request.body.mfaCode) {
+            try {
+              valid = verifyTotp(decryptMfaSecret(server, credential), request.body.mfaCode);
+            } catch {
+              valid = false;
+            }
+          } else if (request.body.recoveryCode) {
+            const recovery = await transaction.recoveryCode.findUnique({
+              where: { codeHash: recoveryCodeHash(request.body.recoveryCode) },
+            });
+            if (recovery && recovery.userId === token.userId && !recovery.usedAt && !recovery.revokedAt) {
+              recoveryCodeId = recovery.id;
+              valid = true;
+            }
+          }
+          if (!valid) {
+            await recordAudit(transaction, {
+              actorId: token.userId,
+              action: "auth.password_reset_factor_failed",
+              resourceType: "user",
+              resourceId: token.userId,
+              requestId: request.id,
+            });
+            return null;
+          }
+        }
         const consumed = await transaction.emailToken.updateMany({
           where: {
             id: token.id,
@@ -613,15 +846,44 @@ export async function registerAuthRoutes(
           data: { consumedAt: now },
         });
         if (consumed.count !== 1) return null;
+        if (recoveryCodeId) {
+          const consumedRecovery = await transaction.recoveryCode.updateMany({
+            where: { id: recoveryCodeId, userId: token.userId, usedAt: null, revokedAt: null },
+            data: { usedAt: now },
+          });
+          if (consumedRecovery.count !== 1) throw new RecoveryCodeUnavailableError();
+        }
         const user = await transaction.user.update({
           where: { id: token.userId },
           data: { passwordHash },
-          select: { id: true, email: true },
+          select: {
+            id: true,
+            email: true,
+            mfaCredential: {
+              select: {
+                enabled: true,
+                secretCiphertext: true,
+                secretIv: true,
+                secretTag: true,
+                keyVersion: true,
+              },
+            },
+          },
         });
-        await transaction.refreshToken.updateMany({
+        const revokedSessions = await transaction.refreshToken.updateMany({
           where: { userId: user.id, revokedAt: null },
           data: { revokedAt: now },
         });
+        if (revokedSessions.count > 0) {
+          await recordAudit(transaction, {
+            actorId: user.id,
+            action: "auth.sessions.revoked_password_reset",
+            resourceType: "user",
+            resourceId: user.id,
+            requestId: request.id,
+            metadata: { revokedCount: revokedSessions.count },
+          });
+        }
         await recordAudit(transaction, {
           actorId: user.id,
           action: "auth.password_reset",
@@ -629,8 +891,21 @@ export async function registerAuthRoutes(
           resourceId: user.id,
           requestId: request.id,
         });
+        if (recoveryCodeId) {
+          await recordAudit(transaction, {
+            actorId: user.id,
+            action: "auth.recovery_code.used",
+            resourceType: "user",
+            resourceId: user.id,
+            requestId: request.id,
+          });
+        }
         return user;
-      });
+        });
+      } catch (error) {
+        if (!(error instanceof RecoveryCodeUnavailableError)) throw error;
+        return sendApiError(reply, request.id, 400, "invalid_reset_token", "Password reset token is invalid or expired");
+      }
       if (!reset) {
         return sendApiError(reply, request.id, 400, "invalid_reset_token", "Password reset token is invalid or expired");
       }
@@ -892,6 +1167,11 @@ export async function registerAuthRoutes(
               familyId: current.familyId,
               tokenHash: digestToken(nextToken),
               expiresAt: new Date(now.getTime() + REFRESH_TOKEN_TTL_SECONDS * 1000),
+              lastActiveAt: now,
+              ipAddress: request.ip,
+              userAgent: typeof request.headers["user-agent"] === "string"
+                ? request.headers["user-agent"].slice(0, 512)
+                : null,
             },
           });
           const consumed = await transaction.refreshToken.updateMany({

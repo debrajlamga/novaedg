@@ -3,6 +3,124 @@
 Changes are recorded by milestone. This changelog does not imply a production
 release or availability of product infrastructure.
 
+## 2026-12-08 — M29 distributed cache storage (partial)
+
+- Fixed the additive M29 migration so it applies cleanly: removed an empty
+  duplicate migration directory and aligned hand-written index names with the
+  Prisma schema. A guarded disposable PostgreSQL 17 primary/shadow pair applied
+  42 migrations, reports up to date, and produces a clean shadow diff.
+- Added a real 8-test integration suite for the shared cache adapter against a
+  local S3-compatible service (MaxIO v0.4.2) and disposable PostgreSQL. It
+  covers SHA-256/length verification, tenant and `Vary` isolation, interrupted
+  uploads, eviction, expiration, purge/fill fencing, expired-lease recovery,
+  bounded waiters and cross-application quota serialization.
+- Fixed two defects exposed only by real integration: Prisma could not
+  deserialize advisory-lock `void` results, and default AWS SDK `aws-chunked`
+  framing was stored verbatim by an S3-compatible server. Lock results are cast
+  to text; request/response checksum handling is `WHEN_REQUIRED` while the
+  adapter keeps its own SHA-256 verification.
+- Added a bounded M21 Prometheus gauge for committed shared-cache objects,
+  bytes, active fill leases and pending cleanup.
+- Independent cache containers, container/network/outage recovery, Origin
+  Shield runtime, shield/cache-tier configuration synchronization, Gate #1/#2
+  and independent human review remain open. M29 is not accepted and no public
+  deployment, commit or push occurred.
+
+## 2026-12-08 — M28 distributed cache purge runtime (partial)
+
+- Added an authenticated poller that runs inside each configured proxy process
+  and invokes that process's existing cache-store instance, preserving local
+  M8.5 purge epochs.
+- Added application-bound, region/node-scoped purge dispatch; bounded node
+  fan-out; persistent 30-second delivery leases, retry state, idempotency and
+  fail-closed empty-node behavior; and per-node status visibility.
+- Added strict URL/prefix/hostname/zone/application scope handling and
+  cross-tenant/node credential checks using M26's existing edge credentials.
+- A guarded disposable-PostgreSQL test exercised two independent proxy
+  processes with separate cache directories, real cache deletion, interrupted
+  claim recovery, partial status and eventual completion after reconnect.
+- Final root Gate #1 and immediate unchanged-source Gate #2 passed with API
+  286/286, release-manifest 4/4, Web 11/11, database-safety 12/12,
+  deployment-preflight 2/2, zero skips, and clean 41-migration guarded schema
+  diff. The initial failed gate attempt is retained in Git-ignored evidence.
+- Distributed cache bodies, distributed fill coalescing/fencing, cache
+  configuration synchronization, executable Origin Shield routing, strong
+  global consistency, container deployment and capacity remain unimplemented
+  or externally unverified. No public deployment, commit or push occurred.
+
+## 2026-12-08 — M27 advanced CDN foundation
+
+- Reused M8 cache/purge/analytics, M26 edge node/purge and M25 deployment
+  foundations for tier, origin-shield, purge-job, regional-policy and image
+  policy persistence.
+- Added real Sharp-based WebP, AVIF, JPEG and PNG transformations with input,
+  dimension, pixel and quality limits. Real native Node Brotli/Gzip negotiation,
+  thresholds, `Vary`, already-encoded and range-response safeguards are tested.
+- Added persisted purge dispatch and node acknowledgements. Purge status remains
+  partial/propagating until eligible acknowledgements confirm; a partial or
+  failed purge is never globally successful.
+- HTTP/3/QUIC support remains BLOCKED because no verified runtime/configuration
+  exists. Distributed cache performance, origin-shield execution and global
+  deployment remain external verification requirements.
+
+## 2026-12-08 — M26 local multi-region edge foundation
+
+- Added persistent edge-region, edge-node, credential, heartbeat,
+  configuration-sync, routing-policy and regional purge models.
+- Reused existing authentication, organization RBAC, proxy configuration
+  synchronization and cache purge architecture rather than creating a
+  duplicate data plane.
+- Added high-entropy node credentials, digest-only storage, rotation,
+  revocation, drain, quarantine and decommission lifecycle operations.
+- Added bounded health-aware priority/weighted routing decisions and guarded
+  integration coverage for invalid credentials, heartbeat, cross-tenant access
+  and routing.
+- Gate #1 and immediate unchanged-source Gate #2 passed API 279/279,
+  release-manifest 4/4, Web 11/11, database-safety 12/12, zero skips.
+  Both 38-migration guarded primary/shadow pairs had clean schema diffs.
+- No GeoDNS, Anycast/BGP, public regions, global cache, worldwide availability
+  or 50–70 million capacity is claimed. `novaedge_m2_dev` was untouched and M14
+  remains UNKNOWN / INSUFFICIENT EVIDENCE. No commit, push or deployment occurred.
+
+## 2026-12-08 — M25 production deployment foundation (partial)
+
+- Documented the logical multi-server NOVAEDGE topology for edge/proxy, API,
+  web, PostgreSQL primary/standby, workers, DNS, monitoring and backup roles.
+- Added a fail-safe deployment preflight that validates production HTTPS
+  environment fields, Docker Compose configuration, optional release manifests
+  and an optional read-only production database identity check.
+- Added bounded CPU, memory and PID limits plus read-only roots and bounded
+  tmpfs mounts for Node/Caddy production services. Existing scanner and
+  monitoring safeguards remain reused.
+- Added the deployment/rollback runbook and clearly separated local validation
+  from public deployment, database HA, external alert delivery and
+  50–70 million customer capacity.
+- No VPS login, host firewall/permission change, public deployment,
+  `novaedge_m2_dev` access or migration was performed. M14 remains UNKNOWN /
+  INSUFFICIENT EVIDENCE.
+
+## 2026-12-08 — Alternate-provider removal and Razorpay-only billing cleanup
+
+- Removed every repository reference and implementation associated with the
+  former alternate payment provider. There are no remaining provider adapters,
+  routes, webhook handlers, environment variables, schema fields, migrations,
+  frontend logic or documentation references.
+- The billing architecture is now Razorpay-only. The existing provider-neutral
+  billing core is retained with no provider-selection abstraction for an
+  unimplemented provider.
+- Razorpay order creation, server-side payment signature verification,
+  raw-body webhook verification, duplicate-event processing, subscription
+  lifecycle, refund, invoice, usage and transaction-history code is preserved
+  and covered by focused unit/database regressions.
+- Both actual acceptance gates passed with no source changes between them:
+  Gate #1 and Gate #2 each passed API 275/275, release-manifest 4/4,
+  Web 11/11, database-safety 12/12, zero skips; both primary/shadow pairs
+  applied 37 migrations and reported clean guarded schema diffs.
+- Repository-wide provider removal search returned no remaining references.
+  Real Razorpay sandbox credentials and live sandbox settlement/refund
+  verification remain external requirements. No public deployment,
+  `novaedge_m2_dev` write or commit/push occurred.
+
 ## 2026-12-07 — M23 local security hardening (partial)
 
 - A defensive M0–M22 review confirmed one MEDIUM tenant exposure: organization

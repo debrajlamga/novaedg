@@ -180,7 +180,7 @@ export function SupportDashboard({ internal = false }: { readonly internal?: boo
     void loadAgents();
   }, [loadAgents, loadTickets]);
 
-  async function openTicket(ticket: Ticket) {
+  async function openTicket(ticket: Pick<Ticket, "id">) {
     setError("");
     try {
       const result = internal
@@ -216,8 +216,7 @@ export function SupportDashboard({ internal = false }: { readonly internal?: boo
       setTicketFiles([]);
       setCursorStack([]);
       await loadTickets();
-      const ticket = tickets.find((item) => item.id === result.ticket.id);
-      if (ticket) await openTicket(ticket);
+      await openTicket(result.ticket);
     } catch (reason) {
       setError(errorText(reason));
     } finally {

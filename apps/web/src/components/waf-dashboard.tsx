@@ -8,9 +8,14 @@ interface Application { readonly id: string; readonly name: string }
 interface Policy {
   readonly id: string; readonly hostname: string | null; readonly enabled: boolean;
   readonly status: string; readonly maxInspectionBodyBytes: number;
-  readonly managedSensitivity: string; readonly runtimeHash: string | null;
+  readonly managedSensitivity: string; readonly desiredHash: string | null;
+  readonly runtimeHash: string | null; readonly runtimeGeneration: number | null;
   readonly failureCode: string | null;
   readonly customRules: readonly CustomRule[];
+  readonly unsupportedRules?: readonly {
+    readonly id: string; readonly name: string; readonly category: string;
+    readonly action: string; readonly reason: string;
+  }[];
 }
 interface CustomRule {
   readonly id: string; readonly name: string; readonly category: string;
@@ -99,15 +104,51 @@ export function WafDashboard() {
     }
   }
 
+  async function toggleRule(rule: CustomRule) {
+    if (!applicationId || !selectedOrganizationId) return;
+    setBusy(true);
+    setError("");
+    try {
+      await apiRequest(
+        `/proxy-applications/${applicationId}/waf/rules/${rule.id}?organizationId=${selectedOrganizationId}`,
+        apiJson("PATCH", { enabled: !rule.enabled }),
+      );
+      await load(applicationId);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not update custom rule.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteRule(rule: CustomRule) {
+    if (!applicationId || !selectedOrganizationId) return;
+    if (!window.confirm(`Delete custom rule "${rule.name}"? This takes effect after activation.`)) return;
+    setBusy(true);
+    setError("");
+    try {
+      await apiRequest(
+        `/proxy-applications/${applicationId}/waf/rules/${rule.id}?organizationId=${selectedOrganizationId}`,
+        { method: "DELETE" },
+      );
+      await load(applicationId);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "Could not delete custom rule.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function addRule(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!applicationId || !selectedOrganizationId) return;
+    const formElement = event.currentTarget;
     const policy = policies.find((entry) => entry.hostname === null) ?? policies[0];
     if (!policy) {
       setError("Create an application WAF policy before adding a custom rule.");
       return;
     }
-    const form = new FormData(event.currentTarget);
+    const form = new FormData(formElement);
     setBusy(true);
     setError("");
     try {
@@ -123,7 +164,7 @@ export function WafDashboard() {
         }),
       );
       await load(applicationId);
-      event.currentTarget.reset();
+      formElement.reset();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not create custom rule.");
     } finally {
@@ -154,10 +195,35 @@ export function WafDashboard() {
           <div className="dashboard-grid dashboard-grid--two">
             <article className="dashboard-card">
               <h2>Policy</h2>
-              <p>Status: <strong>{appPolicy?.status ?? "DISABLED"}</strong></p>
+              <p>Saved state: <strong>{appPolicy?.status ?? "DISABLED"}</strong></p>
               <p>Enabled: <strong>{appPolicy?.enabled ? "Yes" : "No"}</strong></p>
-              <p>Runtime: {appPolicy?.runtimeHash ? "Acknowledged" : "Not acknowledged"}</p>
+              <p>
+                Runtime enforcement:{" "}
+                <strong>
+                  {appPolicy?.status === "ACTIVE" && appPolicy.runtimeHash
+                    ? "Active (proxy acknowledged)"
+                    : appPolicy?.status === "FAILED"
+                      ? "Failed — see error below"
+                      : "Pending — saved but not yet acknowledged by the proxy"}
+                </strong>
+              </p>
+              {appPolicy?.runtimeGeneration !== null && appPolicy?.runtimeGeneration !== undefined && (
+                <p>Runtime generation: {appPolicy.runtimeGeneration}</p>
+              )}
               {appPolicy?.failureCode && <p className="form-alert">{appPolicy.failureCode}</p>}
+              {(appPolicy?.unsupportedRules ?? []).length > 0 && (
+                <div className="form-alert" role="alert">
+                  <p>Unsupported rules (not enforced):</p>
+                  <ul>
+                    {(appPolicy?.unsupportedRules ?? []).map((rule) => (
+                      <li key={rule.id}>
+                        <strong>{rule.name}</strong> · {rule.action} · {rule.reason}
+                      </li>
+                    ))}
+                  </ul>
+                  <p>CHALLENGE actions require a separate secure challenge flow and are never enforced as BLOCK, ALLOW or LOG.</p>
+                </div>
+              )}
               <div className="dashboard-actions">
                 <button className="button" type="button" disabled={busy} onClick={() => void savePolicy(!appPolicy?.enabled)}>
                   {appPolicy?.enabled ? "Disable WAF" : "Enable WAF"}
@@ -198,9 +264,20 @@ export function WafDashboard() {
             </form>
             <ul className="dashboard-list">
               {(appPolicy?.customRules ?? []).map((rule) => (
-                <li key={rule.id}><strong>{rule.name}</strong> · {rule.category} · {rule.action} · priority {rule.priority} · v{rule.version}</li>
+                <li key={rule.id}>
+                  <strong>{rule.name}</strong> · {rule.category} · {rule.action} · priority {rule.priority} · v{rule.version} · {rule.enabled ? "Enabled" : "Disabled"}
+                  {" "}
+                  <button className="button button--outline" type="button" disabled={busy} onClick={() => void toggleRule(rule)}>
+                    {rule.enabled ? "Disable" : "Enable"}
+                  </button>
+                  {" "}
+                  <button className="button button--outline" type="button" disabled={busy} onClick={() => void deleteRule(rule)}>
+                    Delete
+                  </button>
+                </li>
               ))}
             </ul>
+            <p>Supported actions: BLOCK, ALLOW, LOG. LOG evaluates and records without blocking (dry-run). CHALLENGE is not supported.</p>
           </article>
 
           <article className="dashboard-card">

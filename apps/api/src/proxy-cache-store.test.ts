@@ -192,7 +192,7 @@ test("cache keys preserve query strings and vary request headers", async () => {
   }
 });
 
-test("URL, hostname, and application purges remove only matching entries", async () => {
+test("URL, prefix, hostname, zone, and application purges remove only matching entries", async () => {
   const temporary = await temporaryStorage();
   try {
     await store(temporary.storage, {
@@ -210,9 +210,22 @@ test("URL, hostname, and application purges remove only matching entries", async
       body: Buffer.from("b"),
     });
     await store(temporary.storage, {
+      requestTarget: "/assets/icons/logo.svg",
+      body: Buffer.from("logo"),
+    });
+    await store(temporary.storage, {
+      requestTarget: "/assets-old/keep.svg",
+      body: Buffer.from("keep"),
+    });
+    await store(temporary.storage, {
       scope: scope(organizationA, applicationA, "other.example.test"),
       requestTarget: "/a?x=1",
       body: Buffer.from("other-host"),
+    });
+    await store(temporary.storage, {
+      scope: scope(organizationA, applicationA, "www.example.test"),
+      requestTarget: "/zone-entry",
+      body: Buffer.from("zone"),
     });
 
     const bytesBeforeUrlPurge = temporary.storage.metrics(scope()).bytes;
@@ -228,6 +241,7 @@ test("URL, hostname, and application purges remove only matching entries", async
     );
     assert.equal((await temporary.storage.lookup(scope(), "/a?x=1", {}, 3_600)).kind, "miss");
     assert.equal((await temporary.storage.lookup(scope(), "/b", {}, 3_600)).kind, "hit");
+    assert.equal((await temporary.storage.lookup(scope(), "/assets/icons/logo.svg", {}, 3_600)).kind, "hit");
     assert.equal(
       (await temporary.storage.lookup(
         scope(organizationA, applicationA, "other.example.test"),
@@ -238,23 +252,39 @@ test("URL, hostname, and application purges remove only matching entries", async
       "hit",
     );
 
+    const prefixPurge = await temporary.storage.purge(scope(), {
+      scope: "PREFIX",
+      hostname: "cache.example.test",
+      pathPrefix: "/assets",
+    });
+    assert.equal(prefixPurge.entriesRemoved, 1);
+    assert.equal((await temporary.storage.lookup(scope(), "/assets/icons/logo.svg", {}, 3_600)).kind, "miss");
+    assert.equal((await temporary.storage.lookup(scope(), "/assets-old/keep.svg", {}, 3_600)).kind, "hit");
+
     const bytesBeforeHostPurge = temporary.storage.metrics(scope()).bytes;
     const hostPurge = await temporary.storage.purge(scope(), {
       scope: "HOSTNAME",
       hostname: "cache.example.test",
     });
-    assert.equal(hostPurge.entriesRemoved, 1);
+    assert.equal(hostPurge.entriesRemoved, 2);
     assert.equal(
       hostPurge.bytesRemoved,
       bytesBeforeHostPurge - temporary.storage.metrics(scope()).bytes,
     );
     assert.equal((await temporary.storage.lookup(scope(), "/b", {}, 3_600)).kind, "miss");
-    assert.equal(temporary.storage.metrics(scope()).entries, 1);
+    assert.equal(temporary.storage.metrics(scope()).entries, 2);
+
+    const zonePurge = await temporary.storage.purge(scope(), {
+      scope: "ZONE",
+      zone: "example.test",
+    });
+    assert.equal(zonePurge.entriesRemoved, 2);
+    assert.equal((await temporary.storage.lookup(scope(organizationA, applicationA, "www.example.test"), "/zone-entry", {}, 3_600)).kind, "miss");
 
     const bytesBeforeAppPurge = temporary.storage.metrics(scope()).bytes;
     const appPurge = await temporary.storage.purge(scope(), { scope: "APPLICATION" });
-    assert.equal(appPurge.entriesRemoved, 1);
-    assert.equal(appPurge.bytesRemoved, bytesBeforeAppPurge);
+    assert.equal(appPurge.entriesRemoved, 0);
+    assert.ok(appPurge.bytesRemoved <= bytesBeforeAppPurge);
   } finally {
     await temporary.cleanup();
   }

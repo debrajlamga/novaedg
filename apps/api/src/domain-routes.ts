@@ -949,6 +949,8 @@ export async function registerDomainRoutes(server: FastifyInstance): Promise<voi
                 previous.tokenHash,
                 server.appConfig.domainVerificationResolvers,
                 server.appConfig.domainVerificationTimeoutMs,
+                undefined,
+                server.appConfig.domainVerificationDnsPort,
               );
       } catch (error) {
         server.log.warn({

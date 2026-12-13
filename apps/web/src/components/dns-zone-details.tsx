@@ -81,6 +81,13 @@ interface DnsLookupResult {
   readonly resolverUsed: string | null;
 }
 
+interface AuthoritativeStatus {
+  readonly authoritative: {
+    readonly listening: boolean;
+    readonly publicOperational: boolean;
+  };
+}
+
 interface DnssecStatus {
   readonly zoneId: string;
   readonly domain: string;
@@ -199,6 +206,7 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
   const [lookupResult, setLookupResult] = useState<DnsLookupResult | null>(null);
   const [lookupLoading, setLookupLoading] = useState(false);
   const [dnssec, setDnssec] = useState<DnssecStatus | null>(null);
+  const [authoritativeListening, setAuthoritativeListening] = useState(false);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const membership = zone
@@ -218,7 +226,7 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
     setLoading(true);
     setError("");
     try {
-      const [zoneResponse, recordResponse, historyResponse, dnssecResponse] = await Promise.all([
+      const [zoneResponse, recordResponse, historyResponse, dnssecResponse, authoritativeResponse] = await Promise.all([
         apiRequest<{ zone: DnsZone }>(`/dns/zones/${zoneId}`),
         apiRequest<{
           records: DnsRecord[];
@@ -231,6 +239,9 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
         apiRequest<{ dnssec: DnssecStatus }>(
           `/dns/zones/${zoneId}/dnssec`,
         ).catch(() => null),
+        apiRequest<AuthoritativeStatus>(
+          "/authoritative/status",
+        ).catch(() => null),
       ]);
       setZone(zoneResponse.zone);
       setLookupDomain((current) => current || zoneResponse.zone.domain);
@@ -240,6 +251,7 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
       setHistory(historyResponse.history);
       setHistoryCursor(historyResponse.pagination.nextCursor);
       setDnssec(dnssecResponse?.dnssec ?? null);
+      setAuthoritativeListening(authoritativeResponse?.authoritative.listening ?? false);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not load DNS zone.");
     } finally {
@@ -647,7 +659,12 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
         <div className="dns-zone-title">
           <div>
             <h1>{zone.domain}</h1>
-            <p>Stored zone configuration · authoritative DNS is not configured</p>
+            <p>
+              Stored zone configuration ·{" "}
+              {authoritativeListening
+                ? "local authoritative DNS is listening"
+                : "authoritative DNS is not configured"}
+            </p>
           </div>
           <span className={`dashboard-badge dns-status dns-status--${zone.status.toLowerCase()}`}>
             {statusLabel(zone.status)}
@@ -1069,7 +1086,9 @@ export function DnsZoneDetails({ zoneId }: { readonly zoneId: string }) {
                 </button>
               </div>
               <p className="account-form__hint">
-                Activation requires an authoritative DNS provider and will not change this zone today.
+                {authoritativeListening
+                  ? "This local authoritative server can activate and serve the zone."
+                  : "Activation requires an authoritative DNS provider and will not change this zone today."}
               </p>
             </>
           )}

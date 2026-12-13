@@ -5,6 +5,12 @@ import type {
   AuthoritativeDnsServer,
   AuthoritativeZoneManager,
 } from "./authoritative-dns.js";
+import type { CustomerStorageService } from "./customer-storage.js";
+import type {
+  ApiUsageWriter,
+  DnsAnalyticsWriter,
+  StorageTransferWriter,
+} from "./analytics-telemetry.js";
 
 export type AuthContext =
   | {
@@ -26,10 +32,16 @@ declare module "fastify" {
     prisma: PrismaClient;
     authoritativeZoneManager: AuthoritativeZoneManager;
     authoritativeDnsServer: AuthoritativeDnsServer;
+    customerStorage: CustomerStorageService | null;
+    dnsAnalyticsWriter: DnsAnalyticsWriter;
+    apiUsageWriter: ApiUsageWriter;
+    storageTransferWriter: StorageTransferWriter;
   }
 
   interface FastifyRequest {
     auth: AuthContext | null;
+    rawBody: string | null;
+    analyticsOrganizationId: string | null;
   }
 }
 

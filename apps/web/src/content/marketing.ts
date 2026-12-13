@@ -124,7 +124,7 @@ export const products: readonly Product[] = [
     useCases: ["Inventory internal tools.", "Design identity-based access rules.", "Plan a migration from broad network access."],
     howItWorks: ["Integrate trusted identity and device signals.", "Define narrow application policies.", "Deploy a gateway and validate access and revocation."],
     integrations: "No identity provider, access gateway or device posture integration is configured.",
-    faq: [{ question: "Can my team sign in through NOVAEDGE today?", answer: "No. Customer authentication and Zero Trust access are not implemented." }, { question: "Is this an identity provider?", answer: "No. The product is planned and no identity integrations are active." }],
+    faq: [{ question: "Can my team sign in through NOVAEDGE today?", answer: "Local customer authentication exists in development; Zero Trust access is not implemented and no public sign-in service is offered." }, { question: "Is this an identity provider?", answer: "No. The product is planned and no identity integrations are active." }],
   },
   {
     slug: "tunnels",
@@ -432,7 +432,7 @@ export const products: readonly Product[] = [
     useCases: ["Map groups to future application policies.", "Document joiner/mover/leaver workflows.", "Assess identity-provider requirements."],
     howItWorks: ["Select and configure a verified identity provider.", "Map users, groups and assurance context.", "Test provisioning, policy decisions and revocation."],
     integrations: "No SAML/OIDC identity provider, directory sync or user provisioning is configured.",
-    faq: [{ question: "Can I connect an identity provider?", answer: "No. Identity integrations are planned; customer authentication is not yet implemented." }, { question: "Is MFA available?", answer: "No account sign-in or MFA workflow is available." }],
+    faq: [{ question: "Can I connect an identity provider?", answer: "No. Identity integrations are planned; local customer authentication exists in development but no public identity service is offered." }, { question: "Is MFA available?", answer: "Local account MFA exists in development; no public account service is offered." }],
   },
   {
     slug: "device-security",
@@ -565,10 +565,10 @@ export const solutions: readonly Solution[] = [
 ];
 
 export const developerPages = [
-  { slug: "api", title: "API overview", summary: "A concise view of what is and is not callable today.", detail: "The current API exposes only process health routes: GET /health/live and GET /health/ready. There is no versioned customer API, authentication, OpenAPI contract, API key, or product endpoint yet." },
-  { slug: "getting-started", title: "Getting started", summary: "Understand the project before planning an integration.", detail: "NOVAEDGE is in foundation and public-site development. Product workflows are not available. Review product availability and the documented service boundaries before designing a dependency." },
+  { slug: "api", title: "API overview", summary: "A concise view of what is and is not callable today.", detail: "The local API exposes a versioned customer API under /api/v1 with authentication, OpenAPI docs, and scoped API keys. No public production API is offered." },
+  { slug: "getting-started", title: "Getting started", summary: "Understand the project before planning an integration.", detail: "NOVAEDGE is in local development. Product workflows exist locally but no public production service is offered. Review product availability and the documented service boundaries before designing a dependency." },
   { slug: "tools", title: "Developer tools", summary: "Tooling concepts are planned; the current repository includes a local API workspace.", detail: "There is no production CLI, API playground, Terraform provider or integration marketplace. The local project uses npm workspaces, TypeScript, a native API health endpoint and a Next.js public web application." },
-  { slug: "sdks", title: "SDKs and CLI", summary: "SDK and CLI delivery follows a stable public API.", detail: "No NOVAEDGE SDK or CLI is published. Client libraries will be considered after API contracts, authentication and versioning are implemented and tested." },
+  { slug: "sdks", title: "SDKs and CLI", summary: "SDK and CLI delivery follows a stable public API.", detail: "No NOVAEDGE SDK or CLI is published. Client libraries will be considered after the public API contract is stabilized and production-verified." },
   { slug: "integrations", title: "Integrations", summary: "No external product providers are connected yet.", detail: "DNS, identity, payment, storage, email and model-provider connections are not configured. Integration guides will be added when a provider and verified workflow are selected." },
 ] as const;
 

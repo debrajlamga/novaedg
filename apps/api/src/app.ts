@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import Fastify, { type FastifyInstance } from "fastify";
 import cookie from "@fastify/cookie";
 import cors from "@fastify/cors";
@@ -14,6 +15,7 @@ import type { AppConfig } from "./config.js";
 import { ACCESS_COOKIE, REFRESH_COOKIE } from "./security.js";
 import { registerApiKeyRoutes } from "./api-key-routes.js";
 import { registerAuthRoutes } from "./auth-routes.js";
+import { registerAccountSecurityRoutes } from "./account-security-routes.js";
 import { sendApiError, logSafeError } from "./common.js";
 import { registerOrganizationRoutes } from "./organization-routes.js";
 import { registerProjectRoutes } from "./project-routes.js";
@@ -41,6 +43,28 @@ import { registerApiSecurityRoutes } from "./api-security-routes.js";
 import { registerJobQueueRoutes } from "./job-queue-routes.js";
 import { registerEmailRoutes } from "./email-routes.js";
 import { registerSupportRoutes } from "./support-routes.js";
+import { registerBillingRoutes } from "./billing-routes.js";
+import { registerBillingMeterRoutes } from "./billing-meter-routes.js";
+import type { ReplicationNodeConfig } from "./storage-replication.js";
+import {
+  eligibleReplicas,
+  fetchVerifiedReplicaWithMetadata,
+} from "./storage-reliability.js";
+import { registerAlertingRoutes } from "./alerting-routes.js";
+import { registerHostMetricsRoutes } from "./host-metrics-routes.js";
+import { registerStorageHealthRoutes } from "./storage-health-routes.js";
+import { registerStorageReplicationRoutes } from "./storage-replication-routes.js";
+import { registerEdgeNetworkRoutes } from "./edge-network-routes.js";
+import { registerCdnAdvancedRoutes } from "./cdn-advanced-routes.js";
+import { registerCustomerStorageRoutes } from "./customer-storage-routes.js";
+import { CustomerStorageService } from "./customer-storage.js";
+import {
+  ApiUsageWriter,
+  DnsAnalyticsWriter,
+  StorageTransferWriter,
+  routeGroupFor,
+} from "./analytics-telemetry.js";
+import { registerAnalyticsRoutes } from "./analytics-routes.js";
 import { resolveAuthentication } from "./auth.js";
 import { evaluateRateLimit, PostgresRateLimitStorage, type RateLimitPolicyConfig } from "./rate-limit-engine.js";
 import {
@@ -105,6 +129,64 @@ export function createAppServer(
     instrumentFastifyServer(
       server,
       createServiceMetrics(service, config.instanceId, prisma, {
+        storageHealth: async () => {
+          const snapshot = await prisma.storageHealthSnapshot.findFirst({
+            orderBy: { collectedAt: "desc" },
+            select: {
+              available: true, utilizationPercent: true, usedBytes: true,
+              corruptObjectCount: true, staleMultipartCount: true,
+            },
+          });
+          const scan = await prisma.storageIntegrityScan.findFirst({
+            where: { status: "COMPLETED" },
+            orderBy: { completedAt: "desc" },
+            select: { missingCount: true },
+          });
+          return {
+            available: snapshot?.available ?? null,
+            utilizationPercent: snapshot?.utilizationPercent === null || snapshot?.utilizationPercent === undefined
+              ? null
+              : Number(snapshot.utilizationPercent),
+            usedBytes: snapshot ? Number(snapshot.usedBytes) : null,
+            corruptObjects: snapshot ? Number(snapshot.corruptObjectCount) : null,
+            missingObjects: scan ? scan.missingCount : null,
+            interruptedMultipart: snapshot ? Number(snapshot.staleMultipartCount) : null,
+          };
+        },
+        hostMetrics: async () => {
+          const latest = async (scope: string, subject: string, metric: string): Promise<number | null> => {
+            const row = await prisma.hostMetricSample.findFirst({
+              where: { scope, subject, metric },
+              orderBy: { collectedAt: "desc" },
+              select: { value: true },
+            });
+            return row ? Number(row.value) : null;
+          };
+          const latestProcess = async (metric: string): Promise<number | null> => {
+            const row = await prisma.hostMetricSample.findFirst({
+              where: { scope: "PROCESS", metric },
+              orderBy: { collectedAt: "desc" },
+              select: { value: true },
+            });
+            return row ? Number(row.value) : null;
+          };
+          const lagRow = await prisma.hostCollectionRun.findFirst({
+            where: { status: { in: ["SUCCEEDED", "PARTIAL"] } },
+            orderBy: { startedAt: "desc" },
+            select: { startedAt: true },
+          });
+          return {
+            cpuPercent: await latest("HOST", "host", "cpu_utilization_percent"),
+            memoryPercent: await latest("HOST", "host", "memory_utilization_percent"),
+            diskPercent: await latest("HOST", "host", "disk_utilization_percent"),
+            containerMemoryPercent: await latest("CONTAINER", "container", "memory_utilization_percent"),
+            processCpuPercent: await latestProcess("process_cpu_percent"),
+            processRssBytes: await latestProcess("process_memory_rss_bytes"),
+            collectionLagMinutes: lagRow
+              ? Math.max(0, Math.floor((Date.now() - lagRow.startedAt.getTime()) / 60_000))
+              : null,
+          };
+        },
         attachmentScannerReady: () => isClamAvReady({
           host: config.clamAvHost,
           port: config.clamAvPort,
@@ -118,7 +200,109 @@ export function createAppServer(
   }
   server.decorate("authoritativeZoneManager", authoritativeZoneManager);
   server.decorate("authoritativeDnsServer", authoritativeDnsServer);
+  const customerStorage = config.storageDirectory
+    ? new CustomerStorageService(prisma, {
+        directory: config.storageDirectory,
+        maximumBytes: config.storageMaximumBytes,
+        maximumObjectBytes: config.storageMaximumObjectBytes,
+        maximumMultipartParts: config.storageMaximumMultipartParts,
+        signedUrlMaximumTtlSeconds: config.storageSignedUrlMaximumTtlSeconds,
+      })
+    : null;
+  server.decorate("customerStorage", customerStorage);
+  const telemetryLogger = {
+    error: (message: string, fields: Record<string, string | number | boolean>) => {
+      server.log.error({ ...fields }, message);
+    },
+  };
+  const dnsAnalyticsWriter = new DnsAnalyticsWriter(prisma, telemetryLogger);
+  const apiUsageWriter = new ApiUsageWriter(prisma, telemetryLogger);
+  const storageTransferWriter = new StorageTransferWriter(prisma, telemetryLogger);
+  server.decorate("dnsAnalyticsWriter", dnsAnalyticsWriter);
+  server.decorate("apiUsageWriter", apiUsageWriter);
+  server.decorate("storageTransferWriter", storageTransferWriter);
+  authoritativeDnsServer.setTelemetrySink(dnsAnalyticsWriter);
+  if (customerStorage) customerStorage.setTransferRecorder(storageTransferWriter);
+  // Step 7 failover reads: only when replication is configured. The
+  // resolver verifies replicas against the authoritative DB tuple and
+  // hashes fetched bytes before returning them.
+  if (customerStorage && config.storageReplicationSourceNodeId) {
+    const failoverConfig: ReplicationNodeConfig = {
+      sourceNodeId: config.storageReplicationSourceNodeId,
+      requestTimeoutMs: config.storageReplicationTimeoutMs,
+      resolveCredential: (ref) =>
+        ref ? config.storageReplicationCredentials[ref] ?? null : null,
+    };
+    customerStorage.setFailoverResolver({
+      fetchVerifiedReplica: async (input) => {
+        const candidates = await eligibleReplicas(prisma, failoverConfig, input);
+        for (const candidate of candidates) {
+          const node = await prisma.storageNode.findUnique({
+            where: { id: candidate.nodeId },
+            select: { id: true, endpoint: true, credentialRef: true },
+          });
+          if (!node) continue;
+          try {
+            const fetched = await fetchVerifiedReplicaWithMetadata(failoverConfig, node, input);
+            // L7-03 primary repair: restore the missing/corrupt local
+            // body from the verified replica so subsequent reads are
+            // local again. The native store's stale guard rejects any
+            // write older than the local watermark; a repair failure
+            // never fails the read (bytes are already verified).
+            try {
+              await customerStorage.store.putStream(
+                fetched.metadata,
+                Readable.from([fetched.body]),
+              );
+            } catch {
+              // Repair is best-effort; the verified bytes still serve.
+            }
+            return fetched.body;
+          } catch {
+            // Try the next verified replica; never serve unverified bytes.
+          }
+        }
+        return null;
+      },
+    });
+  }
+  server.addHook("onResponse", (request, reply, done) => {
+    const organizationId =
+      request.auth?.kind === "api-key"
+        ? request.auth.organizationId
+        : request.analyticsOrganizationId;
+    if (organizationId) {
+      try {
+        apiUsageWriter.record({
+          organizationId,
+          routeGroup: routeGroupFor(request.routeOptions.url, request.url),
+          method: request.method,
+          statusCode: reply.statusCode,
+          latencyMs: Math.max(0, Math.round(reply.elapsedTime)),
+          timestampMs: Date.now(),
+        });
+      } catch {
+        // Telemetry must never affect request handling.
+      }
+    }
+    done();
+  });
   server.decorateRequest("auth", null);
+  server.decorateRequest("analyticsOrganizationId", null);
+  server.decorateRequest("rawBody", null);
+  server.addContentTypeParser(
+    "application/json",
+    { parseAs: "buffer" },
+    (request, body, done) => {
+      const rawBody = body.toString("utf8");
+      request.rawBody = rawBody;
+      try {
+        done(null, JSON.parse(rawBody));
+      } catch (error) {
+        done(error instanceof Error ? error : new Error("Invalid JSON body"), undefined);
+      }
+    },
+  );
   server.setValidatorCompiler(validatorCompiler);
   server.setSerializerCompiler(serializerCompiler);
 
@@ -172,6 +356,10 @@ export function createAppServer(
       }
     }
     if (organizationIds.length === 0) return;
+    // Phase 6 Step 1: stash the primary organization for API-usage
+    // telemetry attribution in the onResponse hook. Read-only; does not
+    // affect rate-limit evaluation below.
+    request.analyticsOrganizationId = organizationIds[0]!;
     const endpoint = request.routeOptions.url ?? request.url.split("?", 1)[0]!;
     const policies = await prisma.rateLimitPolicy.findMany({
       where: {
@@ -425,6 +613,7 @@ export function createAppServer(
   );
 
   server.register(registerAuthRoutes, { prefix: "/api/v1/auth" });
+  server.register(registerAccountSecurityRoutes, { prefix: "/api/v1/auth" });
   server.register(registerOrganizationRoutes, { prefix: "/api/v1/organizations" });
   server.register(registerProjectRoutes, { prefix: "/api/v1" });
   server.register(registerApiKeyRoutes, { prefix: "/api/v1" });
@@ -447,9 +636,27 @@ export function createAppServer(
   server.register(registerJobQueueRoutes, { prefix: "/api/v1" });
   server.register(registerEmailRoutes, { prefix: "/api/v1" });
   server.register(registerSupportRoutes, { prefix: "/api/v1" });
+  server.register(registerBillingRoutes, { prefix: "/api/v1" });
+  server.register(registerBillingMeterRoutes, { prefix: "/api/v1" });
+  server.register(registerAlertingRoutes, { prefix: "/api/v1" });
+  server.register(registerHostMetricsRoutes, { prefix: "/api/v1" });
+  server.register(registerStorageHealthRoutes, { prefix: "/api/v1" });
+  server.register(registerStorageReplicationRoutes, { prefix: "/api/v1" });
+  server.register(registerEdgeNetworkRoutes, { prefix: "/api/v1" });
+  server.register(registerCdnAdvancedRoutes, { prefix: "/api/v1" });
   server.register(registerTlsCertificateRoutes);
+  server.register(registerAnalyticsRoutes, { prefix: "/api/v1" });
+  if (customerStorage) {
+    server.register(
+      async (instance) => {
+        await registerCustomerStorageRoutes(instance, customerStorage);
+      },
+      { prefix: "/api/v1" },
+    );
+  }
 
   server.addHook("onReady", async () => {
+    if (customerStorage) await customerStorage.initialize();
     if (!config.authoritativeDnsEnabled) return;
     await authoritativeZoneManager.reloadAll();
     await authoritativeDnsServer.start();
@@ -463,6 +670,10 @@ export function createAppServer(
 
   server.addHook("onClose", async () => {
     await authoritativeDnsServer.stop();
+    await dnsAnalyticsWriter.close();
+    await apiUsageWriter.close();
+    await storageTransferWriter.close();
+    if (customerStorage) await customerStorage.close();
     await prisma.$disconnect();
   });
 

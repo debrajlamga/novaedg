@@ -6,7 +6,7 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 	}
-	reverse_proxy web:3000
+	reverse_proxy 127.0.0.1:3000
 }
 
 {$NOVAEDGE_API_DOMAIN:api.localhost} {
@@ -17,5 +17,5 @@
 		Referrer-Policy "strict-origin-when-cross-origin"
 		Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
 	}
-	reverse_proxy api:3001
+	reverse_proxy 127.0.0.1:3001
 }
