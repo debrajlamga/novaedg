@@ -109,6 +109,9 @@ jobs:
       - run: npm run db:diff --workspace @novaedge/api
       - name: Validate native production environment with synthetic inputs
         env:
+          DATABASE_URL: ""
+          JWT_SECRET: ""
+          POSTGRES_PASSWORD: ""
           NODE_ENV: production
           DEPLOYMENT_ENVIRONMENT: production
           DATABASE_URL_SECRET_FILE: /dev/null
