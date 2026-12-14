@@ -401,3 +401,22 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   p99=1000; main org without buckets → nulls). Analytics PASS 15/15,
   proxy-runtime 69/69, typecheck/lint PASS.
 - Next: prompt 11 (non-Linux host-metric collectors).
+
+## 2026-12-14 — Prompt 11 non-Linux host-metric collectors ✅
+
+- CPU: non-Linux fallback via `os.cpus()` (`osCpuTimes`) — same
+  CpuTimes shape, shared busy% math, per-core subjects preserved.
+  iowait/softirq/steal stay 0 off Linux (documented limit).
+- Memory: existing `os.totalmem/freemem` fallback already covers
+  macOS/Windows. Added fixture-tested `parseVmStat` parser for macOS
+  vm_stat output (available = free+inactive+speculative+purgeable);
+  command execution is not an accepted pattern in this repo (only in
+  test fixtures), so the collector stays on `os` counters and the
+  parser is ready for a future deployment target.
+- Disk IO / Network: no Node built-in counters off Linux → honest
+  fail-soft reasons (`disk_io_unsupported_platform`,
+  `network_unsupported_platform`), never fabricated.
+- Linux behavior byte-identical: /proc paths untouched; existing
+  tests pass unchanged. Host-metrics unit 11/11, DB suite 10/10,
+  typecheck/lint PASS.
+- Next: prompt 12 (browser acceptance).

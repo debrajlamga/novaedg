@@ -1,13 +1,19 @@
 import assert from "node:assert/strict";
+import { platform } from "node:os";
 import test from "node:test";
 import {
+  collectHostDiskIo,
+  collectHostNetwork,
   cpuBusyPercent,
+  defaultHostCollectorContext,
+  osCpuTimes,
   parseCpuLine,
   parseCgroupValue,
   parseDiskstats,
   parseMeminfo,
   parseNetDev,
   parsePerCoreCpuLines,
+  parseVmStat,
 } from "./host-metrics.js";
 
 test("parseCpuLine parses aggregate cpu counters", () => {
@@ -73,6 +79,59 @@ test("parseNetDev sums interface counters", () => {
   assert.equal(counters.transmitBytes, 6000);
   assert.equal(counters.receiveErrors, 6);
   assert.equal(counters.transmitDropped, 12);
+});
+
+test("parseVmStat converts macOS page counts to available bytes", () => {
+  const text = [
+    "Mach Virtual Memory Statistics: (page size of 4096 bytes)",
+    "Pages free:                               1000.",
+    "Pages active:                            20000.",
+    "Pages inactive:                           3000.",
+    "Pages speculative:                         500.",
+    "Pages throttled:                             0.",
+    "Pages wired down:                        40000.",
+    "Pages purgeable:                           700.",
+    "Pages occupied by compressor:            50000.",
+  ].join("\n");
+  const info = parseVmStat(text);
+  // available = free + inactive + speculative + purgeable = 5200 pages.
+  assert.equal(info.get("available"), 5200 * 4096);
+  assert.equal(info.get("wired"), 40000 * 4096);
+  assert.equal(info.get("active"), 20000 * 4096);
+  assert.equal(info.get("compressor"), 50000 * 4096);
+  assert.equal(info.get("pageSize"), 4096);
+});
+
+test("parseVmStat defaults page size and tolerates garbage", () => {
+  const info = parseVmStat("Pages free: 10.\n");
+  assert.equal(info.get("available"), 10 * 4096);
+  assert.equal(parseVmStat("").get("available"), 0);
+});
+
+test("osCpuTimes aggregates cores into the shared CpuTimes shape", () => {
+  const { aggregate, perCore } = osCpuTimes();
+  assert.equal(perCore.size > 0, true);
+  let userSum = 0;
+  for (const times of perCore.values()) userSum += times.user;
+  assert.equal(aggregate.user, userSum);
+  assert.equal(aggregate.iowait, 0);
+  assert.equal(aggregate.softirq, 0);
+  assert.equal(aggregate.steal, 0);
+});
+
+test("non-Linux disk/network collectors fail soft with honest reasons", async () => {
+  if (platform() === "linux") return;
+  const context = defaultHostCollectorContext({
+    storageDirectory: null,
+    processLabel: "test",
+    instanceId: "test-instance",
+  });
+  const diskIo = await collectHostDiskIo(context);
+  assert.equal(diskIo.available, false);
+  if (!diskIo.available) assert.equal(diskIo.reason, "disk_io_unsupported_platform");
+  const network = await collectHostNetwork(context);
+  assert.equal(network.available, false);
+  if (!network.available) assert.equal(network.reason, "network_unsupported_platform");
 });
 
 test("parseCgroupValue handles max and numeric limits", () => {

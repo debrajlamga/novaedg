@@ -1,5 +1,5 @@
 import { readFile, statfs } from "node:fs/promises";
-import { cpus, loadavg, totalmem, freemem } from "node:os";
+import { cpus, loadavg, platform, totalmem, freemem } from "node:os";
 import type { PrismaClient } from "./generated/prisma/client.js";
 import { Prisma } from "./generated/prisma/client.js";
 
@@ -126,13 +126,73 @@ export function parsePerCoreCpuLines(text: string): Map<string, CpuTimes> {
   return result;
 }
 
+/**
+ * Prompt 11 (L4-03): non-Linux CPU times from the Node `os` module.
+ * `os.cpus()` exposes per-core user/nice/sys/idle/irq milliseconds on
+ * macOS and Windows (no /proc, no external tools). The aggregate is
+ * the sum across cores; per-core entries map to the same CpuTimes
+ * shape the Linux parser produces, so busy% math is shared.
+ * iowait/softirq/steal do not exist off Linux and stay 0 — documented
+ * limit, not fabricated data.
+ */
+export function osCpuTimes(): { aggregate: CpuTimes; perCore: Map<string, CpuTimes> } {
+  const perCore = new Map<string, CpuTimes>();
+  const aggregate: { -readonly [Key in keyof CpuTimes]: CpuTimes[Key] } = {
+    user: 0, nice: 0, system: 0, idle: 0, iowait: 0, irq: 0, softirq: 0, steal: 0,
+  };
+  cpus().forEach((cpu, index) => {
+    const times: CpuTimes = {
+      user: cpu.times.user,
+      nice: cpu.times.nice,
+      system: cpu.times.sys,
+      idle: cpu.times.idle,
+      iowait: 0,
+      irq: cpu.times.irq,
+      softirq: 0,
+      steal: 0,
+    };
+    perCore.set(`core${index}`, times);
+    aggregate.user += times.user;
+    aggregate.nice += times.nice;
+    aggregate.system += times.system;
+    aggregate.idle += times.idle;
+    aggregate.irq += times.irq;
+  });
+  return { aggregate, perCore };
+}
+
 export async function collectHostCpu(
   context: HostCollectorContext,
   previous: CpuTimes | null,
   previousPerCore?: ReadonlyMap<string, CpuTimes> | null,
 ): Promise<CollectorResult> {
   const text = await readText(`${context.procRoot}/stat`);
-  if (text === null) return { available: false, reason: "proc_stat_unavailable" };
+  if (text === null) {
+    // Non-Linux fallback (prompt 11): /proc does not exist on macOS or
+    // Windows. Use os.cpus() counters; loadavg is 0 on Windows, which
+    // the samples below record honestly as measured.
+    if (platform() === "linux") return { available: false, reason: "proc_stat_unavailable" };
+    const { aggregate, perCore } = osCpuTimes();
+    const samples: Array<HostMetricSampleInput | null> = [];
+    const [load1, load5, load15] = loadavg();
+    samples.push(sample("HOST", "host", "cpu_load1", load1 ?? 0, "load"));
+    samples.push(sample("HOST", "host", "cpu_load5", load5 ?? 0, "load"));
+    samples.push(sample("HOST", "host", "cpu_load15", load15 ?? 0, "load"));
+    samples.push(sample("HOST", "host", "cpu_cores", cpus().length, "count"));
+    if (previous) {
+      const busy = cpuBusyPercent(previous, aggregate);
+      if (busy !== null) samples.push(sample("HOST", "host", "cpu_utilization_percent", busy, "percent"));
+    }
+    if (previousPerCore) {
+      for (const [core, times] of perCore) {
+        const prev = previousPerCore.get(core);
+        if (!prev) continue;
+        const busy = cpuBusyPercent(prev, times);
+        if (busy !== null) samples.push(sample("HOST", core, "cpu_utilization_percent", busy, "percent"));
+      }
+    }
+    return collect(samples);
+  }
   const aggregateLine = text.split("\n").find((line) => line.startsWith("cpu "));
   const current = aggregateLine ? parseCpuLine(aggregateLine) : null;
   if (!current) return { available: false, reason: "proc_stat_unparseable" };
@@ -165,6 +225,37 @@ export function extractAggregateCpu(text: string): CpuTimes | null {
 }
 
 // --------------------------------------------------------------- Memory
+
+/**
+ * Prompt 11 (L4-03): macOS `vm_stat` parser. Returns byte counts.
+ * Available memory follows the conventional macOS definition: free +
+ * inactive + speculative + purgeable pages (reclaimable without
+ * memory pressure). Swap is not reported by vm_stat, so swap samples
+ * are omitted on macOS rather than faked.
+ */
+export function parseVmStat(text: string): Map<string, number> {
+  const result = new Map<string, number>();
+  const pageSizeMatch = /page size of (\d+) bytes/u.exec(text);
+  const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 4096;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return result;
+  const pages = new Map<string, number>();
+  for (const line of text.split("\n")) {
+    const match = /^(.+?):\s+(\d+)\.?$/u.exec(line.trim());
+    if (match) pages.set(match[1]!.trim(), Number(match[2]));
+  }
+  const bytes = (name: string): number => (pages.get(name) ?? 0) * pageSize;
+  const availablePages =
+    (pages.get("Pages free") ?? 0) +
+    (pages.get("Pages inactive") ?? 0) +
+    (pages.get("Pages speculative") ?? 0) +
+    (pages.get("Pages purgeable") ?? 0);
+  result.set("available", availablePages * pageSize);
+  result.set("wired", bytes("Pages wired down"));
+  result.set("active", bytes("Pages active"));
+  result.set("compressor", bytes("Pages occupied by compressor"));
+  result.set("pageSize", pageSize);
+  return result;
+}
 
 export function parseMeminfo(text: string): Map<string, number> {
   const result = new Map<string, number>();
@@ -261,7 +352,15 @@ export function parseDiskstats(text: string): DiskIoCounters {
 
 export async function collectHostDiskIo(context: HostCollectorContext): Promise<CollectorResult> {
   const text = await readText(`${context.procRoot}/diskstats`);
-  if (text === null) return { available: false, reason: "diskstats_unavailable" };
+  if (text === null) {
+    // Prompt 11 (L4-03): no Node built-in exposes disk IO counters on
+    // macOS/Windows, and shelling out to iostat/typeperf is not an
+    // accepted dependency pattern in this repo. Fail soft honestly.
+    return {
+      available: false,
+      reason: platform() === "linux" ? "diskstats_unavailable" : "disk_io_unsupported_platform",
+    };
+  }
   const counters = parseDiskstats(text);
   return collect([
     sample("HOST", "host", "disk_read_bytes_total", counters.readBytes, "bytes"),
@@ -310,7 +409,15 @@ export function parseNetDev(text: string): NetworkCounters {
 
 export async function collectHostNetwork(context: HostCollectorContext): Promise<CollectorResult> {
   const text = await readText(`${context.procRoot}/net/dev`);
-  if (text === null) return { available: false, reason: "net_dev_unavailable" };
+  if (text === null) {
+    // Prompt 11 (L4-03): `os.networkInterfaces()` exposes addresses but
+    // no byte/packet counters on macOS/Windows, and external tools are
+    // not an accepted pattern here. Fail soft honestly.
+    return {
+      available: false,
+      reason: platform() === "linux" ? "net_dev_unavailable" : "network_unsupported_platform",
+    };
+  }
   const counters = parseNetDev(text);
   return collect([
     sample("HOST", "host", "network_receive_bytes_total", counters.receiveBytes, "bytes"),
@@ -464,12 +571,17 @@ export async function collectHostMetrics(
 
   try {
     const statText = await readText(`${context.procRoot}/stat`);
-    const currentCpu = statText ? extractAggregateCpu(statText) : null;
+    // Prompt 11 (L4-03): on non-Linux there is no /proc/stat; the
+    // baseline comes from os.cpus() so busy% works there too. Linux
+    // path is unchanged (byte-identical samples).
+    const osTimes = statText === null && platform() !== "linux" ? osCpuTimes() : null;
+    const currentCpu = statText ? extractAggregateCpu(statText) : osTimes?.aggregate ?? null;
     const previousCpu = previousCpuByInstance.get(context.instanceId) ?? null;
     const previousPerCore = previousPerCoreByInstance.get(context.instanceId) ?? null;
     push("cpu", await collectHostCpu(context, previousCpu, previousPerCore));
     if (currentCpu) previousCpuByInstance.set(context.instanceId, currentCpu);
     if (statText) previousPerCoreByInstance.set(context.instanceId, parsePerCoreCpuLines(statText));
+    else if (osTimes) previousPerCoreByInstance.set(context.instanceId, osTimes.perCore);
     push("memory", await collectHostMemory(context));
     push("disk", await collectHostDisk(context));
     push("disk_io", await collectHostDiskIo(context));

@@ -614,3 +614,9 @@ Final-product pass progress (2026-12-14, prompt 10): processing-latency
 percentile histograms (L-04) — fixed exponential buckets on minute and
 rollup tables, writer/rollup merge, summary API p50/p95/p99 estimates
 (null without bucket data), web dashboard note. Analytics 15/15 PASS.
+
+Final-product pass progress (2026-12-14, prompt 11): non-Linux host
+metrics (L4-03) — os.cpus() CPU fallback with shared busy% math,
+fixture-tested macOS vm_stat parser, honest unsupported-platform
+failures for disk IO/network. Linux paths unchanged. Host-metrics
+11/11 unit + 10/10 DB PASS.
