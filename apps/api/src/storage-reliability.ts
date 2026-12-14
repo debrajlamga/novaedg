@@ -661,6 +661,7 @@ export interface ReplicaAuditResult {
   readonly stale: number;
   readonly unreachable: number;
   readonly verified: number;
+  readonly orphans: number;
 }
 
 /**
@@ -697,7 +698,7 @@ export async function auditNodeReplicas(
     if (!current || task.generation > current.generation) latest.set(task.nativeObjectId, task);
   }
   const result = {
-    nodeId, checked: 0, missing: 0, corrupt: 0, stale: 0, unreachable: 0, verified: 0,
+    nodeId, checked: 0, missing: 0, corrupt: 0, stale: 0, unreachable: 0, verified: 0, orphans: 0,
   };
   for (const task of latest.values()) {
     result.checked += 1;
@@ -737,7 +738,168 @@ export async function auditNodeReplicas(
       });
     }
   }
+  // Orphan sweep is best-effort within the audit: a listing failure
+  // must not discard the verification results above.
+  try {
+    const sweep = await sweepReplicaOrphans(prisma, config, nodeId, {
+      trigger: "replica-audit",
+    });
+    result.orphans = sweep.orphans;
+  } catch {
+    result.orphans = 0;
+  }
   return result;
+}
+
+export interface ReplicaOrphanSweepResult {
+  readonly nodeId: string;
+  readonly scanId: string;
+  readonly listed: number;
+  readonly known: number;
+  readonly orphans: number;
+  readonly truncated: boolean;
+}
+
+const REPLICA_ORPHAN_LIST_LIMIT = 1_000;
+const REPLICA_ORPHAN_MAX_PAGES = 20;
+
+/**
+ * Bounded replica orphan sweep (prompt 05, L6-03): enumerate the
+ * node's STORED objects through its signed listing endpoint and
+ * flag any whose nativeObjectId has no replication task for that
+ * node and no source StorageObject row. Read-only — findings are
+ * recorded under a dedicated integrity scan; replica bodies are
+ * never deleted or quarantined automatically.
+ */
+export async function sweepReplicaOrphans(
+  prisma: PrismaClient,
+  config: ReplicationNodeConfig,
+  nodeId: string,
+  options: { readonly trigger?: string } = {},
+): Promise<ReplicaOrphanSweepResult> {
+  const node = await prisma.storageNode.findUnique({
+    where: { id: nodeId },
+    select: { id: true, endpoint: true, credentialRef: true },
+  });
+  if (!node) throw new Error("storage_node_not_found");
+  const credential = config.resolveCredential(node.credentialRef);
+  if (!credential) throw new Error("storage_node_credential_unavailable");
+
+  const scan = await prisma.storageIntegrityScan.create({
+    data: {
+      trigger: options.trigger ?? "replica-orphan-sweep",
+      status: "RUNNING",
+      batchSize: REPLICA_ORPHAN_LIST_LIMIT,
+    },
+  });
+
+  try {
+    // The listing endpoint is peer-authenticated per organization;
+    // authenticate with an organization that has tasks on this node
+    // (the node only ever stores objects for its peer organizations).
+    const orgRow = await prisma.storageReplicationTask.findFirst({
+      where: { targetNodeId: nodeId },
+      select: { organizationId: true, bucketId: true },
+    });
+    const authOrganizationId = orgRow?.organizationId ?? "00000000-0000-0000-0000-000000000000";
+    const authApplicationId = orgRow?.bucketId ?? "00000000-0000-0000-0000-000000000000";
+
+    const listed: Array<{
+      objectId: string;
+      organizationId: string;
+      applicationId: string;
+    }> = [];
+    let cursor: string | null = null;
+    let truncated = false;
+    for (let page = 0; page < REPLICA_ORPHAN_MAX_PAGES; page += 1) {
+      const path = `/v1/objects/list/${cursor ?? "start"}`;
+      const result = await nodeRequest(
+        node.endpoint,
+        "GET",
+        path,
+        signedHeaders(config, {
+          method: "GET",
+          path,
+          targetNodeId: node.id,
+          credential,
+          organizationId: authOrganizationId,
+          applicationId: authApplicationId,
+        }),
+        Buffer.alloc(0),
+        config.requestTimeoutMs ?? 10_000,
+      );
+      if (result.statusCode !== 200) {
+        throw new Error(`replica_listing_failed_http_${result.statusCode}`);
+      }
+      const body = JSON.parse(result.body.toString("utf8")) as {
+        objects?: Array<{ objectId: string; organizationId: string; applicationId: string }>;
+        nextCursor?: string | null;
+      };
+      for (const entry of body.objects ?? []) listed.push(entry);
+      cursor = body.nextCursor ?? null;
+      if (!cursor) break;
+      if (page === REPLICA_ORPHAN_MAX_PAGES - 1) truncated = true;
+    }
+
+    const nativeObjectIds = [...new Set(listed.map((entry) => entry.objectId))];
+    const [taskRows, objectRows] = await Promise.all([
+      prisma.storageReplicationTask.findMany({
+        where: { targetNodeId: nodeId, nativeObjectId: { in: nativeObjectIds } },
+        select: { nativeObjectId: true },
+        distinct: ["nativeObjectId"],
+      }),
+      prisma.storageObject.findMany({
+        where: { nativeObjectId: { in: nativeObjectIds } },
+        select: { nativeObjectId: true },
+        distinct: ["nativeObjectId"],
+      }),
+    ]);
+    const knownIds = new Set<string>([
+      ...taskRows.map((row) => row.nativeObjectId),
+      ...objectRows.map((row) => row.nativeObjectId),
+    ]);
+
+    let orphans = 0;
+    for (const entry of listed) {
+      if (knownIds.has(entry.objectId)) continue;
+      orphans += 1;
+      await prisma.storageIntegrityFinding.create({
+        data: {
+          scanId: scan.id,
+          organizationId: entry.organizationId,
+          bucketId: entry.applicationId,
+          objectId: "00000000-0000-0000-0000-000000000000",
+          nativeObjectId: entry.objectId,
+          kind: "REPLICA_ORPHAN_BODY",
+          detail: `replica object on node ${nodeId} has no replication task or source row`,
+        },
+      });
+    }
+
+    await prisma.storageIntegrityScan.update({
+      where: { id: scan.id },
+      data: {
+        status: "COMPLETED",
+        scannedCount: listed.length,
+        orphanCount: orphans,
+        completedAt: new Date(),
+      },
+    });
+    return {
+      nodeId,
+      scanId: scan.id,
+      listed: listed.length,
+      known: knownIds.size,
+      orphans,
+      truncated,
+    };
+  } catch (error) {
+    await prisma.storageIntegrityScan.update({
+      where: { id: scan.id },
+      data: { status: "FAILED", errorCount: 1, completedAt: new Date() },
+    }).catch(() => undefined);
+    throw error;
+  }
 }
 
 export interface NodeCapacity {

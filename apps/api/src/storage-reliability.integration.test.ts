@@ -18,6 +18,7 @@ import {
 } from "./test-database-safety.js";
 import { SupportAgentRole } from "./generated/prisma/client.js";
 import { createStorageNodeAuthHeaders } from "./native-storage-node-runtime.js";
+import { objectIdFor } from "./native-object-store.js";
 import {
   executeReplicationTask,
   refreshStorageNodeHealth,
@@ -34,6 +35,7 @@ import {
   fetchVerifiedReplicaBody,
   refreshNodeCapacity,
   runDueRecoveryTasks,
+  sweepReplicaOrphans,
   verifyReplicaAgainst,
 } from "./storage-reliability.js";
 import { defaultSignalContext } from "./alerting.js";
@@ -726,6 +728,57 @@ test("Phase 6 Step 7 distributed storage reliability, failover & recovery", asyn
     assert.ok(run.verified >= 1, JSON.stringify(run));
     const after = await verifyReplicaAgainst(replicationConfig, node, authoritative);
     assert.equal(after.eligible, true);
+  });
+
+  await suite.test("replica orphan sweep flags replica-only objects and spares healthy replicas", async () => {
+    const healthyId = await putAndReplicate("orphan-healthy.txt", "healthy-replica-content");
+    const healthy = await authoritativeFor(healthyId);
+
+    // Write a replica-only object directly into the replica store:
+    // no DB row, no replication task. This simulates a manual write
+    // or a lost task record. The nativeObjectId must satisfy the
+    // store identity rule or the listing skips it as corrupt.
+    const orphanEntryHash = createHash("sha256").update(`orphan-${randomUUID()}`).digest("hex");
+    const orphanNativeId = objectIdFor(organizationId, bucketId, orphanEntryHash);
+    const orphanDir = join(replicaDirectory, "objects", organizationId, bucketId, orphanNativeId);
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(orphanDir, { recursive: true, mode: 0o700 });
+    const orphanBody = Buffer.from("orphan-replica-body");
+    const orphanSha = createHash("sha256").update(orphanBody).digest("hex");
+    await writeFile(join(orphanDir, `1-1-${orphanSha}.blob`), orphanBody);
+    await writeFile(join(orphanDir, "current.json"), JSON.stringify({
+      version: 1,
+      objectId: orphanNativeId,
+      organizationId,
+      applicationId: bucketId,
+      entryHash: orphanEntryHash,
+      hostname: "orphan.example.test",
+      requestTarget: "/orphan",
+      bodySha256: orphanSha,
+      bodyLength: orphanBody.length,
+      generation: 1,
+      fencingToken: 1,
+      expiresAt: Date.now() + 3_600_000,
+      state: "STORED",
+    }));
+
+    const sweep = await sweepReplicaOrphans(prisma, replicationConfig, replicaNodeId);
+    assert.ok(sweep.orphans >= 1, JSON.stringify(sweep));
+    const findings = await prisma.storageIntegrityFinding.findMany({
+      where: { scanId: sweep.scanId, kind: "REPLICA_ORPHAN_BODY" },
+    });
+    assert.ok(
+      findings.some((f) => f.nativeObjectId === orphanNativeId),
+      "expected orphan finding for the replica-only object",
+    );
+    assert.ok(
+      !findings.some((f) => f.nativeObjectId === healthy.nativeObjectId),
+      "healthy replicated object must not be flagged",
+    );
+
+    // Read-only: the orphan body is untouched by the sweep.
+    const { readFile } = await import("node:fs/promises");
+    assert.equal((await readFile(join(orphanDir, `1-1-${orphanSha}.blob`))).toString("utf8"), "orphan-replica-body");
   });
 
   await suite.test("duplicate recovery enqueue is idempotent; cancellation is safe", async () => {

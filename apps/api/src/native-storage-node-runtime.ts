@@ -927,6 +927,10 @@ export class NativeStorageNodeServer {
         await this.receiveClientObject(request, response, auth);
         return;
       }
+      if (request.method === "GET" && url.pathname.startsWith("/v1/objects/list/")) {
+        await this.listStoredObjects(request, response, auth, url);
+        return;
+      }
       if (request.method === "POST" && url.pathname === "/v1/replications") {
         await this.createReplication(request, response, auth);
         return;
@@ -1301,6 +1305,53 @@ export class NativeStorageNodeServer {
       "x-content-type-options": "nosniff",
     });
     await pipeline(body, response);
+  }
+
+  /**
+   * Bounded metadata listing for replica orphan reconciliation
+   * (prompt 05). Peer-authenticated only; returns STORED object
+   * metadata (never bodies) with cursor pagination so the control
+   * plane can compare against replication tasks without trusting
+   * replica-reported hashes for content.
+   */
+  private async listStoredObjects(
+    _request: IncomingMessage,
+    response: ServerResponse,
+    auth: AuthenticatedRequest,
+    url: URL,
+  ): Promise<void> {
+    if (auth.role !== "peer") {
+      sendJson(response, 403, { error: "peer_required" });
+      return;
+    }
+    // Path-based cursor: the signed canonical request covers only the
+    // pathname, so query parameters cannot carry pagination state.
+    const limit = 1_000;
+    const cursorSegment = url.pathname.slice("/v1/objects/list/".length);
+    const cursor = cursorSegment === "start" ? "" : decodeURIComponent(cursorSegment);
+    const all = await this.store.listCurrentMetadata();
+    const stored = all.filter((metadata) => metadata.state === "STORED");
+    const afterCursor = cursor
+      ? stored.filter((metadata) => metadata.objectId > cursor)
+      : stored;
+    const page = afterCursor.slice(0, limit);
+    const nextCursor = afterCursor.length > limit && page.length > 0
+      ? page[page.length - 1]!.objectId
+      : null;
+    sendJson(response, 200, {
+      objects: page.map((metadata) => ({
+        objectId: metadata.objectId,
+        organizationId: metadata.organizationId,
+        applicationId: metadata.applicationId,
+        generation: metadata.generation,
+        fencingToken: metadata.fencingToken,
+        bodyLength: metadata.bodyLength,
+        bodySha256: metadata.bodySha256,
+        state: metadata.state,
+      })),
+      nextCursor,
+      total: stored.length,
+    });
   }
 
   private async verifyObject(

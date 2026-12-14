@@ -286,3 +286,19 @@ Owner direction: delete `.m16-local` and check for anything else useless.
 - CI blocker fixed same day: M2 readiness subtest accepts scanner-only
   503 (ClamAV absent on CI runners).
 - Next: prompt 05 (replica orphan reconciliation).
+
+## 2026-12-14 — Prompt 05 replica orphan reconciliation ✅
+
+- Node: new peer-authenticated `GET /v1/objects/list/<cursor>` endpoint
+  (path cursor because signed canonical requests reject query strings);
+  bounded 1000/page, STORED metadata only, never bodies.
+- Control plane: `sweepReplicaOrphans()` in storage-reliability.ts —
+  paginates the listing, compares against replication tasks + source
+  rows for that node, records `REPLICA_ORPHAN_BODY` findings under a
+  dedicated integrity scan. Read-only; never deletes replica bodies.
+- `auditNodeReplicas` now also runs the sweep (best-effort) and reports
+  `orphans` in its result.
+- Test: replica-only object written directly into the replica store is
+  flagged; healthy replicated object is not; orphan body untouched.
+  Reliability suite PASS 18/18 on disposable PostgreSQL.
+- Next: prompt 06 (periodic replica verification sweep).
