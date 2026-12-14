@@ -620,3 +620,10 @@ metrics (L4-03) — os.cpus() CPU fallback with shared busy% math,
 fixture-tested macOS vm_stat parser, honest unsupported-platform
 failures for disk IO/network. Linux paths unchanged. Host-metrics
 11/11 unit + 10/10 DB PASS.
+
+Final-product pass progress (2026-12-14, prompt 12): browser acceptance
+(R-05) — all listed dashboards exercised in a real browser against the
+native stack with real seeded data; storage upload flow verified
+end-to-end; staff-only denials honest; 360px no overflow. Evidence in
+docs/evidence/browser-acceptance-2026-12-14.md. Two local env defects
+fixed (stale apps/api/.env, web API base URL).

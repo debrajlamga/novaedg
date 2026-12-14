@@ -420,3 +420,23 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   tests pass unchanged. Host-metrics unit 11/11, DB suite 10/10,
   typecheck/lint PASS.
 - Next: prompt 12 (browser acceptance).
+
+## 2026-12-14 — Prompt 12 browser acceptance ✅
+
+- Real browser pass against native stack (API 3001 + web 3000, dev DB).
+  Seeded via real UI: signup → login → org → bucket → upload `hello.txt`
+  (34 B, generation 1, server-confirmed). Storage dashboard PASS with
+  real data; analytics showed the live PUT transfer + API usage rows.
+- Staff-only dashboards (storage-health, storage-replication,
+  platform-alerts, host-metrics): customer denial renders honestly,
+  values "Unavailable" never fabricated. Alerts/organization PASS.
+- Responsive: 360px storage — no horizontal overflow (345 < 360).
+- Defects fixed: stale `apps/api/.env` shadowing root `.env` (signup
+  503 root cause); missing `apps/web/.env.local` API base URL (cookie
+  host mismatch 401s); stale pre-removal Docker containers holding
+  port 3001 stopped.
+- Logged minor: staff dashboards show action buttons to non-staff
+  (server auth correct, cosmetic); API-down error-state check blocked
+  by browser network hiccups — re-run later.
+- Evidence: `docs/evidence/browser-acceptance-2026-12-14.md`.
+- Next: prompt 13 (full check gate).
