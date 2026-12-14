@@ -74,10 +74,10 @@ jobs:
         ports:
           - 3310:3310
         options: >-
-          --health-cmd "printf 'zPING\\0' | nc -w 2 127.0.0.1 3310 | grep -q PONG"
+          --health-cmd "/usr/local/bin/clamdcheck.sh"
           --health-interval 10s
           --health-timeout 5s
-          --health-retries 30
+          --health-retries 60
           --health-start-period 60s
     steps:
       - uses: actions/checkout@v4
