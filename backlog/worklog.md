@@ -275,3 +275,14 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   is harmless to keep (folder gone) — left as-is.
 - Git state after all cleanup passes: 104 modified, 148 deleted, 119
   untracked, 24 renamed — all uncommitted pending owner approval.
+
+## 2026-12-14 — Prompt 03 alerting + storage-health DB re-run ✅
+
+- Ran on disposable PostgreSQL (`novaedge_local1_test` via `.env.test`):
+  `safe-test-runner.mjs alerting` PASS 15/15 before new subtest;
+  `storage-health` PASS 16/16 (incl. L5-03 superseded subtest).
+- Added tiered-escalation subtest (levels=3, interval=30m, after=60m;
+  60m→L1, 90m→L2, 120m→L3, 10000m→still L3). Alerting now PASS 16/16.
+- CI blocker fixed same day: M2 readiness subtest accepts scanner-only
+  503 (ClamAV absent on CI runners).
+- Next: prompt 05 (replica orphan reconciliation).

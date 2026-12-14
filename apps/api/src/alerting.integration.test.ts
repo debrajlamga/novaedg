@@ -155,6 +155,8 @@ test("Phase 6 Step 3 alerting engine, notifications and tenant isolation", async
     name?: string;
     notify?: boolean;
     escalationAfterMinutes?: number;
+    escalationLevels?: number;
+    escalationIntervalMinutes?: number;
     evaluationIntervalSec?: number;
   } = {}): Promise<string> {
     const rule = await prisma.alertRule.create({
@@ -169,6 +171,8 @@ test("Phase 6 Step 3 alerting engine, notifications and tenant isolation", async
         severity: overrides.severity ?? "CRITICAL",
         notify: overrides.notify ?? true,
         escalationAfterMinutes: overrides.escalationAfterMinutes ?? 60,
+        escalationLevels: overrides.escalationLevels ?? null,
+        escalationIntervalMinutes: overrides.escalationIntervalMinutes ?? null,
         evaluationIntervalSec: overrides.evaluationIntervalSec ?? 60,
         createdById: staff.userId,
       },
@@ -339,6 +343,36 @@ test("Phase 6 Step 3 alerting engine, notifications and tenant isolation", async
     const after = await prisma.alertIncident.findUnique({ where: { id: fired.incidentId! } });
     assert.equal(after?.escalationLevel, 1);
     void second;
+  });
+
+  await suite.test("tiered escalation advances levels and caps at the configured maximum", async () => {
+    const ruleId = await createPlatformRule({
+      name: "tiered-escalation-test",
+      notify: false,
+      escalationAfterMinutes: 60,
+      escalationLevels: 3,
+      escalationIntervalMinutes: 30,
+    });
+    const fired = await evaluateAlertRule(app, ruleId, context);
+    assert.equal(fired.incidentStatus, "FIRING");
+    const incidentId = fired.incidentId!;
+
+    async function backdateAndEscalate(ageMinutes: number): Promise<number> {
+      await prisma.alertIncident.update({
+        where: { id: incidentId },
+        data: { firstSeenAt: new Date(Date.now() - ageMinutes * 60_000) },
+      });
+      await escalateDueIncidents(app, new Date());
+      const incident = await prisma.alertIncident.findUniqueOrThrow({ where: { id: incidentId } });
+      return incident.escalationLevel;
+    }
+
+    // 60m: level 1 due. 90m: level 2. 120m: level 3 (cap).
+    assert.equal(await backdateAndEscalate(60), 1);
+    assert.equal(await backdateAndEscalate(90), 2);
+    assert.equal(await backdateAndEscalate(120), 3);
+    // Far past the cap the level stays at 3 and does not re-fire.
+    assert.equal(await backdateAndEscalate(10_000), 3);
   });
 
   await suite.test("concurrent evaluations converge to one incident", async () => {

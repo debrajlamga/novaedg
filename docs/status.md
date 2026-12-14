@@ -598,3 +598,7 @@ Historical Docker mentions above remain as dated evidence. Verification:
 typecheck/lint PASS, web 11/11, database-safety 13/13, preflight 4/4,
 release-manifest 4/4, production build PASS. DB-backed suites still to be
 re-run on disposable PostgreSQL (backlog prompt 03).
+
+Final-product pass progress (2026-12-14, prompt 03): DB-backed alerting
+(16/16 incl. new tiered-escalation subtest) and storage-health (16/16 incl.
+L5-03) suites re-run PASS on disposable PostgreSQL via `.env.test`.
