@@ -65,6 +65,20 @@ jobs:
           --health-interval 5s
           --health-timeout 3s
           --health-retries 10
+      # Support attachment scanning (M19) and readiness checks require a
+      # real ClamAV daemon; without it those tests fail with
+      # clamav_unavailable. The daemon needs its virus database before
+      # it answers PING, hence the generous health retries.
+      clamav:
+        image: clamav/clamav:1.4
+        ports:
+          - 3310:3310
+        options: >-
+          --health-cmd "printf 'zPING\\0' | nc -w 2 127.0.0.1 3310 | grep -q PONG"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 30
+          --health-start-period 60s
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
