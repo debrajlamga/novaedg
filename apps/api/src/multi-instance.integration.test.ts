@@ -51,6 +51,11 @@ function startInstance(
         NODE_ENV: "test",
         DEPLOYMENT_ENVIRONMENT: "test",
         DATABASE_URL: loopbackDatabaseUrl,
+        // Empty values win over --env-file-if-exists=.env (spawn env
+        // takes precedence), keeping dev/prod targets out of the
+        // disposable test fixture even when apps/api/.env defines them.
+        DEVELOPMENT_DATABASE_URL: "",
+        PRODUCTION_DATABASE_URL: "",
         TEST_DATABASE_URL: loopbackDatabaseUrl,
         TEST_DATABASE_HOST: "127.0.0.1",
         JWT_SECRET: jwtSecret,

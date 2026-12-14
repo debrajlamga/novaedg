@@ -440,3 +440,25 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   by browser network hiccups — re-run later.
 - Evidence: `docs/evidence/browser-acceptance-2026-12-14.md`.
 - Next: prompt 13 (full check gate).
+
+## 2026-12-14 — Prompt 13 full check gate ✅
+
+- Fresh disposable pair verified: migration status clean (63
+  migrations), shadow diff clean ("No difference detected").
+- `npm run check` EXIT 0 — typecheck, lint, database-safety,
+  m25-preflight, API tests, web tests, production build all PASS.
+  Totals: 569 tests, 561 pass, 0 fail, 8 skipped (M29 S3 env-gated,
+  need external S3 credentials — expected, listed in log).
+- Regressions found and fixed during the gate:
+  1. config.test expected objects missing prompt 08/09 fields
+     (`storageMultipartReplicationEnabled`, analytics retention days).
+  2. m20 fixture conflict: `apps/api/.env` now defines
+     DEVELOPMENT/PRODUCTION_DATABASE_URL; spawn env now empties them
+     (spawn env wins over env-file) so the disposable fixture stays
+     conflict-free.
+  3. Prompt 10 SQL bug: ambiguous `idx` in the histogram array-merge
+     FULL JOIN broke every proxy-analytics writeBatch (42702). Fixed
+     with qualified aliases; verified merge (bucket counts sum on
+     conflict). This was a real production-path bug the gate caught.
+- Full log: `docs/evidence/full-check-2026-12-14.log`.
+- Next: prompt 14 (remote CI evidence).

@@ -109,7 +109,7 @@ export class PrismaProxyAnalyticsStorage implements ProxyAnalyticsStorage {
         "processingLatencyTotalMs" = "ProxyTrafficMinute"."processingLatencyTotalMs" + EXCLUDED."processingLatencyTotalMs",
         "processingLatencyCount" = "ProxyTrafficMinute"."processingLatencyCount" + EXCLUDED."processingLatencyCount",
         "processingLatencyBuckets" = (
-          SELECT COALESCE(array_agg(COALESCE(a, 0) + COALESCE(b, 0) ORDER BY idx), '{}'::bigint[])
+          SELECT COALESCE(array_agg(COALESCE(t.a, 0) + COALESCE(e.b, 0) ORDER BY COALESCE(t.idx, e.idx)), '{}'::bigint[])
           FROM unnest("ProxyTrafficMinute"."processingLatencyBuckets") WITH ORDINALITY AS t(a, idx)
           FULL JOIN unnest(EXCLUDED."processingLatencyBuckets") WITH ORDINALITY AS e(b, idx)
             ON t.idx = e.idx

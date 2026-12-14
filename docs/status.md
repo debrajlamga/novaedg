@@ -627,3 +627,10 @@ native stack with real seeded data; storage upload flow verified
 end-to-end; staff-only denials honest; 360px no overflow. Evidence in
 docs/evidence/browser-acceptance-2026-12-14.md. Two local env defects
 fixed (stale apps/api/.env, web API base URL).
+
+Final-product pass progress (2026-12-14, prompt 13): full `npm run check`
+gate GREEN on fresh disposable DBs (EXIT 0; 569 tests, 561 pass, 0 fail,
+8 M29-S3 env-gated skips). Gate caught and fixed three regressions:
+stale config-test expectations, m20 fixture env conflict, and a
+prompt-10 histogram SQL ambiguity (42702) that broke proxy analytics
+writes. Log: docs/evidence/full-check-2026-12-14.log.

@@ -1,0 +1,1717 @@
+
+> novaedge@0.1.0 check
+> npm run typecheck && npm run lint && npm run test:database-safety --workspace @novaedge/api && npm run test:m25:preflight && npm test && npm run build
+
+
+> novaedge@0.1.0 typecheck
+> npm run typecheck --workspace @novaedge/api && npm run typecheck --workspace @novaedge/web
+
+
+> @novaedge/api@0.1.0 pretypecheck
+> prisma generate
+
+Loaded Prisma config from prisma.config.ts.
+
+Prisma schema loaded from prisma/schema.prisma.
+
+✔ Generated Prisma Client (7.10.1) to ./src/generated/prisma in 1.55s
+
+
+> @novaedge/api@0.1.0 typecheck
+> tsc --noEmit -p tsconfig.json
+
+
+> @novaedge/web@0.1.0 typecheck
+> tsc --noEmit -p tsconfig.json
+
+
+> novaedge@0.1.0 lint
+> npm run lint --workspace @novaedge/api && npm run lint --workspace @novaedge/web
+
+
+> @novaedge/api@0.1.0 lint
+> eslint src --max-warnings=0
+
+
+> @novaedge/web@0.1.0 lint
+> eslint src --max-warnings=0
+
+
+> @novaedge/api@0.1.0 test:database-safety
+> node --test scripts/database-safety.test.mjs
+
+✔ requires explicit unique disposable target metadata (4.837253ms)
+✔ rejects development, production, non-unique, and mismatched targets (1.818012ms)
+✔ validates the actual database name, system id, and server identity (1.514975ms)
+✔ selects only the explicit test URL and blocks direct Prisma database commands (1.020099ms)
+✔ rejects production identities and requires explicit development authorization (1.372899ms)
+✔ production database target accepts file-backed URLs and removes file paths from Prisma env (1.822947ms)
+✔ shadow migrations require a distinct disposable target for the same run (1.35713ms)
+✔ shadow identity mismatch stops before the Prisma diff executor (1.72647ms)
+✔ child Prisma environment pins only the verified target and removes inherited overrides (0.689892ms)
+✔ test child environment pins the verified target ahead of .env values (0.942291ms)
+✔ identity mismatch stops before Prisma starts and logs redact credentials (5.812591ms)
+✔ missing target metadata stops before the Prisma executor (0.46506ms)
+✔ missing and conflicting targets fail without exposing credentials (0.408681ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 191.114603
+
+> novaedge@0.1.0 test:m25:preflight
+> npm run test:m25:preflight --workspace @novaedge/api
+
+
+> @novaedge/api@0.1.0 test:m25:preflight
+> node --test scripts/deployment-preflight.test.mjs
+
+✔ protected env parser rejects invalid assignments and parses quoted values (3.752473ms)
+✔ deployment environment requires production HTTPS and protected secrets (3.597607ms)
+✔ secret file sources must be regular files with owner-only permissions (11.708619ms)
+✔ native environment rejects plain-text secret values (0.930573ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 165.70252
+
+> novaedge@0.1.0 test
+> npm run test --workspace @novaedge/api && npm run test --workspace @novaedge/web
+
+
+> @novaedge/api@0.1.0 test
+> prisma generate && rm -rf .test-dist && tsc -p tsconfig.test.json && node scripts/safe-test-runner.mjs all && node --test scripts/release-manifest.test.mjs
+
+Loaded Prisma config from prisma.config.ts.
+
+Prisma schema loaded from prisma/schema.prisma.
+
+✔ Generated Prisma Client (7.10.1) to ./src/generated/prisma in 2.16s
+
+Verified disposable PostgreSQL 127.0.0.1:5432/novaedge_local1_test; system_identifier=7709914972096323973
+✔ account security enforces MFA, one-time recovery codes and session revocation (1797.062957ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2765.507743
+✔ webhook URL validation requires HTTPS outside test mode (1.712221ms)
+✔ webhook address policy blocks private and metadata targets in production (12.16673ms)
+✔ webhook target validation resolves DNS and rejects blocked answers (1.016664ms)
+✔ webhook HMAC signing verifies and rejects tampering (0.89766ms)
+✔ webhook delivery posts signed JSON to a local receiver in test mode (46.043336ms)
+✔ readConfig requires webhook URL and secret together with HTTPS (14.318122ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 296.378935
+▶ Phase 6 Step 3 alerting engine, notifications and tenant isolation
+  ✔ threshold breach fires exactly one incident and queues email (153.823187ms)
+  ✔ service-down signal fires from real worker heartbeat absence (117.956687ms)
+  ✔ hysteresis prevents flapping around the threshold (39.800832ms)
+  ✔ acknowledge and suppress transitions are enforced (74.876175ms)
+  ✔ escalation fires once after the configured age (51.124691ms)
+  ✔ tiered escalation advances levels and caps at the configured maximum (82.961418ms)
+  ✔ concurrent evaluations converge to one incident (41.398623ms)
+  ✔ unavailable signals are recorded without firing (25.163626ms)
+  ✔ per-rule evaluation intervals are honored (L3-05) (316.20627ms)
+  ✔ api self-probe signal reflects real loopback reachability (L3-02) (20.79843ms)
+  ✔ organization members can read their notification history (L3-07) (113.992632ms)
+  ✔ notification retry re-queues failed delivery honestly (110.971848ms)
+  ✔ platform APIs enforce staff RBAC and tenant isolation (204.038007ms)
+  ✔ runAlertEvaluation covers all enabled rules (190.794507ms)
+  ✔ alerts persist across a full application restart (237.141664ms)
+✔ Phase 6 Step 3 alerting engine, notifications and tenant isolation (2938.435262ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3996.93004
+✔ compareSignal evaluates all comparators (1.062549ms)
+✔ recoverySatisfied applies hysteresis bands (0.222437ms)
+✔ alert fingerprint is stable and scope-bound (0.212686ms)
+✔ alert title carries severity and stays bounded (0.221292ms)
+✔ signal catalog scopes are consistent (0.29844ms)
+✔ dueEscalationLevel defaults to legacy single-level behavior (0.194172ms)
+✔ dueEscalationLevel advances through configured tiers (0.202395ms)
+✔ dueEscalationLevel reuses first delay when interval is unset (0.144604ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 219.498691
+✔ periodStartFor truncates to hour and UTC day boundaries (1.203433ms)
+✔ period navigation is symmetric (0.212193ms)
+✔ statusClassFor buckets status codes (0.166698ms)
+✔ routeGroupFor derives stable low-cardinality groups (0.255027ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 123.085205
+▶ Phase 6 Step 1 analytics rollups, telemetry and tenant isolation
+  ✔ rollups aggregate closed hours exactly once (idempotent) (105.956009ms)
+  ✔ concurrent rollup runs converge without duplication (46.507884ms)
+  ✔ late-arriving minute rows are picked up on re-run (40.372931ms)
+  ✔ retention never deletes minutes without a rollup (13.557498ms)
+  ✔ hourly-to-daily compaction persists daily rows and retention is guarded (965.079043ms)
+  ✔ latency percentiles estimated from merged buckets; null without data (101.209209ms)
+  ✔ DNS telemetry writer persists zone/type/rcode counts (6.181813ms)
+  ✔ API usage writer records authenticated requests (26.66149ms)
+  ✔ storage snapshots and transfers are captured (37.724831ms)
+  ✔ analytics APIs serve rollup-backed history and CSV (80.461759ms)
+  ✔ tenant isolation and RBAC on analytics APIs (104.476054ms)
+  ✔ range validation rejects unbounded and inverted ranges (20.381586ms)
+  ✔ rollup lag is reported and clears after processing (40.154607ms)
+  ✔ data persists across a full application restart (236.374704ms)
+✔ Phase 6 Step 1 analytics rollups, telemetry and tenant isolation (2678.785247ms)
+ℹ tests 15
+ℹ suites 0
+ℹ pass 15
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3509.833445
+✔ OpenAPI 3 imports expand local request-body references and reject external references (7.125262ms)
+✔ OpenAPI import rejects invalid versions, oversized sources, and unresolved local references (2.368106ms)
+✔ header and cookie parameters enforce enum, numeric bounds, and string constraints (1.082883ms)
+✔ prototype-pollution keys are rejected at any depth (1.411038ms)
+✔ deeply nested bodies are rejected by the depth bound (0.518085ms)
+✔ source identity hashes normalize mapped and IPv6 textual forms (15.370075ms)
+✔ observed routes parameterize identifiers without retaining query values (0.559213ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 180.512468
+✔ authoritative core answers supported records and SOA (3.33676ms)
+✔ authoritative core distinguishes NXDOMAIN and NODATA (0.345833ms)
+✔ DNSSEC DO queries include matching signatures and signed negative proofs (22.713825ms)
+✔ DO=0 omits unsolicited signatures and UDP truncates oversized responses (6.613468ms)
+✔ DNSSEC queries fail closed for expired or missing RRset signatures (4.299808ms)
+✔ BIND delv independently validates actual UDP/TCP signed DNS responses (241.704037ms)
+ℹ example.test A: independently fully validated by BIND delv
+ℹ example.test AAAA: independently fully validated by BIND delv
+ℹ absent.example.test A: independently fully validated by BIND delv
+✔ BIND delv validates dual-signing and final ZSK rollover snapshots (357.175797ms)
+ℹ dual signing, example.test: independently fully validated by BIND delv
+ℹ dual signing, absent.example.test: independently fully validated by BIND delv
+ℹ old key retired, example.test: independently fully validated by BIND delv
+ℹ old key retired, absent.example.test: independently fully validated by BIND delv
+ℹ invalid retirement state rejected: ting example.test/A: attempting positive response validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: verify rdataset (keyid=56323): success
+;; validating example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: keyset with trust secure
+;; validating example.test/A: resuming validate
+;; validating example.test/A: no valid signature found
+;; validating example.test/A: falling back to insecurity proof
+;; validating example.test/A: insecurity proof failed: success
+;; no valid RRSIG resolving 'example.test/A/IN': 127.0.0.1#39752
+;; resolution failed: no valid RRSIG
+✔ BIND delv rejects broken DNSKEY, RRSIG, and NSEC states (500.784159ms)
+ℹ wrong DNSKEY: ;; fetch: example.test/A
+;; validating example.test/A: starting
+;; validating example.test/A: attempting positive response validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: no valid signature found
+;; validating example.test/DNSKEY: falling back to insecurity proof
+;; validating example.test/DNSKEY: insecurity proof failed: success
+;; no valid RRSIG resolving 'example.test/DNSKEY/IN': 127.0.0.1#43100
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: fetch_callback_dnskey: got failure
+;; broken trust chain resolving 'example.test/A/IN': 127.0.0.1#43100
+;; resolution failed: broken trust chain
+ℹ missing DNSKEY: ;; fetch: example.test/A
+;; validating example.test/A: starting
+;; validating example.test/A: attempting positive response validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: no valid signature found
+;; validating example.test/DNSKEY: falling back to insecurity proof
+;; validating example.test/DNSKEY: insecurity proof failed: success
+;; no valid RRSIG resolving 'example.test/DNSKEY/IN': 127.0.0.1#43100
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: fetch_callback_dnskey: got failure
+;; broken trust chain resolving 'example.test/A/IN': 127.0.0.1#43100
+;; resolution failed: broken trust chain
+ℹ modified RRSIG: sponse validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: verify rdataset (keyid=40300): success
+;; validating example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: keyset with trust secure
+;; validating example.test/A: resuming validate
+;; validating example.test/A: verify rdataset (keyid=39527): RRSIG failed to verify
+;; validating example.test/A: verify failure: RRSIG failed to verify
+;; validating example.test/A: no valid signature found
+;; RRSIG failed to verify resolving 'example.test/A/IN': 127.0.0.1#43100
+;; resolution failed: RRSIG failed to verify
+ℹ missing RRSIG: ;; fetch: example.test/A
+;; resolution failed: failure
+ℹ invalid NSEC proof: G failed to verify
+;;   validating example.test/NSEC: no valid signature found
+;; validating absent.example.test/DS: in validator_callback_nsec
+;; validating absent.example.test/DS: validator_callback_nsec: got RRSIG failed to verify
+;; validating absent.example.test/DS: resuming validate_nx
+;; validating absent.example.test/DS: checking existence of DS at 'absent.example.test'
+;; validating absent.example.test/DS: continuing validation would lead to deadlock: aborting validation
+;; deadlock found resolving 'absent.example.test/DS/IN': 127.0.0.1#43100
+;; validating absent.example.test/A: in fetch_callback_ds
+;; validating absent.example.test/A: fetch_callback_ds: got failure
+;; broken trust chain resolving 'absent.example.test/A/IN': 127.0.0.1#43100
+;; resolution failed: broken trust chain
+ℹ expired signatures: ;; fetch: example.test/A
+;; resolution failed: failure
+ℹ future inception: ;; fetch: example.test/A
+;; resolution failed: failure
+✔ BIND delv independently rejects expired, future and missing RRSIG fixtures (202.54064ms)
+ℹ expired, cryptographically signed RRSIG: ;; fetch: example.test/A
+;; validating example.test/A: starting
+;; validating example.test/A: attempting positive response validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: verify rdataset (keyid=40572): success
+;; validating example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: keyset with trust secure
+;; validating example.test/A: resuming validate
+;; validating example.test/A: verify failed due to bad signature (keyid=42484): RRSIG has expired
+;; set ede: info-code 7 extra-text example.test/A
+;; validating example.test/A: verify failure: RRSIG has expired
+;; validating example.test/A: no valid signature found
+;; RRSIG has expired resolving 'example.test/A/IN': 127.0.0.1#54009
+;; resolution failed: RRSIG has expired
+ℹ future-inception, cryptographically signed RRSIG: ;; fetch: example.test/A
+;; validating example.test/A: starting
+;; validating example.test/A: attempting positive response validation
+;; fetch: example.test/DNSKEY
+;; validating example.test/DNSKEY: starting
+;; validating example.test/DNSKEY: attempting positive response validation
+;; validating example.test/DNSKEY: verify rdataset (keyid=40572): success
+;; validating example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating example.test/A: in fetch_callback_dnskey
+;; validating example.test/A: keyset with trust secure
+;; validating example.test/A: resuming validate
+;; validating example.test/A: verify failed due to bad signature (keyid=42484): RRSIG validity period has not begun
+;; set ede: info-code 8 extra-text example.test/A
+;; validating example.test/A: verify failure: RRSIG validity period has not begun
+;; validating example.test/A: no valid signature found
+;; RRSIG validity period has not begun resolving 'example.test/A/IN': 127.0.0.1#54009
+;; resolution failed: RRSIG validity period has not begun
+ℹ missing A RRSIG: ;; fetch: example.test/A
+;; validating example.test/A: starting
+;; validating example.test/A: attempting insecurity proof
+;; validating example.test/A: insecurity proof failed: success
+;; validating example.test/A: got insecure response; parent indicates it should be secure
+;; insecurity proof failed resolving 'example.test/A/IN': 127.0.0.1#54009
+;; resolution failed: insecurity proof failed
+✔ BIND delv rejects a mismatched DS trust anchor (73.298827ms)
+ℹ wrong DS rejected by BIND delv: broken trust chain
+✔ BIND delv rejects modified data with an unchanged RRSIG (73.676609ms)
+ℹ modified signed data rejected by BIND delv
+✔ authoritative core rejects malformed packets and reports refusal (0.512814ms)
+✔ UDP authoritative server answers a real DNS packet on loopback (2.287473ms)
+✔ TCP authoritative server answers DNS packets on loopback (3.458971ms)
+✔ zone reload snapshot is atomic and rejects malformed snapshots (0.814857ms)
+✔ AXFR and IXFR transfer simulation is authorization-gated (0.288411ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1644.712326
+▶ Phase 6 Step 2 billing-meter writers, reconciliation and tenant isolation
+  ✔ all supported categories emit exact meter quantities (211.638498ms)
+  ✔ duplicate processing cannot inflate usage (52.589924ms)
+  ✔ concurrent workers converge without duplication (77.872384ms)
+  ✔ late telemetry updates the existing event in place (94.20083ms)
+  ✔ storage consumption meter tracks current object bytes (23.855076ms)
+  ✔ reconciliation repairs missing and mismatched events (118.015077ms)
+  ✔ reconciliation repairs stale aggregates and reports orphan aggregates (50.493239ms)
+  ✔ meter APIs enforce tenant isolation and RBAC (181.624086ms)
+  ✔ meter lag is reported and clears after sync (33.280095ms)
+  ✔ data persists across a full application restart (180.876155ms)
+✔ Phase 6 Step 2 billing-meter writers, reconciliation and tenant isolation (2053.419893ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3189.892386
+✔ meterEventKey is stable per granularity, period and suffix (2.594372ms)
+✔ meterSpecsForPeriod emits only positive measured quantities (0.933546ms)
+✔ meterSpecsForPeriod with all-zero totals emits nothing (1.282825ms)
+✔ meter event keys fit the BillingUsageEvent column bound (0.674324ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 212.091901
+✔ Razorpay payment signatures use the server key and constant-time comparison (28.798934ms)
+✔ Razorpay webhook HMAC verification rejects altered raw payloads (3.95638ms)
+✔ Razorpay subscription status normalization is bounded (0.666924ms)
+✔ provider payload hashes remain credential-free (1.156243ms)
+✔ Razorpay billing persistence enforces one subscription and tenant cleanup (627.312883ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 977.905255
+Verified disposable PostgreSQL 127.0.0.1:5432/novaedge_local1_test; version=19.0 (Ubuntu 19.0-2.pgdg26.04+1); system_identifier=7709914972096323973
+✔ PostgreSQL bot behavior, events and mitigations are bounded and privacy-safe (739.039028ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 916.765928
+✔ forward-confirmed reverse DNS verifies only an approved crawler hostname and matching address (5.003367ms)
+✔ crawler DNS errors fail closed and positive results use a bounded cache (2.353706ms)
+✔ a crawler User-Agent claim alone cannot produce VERIFIED_BOT or bypass policy (3.097434ms)
+✔ a scripted User-Agent without corroborating behavior is not classified as a bot (0.592008ms)
+✔ classification combines browser consistency and behavior without persisting cookie values (0.567261ms)
+✔ burst timing and abnormal method distribution need corroborating volume (0.544402ms)
+✔ policy rules use ascending priority and temporary BLOCK mitigations expire (0.634841ms)
+✔ malformed source IPs do not crash inspection and mapped forms share one identity (3.211113ms)
+✔ spoofed crawler claims with mismatched headers never verify (0.924194ms)
+✔ RATE_LIMIT decisions link to a real existing M11 policy (0.848813ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 110.524848
+✔ cache node agent requires a matching identity and verified remote HTTPS (4.780277ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 165.660377
+✔ two independent cache-node processes deliver and recover persistent purges (2614.954904ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3480.961809
+✔ Sharp pipeline creates real WebP and AVIF transformations (75.444436ms)
+✔ image pipeline rejects malformed, oversized and decompression-limit inputs (3.675977ms)
+✔ transformation cache keys include source and bounded parameters (1.675699ms)
+✔ compression negotiates Brotli and Gzip and avoids unsafe representations (6.985379ms)
+✔ regional purge status is not globally complete until all acknowledgements confirm (0.795221ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 220.37183
+✔ readConfig applies explicit local-only CORS defaults (17.874925ms)
+✔ readConfig resolves database and JWT secrets from protected files (5.898764ms)
+✔ readConfig rejects empty and malformed file-backed secrets without echoing values (1.284745ms)
+✔ queue worker identity and token are required together and validated (1.817997ms)
+✔ readConfig accepts configured values and explicit production origins (8.90426ms)
+✔ instance identity is generated uniquely and metrics require authentication (3.267911ms)
+✔ proxy synchronization directory must be an absolute shared path (1.028121ms)
+✔ local proxy origins require explicit exact IP allowlist and are unavailable in production (1.514101ms)
+✔ readConfig rejects hostnames and invalid timeouts for DNS resolvers (3.334618ms)
+✔ readConfig validates independent verification resolvers and monitoring intervals (1.497438ms)
+✔ readConfig rejects missing secrets and invalid ports without echoing values (1.050465ms)
+✔ readConfig rejects invalid runtime environments and hosts (0.643766ms)
+✔ production CORS requires explicit HTTPS origins and rejects wildcards (1.31588ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 251.879897
+▶ customer storage: buckets, objects, multipart, signed URLs, quotas and tenant isolation
+  ✔ creates, lists and updates a bucket with optimistic concurrency (126.263197ms)
+  ✔ uploads, downloads and verifies object content integrity (112.818181ms)
+  ✔ rejects path-escaping and malformed object keys (44.087863ms)
+  ✔ versioning keeps generations and rollback restores an earlier one (127.041545ms)
+  ✔ metadata updates do not create a new generation (43.021204ms)
+  ✔ multipart upload completes and interrupted uploads are recoverable (192.679722ms)
+  ✔ signed URLs enforce expiry, operation and revocation without leaking tokens (72.739275ms)
+  ✔ cross-tenant access is denied at the API layer (32.398896ms)
+  ✔ API keys are scope-bound and organization-bound (65.369335ms)
+  ✔ quota is enforced and cannot be bypassed by concurrent uploads (274.338866ms)
+  ✔ usage reconciliation is idempotent and matches persisted objects (45.721687ms)
+  ✔ data persists across a full application restart (207.652732ms)
+  ✔ deletion removes objects and bucket metadata (93.750372ms)
+✔ customer storage: buckets, objects, multipart, signed URLs, quotas and tenant isolation (2525.410663ms)
+ℹ tests 14
+ℹ suites 0
+ℹ pass 14
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3735.956798
+✔ canonicalizeObjectKey accepts ordinary nested keys (1.189257ms)
+✔ canonicalizeObjectKey rejects traversal and malformed keys (0.744288ms)
+✔ validateBucketName enforces DNS-label style names (0.551893ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 310.530071
+Verified disposable PostgreSQL 127.0.0.1:5432/novaedge_local1_test; version=19.0 (Ubuntu 19.0-2.pgdg26.04+1); system_identifier=7709914972096323973
+✔ DDoS counters and temporary mitigations remain atomic across workers (3426.89302ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3637.767969
+✔ adaptive DDoS threshold preserves configured minimum when no baseline exists (0.931748ms)
+✔ adaptive DDoS threshold rises with baseline to reduce burst false positives (0.905015ms)
+✔ sensitivity changes threshold and emergency mode applies a lower floor (0.215833ms)
+✔ DDoS source IPs normalize mapped and IPv6 textual forms to one identity (10.510366ms)
+✔ method anomaly detection requires adequate samples and detects a material distribution shift (0.374213ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 90.618175
+✔ shared cache backend is opt-in and does not construct storage by default (1.12533ms)
+✔ shared cache requires verified HTTPS outside test-only loopback (3.813551ms)
+✔ shared cache accepts HTTP only for explicit loopback tests (0.741046ms)
+✔ shared cache configuration errors do not disclose credential values (1.227929ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 372.055017
+﹣ shared object store round-trips SHA-256 verified bodies with tenant and Vary isolation (1.224393ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ shared object store rejects corrupted bodies and length changes instead of serving them (2.368568ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ shared object store does not publish interrupted or oversized fills (0.15301ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ shared object store expires metadata, evicts the oldest body and retries deletion (0.113087ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ purge advances the generation, blocks stale fills and preserves other tenants (0.116907ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ expired leases recover with a higher fence and stale owners cannot publish or release (0.10564ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ independent store instances coalesce one fill and bound waiters and concurrency (0.1313ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+﹣ concurrent publications from two applications in one tenant stay under the tier quota (0.092063ms) # requires M29_S3_ENDPOINT, M29_S3_BUCKET, M29_S3_ACCESS_KEY_ID and M29_S3_SECRET_ACCESS_KEY
+ℹ tests 8
+ℹ suites 0
+ℹ pass 0
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 8
+ℹ todo 0
+ℹ duration_ms 319.748884
+✔ queries a configured recursive resolver and reports the actual resolver used (2.220019ms)
+✔ reports NXDOMAIN and no-data responses without treating them as server failures (0.51622ms)
+✔ bounds queries with a timeout, cancels the resolver and falls back safely (10.697535ms)
+✔ returns a timeout status when all configured resolvers time out (10.274994ms)
+✔ supports every requested DNS diagnostic query type (1.474009ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 110.781514
+✔ normalizes zone domains and zone-relative record names (7.373166ms)
+✔ validates and normalizes every supported DNS record type (9.799035ms)
+✔ rejects malformed addresses, invalid TTL and type-specific fields (2.417532ms)
+✔ enforces CNAME apex and owner-name exclusivity (0.580743ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 211.289202
+✔ parses supported BIND records and preserves SOA, TTL and TXT segments (25.75268ms)
+✔ rejects unsupported directives, record types, origins and incomplete SOA data (6.613055ms)
+✔ rejects duplicate and CNAME-conflicting imports without returning partial records (3.590059ms)
+✔ rejects malformed addresses, oversized files and missing zone origin (2.865897ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 227.372171
+✔ generates real ECDSAP256SHA256 KSK/ZSK key pairs and encrypted private keys (11.604181ms)
+✔ signs and independently verifies real DNSSEC RRSIG records (7.561706ms)
+✔ DS relationship rejects mismatched key material (2.200879ms)
+✔ DER ECDSA components are left-padded to the DNSSEC 32-byte width (0.330217ms)
+✔ NSEC records cover sorted owner names and RR types (1.184627ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 123.013077
+✔ deriveDomainStatus keeps ownership and DNS activation separate (1.931908ms)
+✔ expired verification remains pending and removal is terminal (0.422238ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 91.765846
+✔ normalizeManagedDomain accepts IDNs and subdomains in canonical ASCII form (6.532465ms)
+✔ normalizeManagedDomain rejects malformed, local-only and IP names (0.839855ms)
+✔ nameservers normalize and domain-to-zone matching is label-boundary safe (0.469795ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 170.552617
+✔ verification tokens are cryptographically random and 256 bits (2.518813ms)
+✔ DNS TXT verification hashes joined character strings without exposing tokens (1.425468ms)
+✔ CNAME verification compares the challenge hash target (0.954301ms)
+✔ HTTP challenge refuses private and metadata addresses before connecting (11.011841ms)
+✔ HTTP verification pins a public DNS answer and checks the exact response body (1.514706ms)
+✔ DNS TXT verification requires independent resolver agreement (0.941908ms)
+✔ HTTP verification rejects DNS answer changes and private rebound answers (0.738372ms)
+✔ IPv6 private, loopback and metadata ranges are rejected (1.006511ms)
+✔ HTTP and HTTPS challenge checks receive distinct transports (1.059032ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 238.372974
+✔ worker retry delay is exponential and capped (0.923133ms)
+✔ worker lease is expired only after its deadline (0.305079ms)
+✔ duplicate and restart lease semantics use database-safe conditions (0.164284ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 76.565926
+✔ edge node lifecycle, heartbeat and regional routing use guarded isolated state (1236.667352ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2390.06019
+✔ edge node credentials are high entropy and only expose once (3.624806ms)
+✔ weighted regional routing excludes draining, quarantined and stale nodes (1.6147ms)
+✔ routing is bounded to explicit priority candidates (0.34345ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 108.831066
+✔ normalizes addresses and rejects header injection and malformed domains (6.732219ms)
+✔ versioned transactional templates escape untrusted HTML and reject unsafe links (0.930189ms)
+✔ email payload encryption protects message bodies and round-trips (4.16207ms)
+✔ resolves MX targets in preference order and blocks private destinations (4.259306ms)
+✔ validates SPF, DKIM and DMARC syntax and alignment without internet DNS (4.013143ms)
+✔ reports NXDOMAIN as missing DNS configuration rather than a resolver error (0.535631ms)
+✔ evaluates bounded SPF mechanisms, includes and lookup limits (2.981445ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 272.160773
+✔ direct-MX delivery requires trusted STARTTLS and signs mail with DKIM (1449.267002ms)
+ℹ {"measurement":"controlled-local-mx","messagesAccepted":10,"batchElapsedMs":1018.03,"throughputMessagesPerSecond":8.84,"latencyMs":{"p50":113.54,"p95":132.58,"p99":132.58},"limitations":["Sequential loopback fixture only; not public delivery or production throughput"]}
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 1775.539971
+✔ M18 persists authenticated email flows, enforces tenant quotas, and queues SMTP submissions (3216.793049ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4279.678699
+✔ SMTP submission rejects AUTH before STARTTLS and does not permit unauthenticated relay (356.555307ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 850.037727
+✔ normalizes IPv4/IPv6 CIDRs and IPv4-mapped addresses (17.77996ms)
+✔ rejects malformed, ambiguous, and invalid-prefix CIDRs (0.891984ms)
+✔ rejects ambiguous and malformed addresses without reinterpretation (2.291539ms)
+✔ matches IPv4 and IPv6 boundary addresses deterministically (1.6354ms)
+✔ normalizes IPv6 case and IPv4-mapped forms consistently (1.931989ms)
+✔ applies schedule boundaries with an injectable clock (0.660068ms)
+✔ resolves equal-priority conflicts deterministically (10.912564ms)
+✔ lower priority number wins over more specific overlapping CIDR (0.530629ms)
+✔ LOG action is returned distinctly and does not map to ALLOW or BLOCK (0.635352ms)
+✔ evaluates by priority, hostname specificity, schedules, and default action (1.332926ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 146.861707
+▶ Phase 6 Step 4 host metrics collection, scopes and staff APIs
+  ✔ collection persists host/container/process samples with distinct scopes (87.608247ms)
+  ✔ unavailable collectors are recorded, never fabricated (18.026005ms)
+  ✔ concurrent collectors converge without duplicates (34.989237ms)
+  ✔ collection lag and retention pruning work (26.524507ms)
+  ✔ per-core CPU and derived counter rates persist (L4-01/L4-02) (43.314463ms)
+  ✔ hourly rollup compaction aggregates old raw samples (L4-08) (27.909133ms)
+  ✔ alerting integration reads persisted host samples (57.261468ms)
+  ✔ staff APIs enforce RBAC and protect host data from customers (117.175362ms)
+  ✔ samples persist across a full application restart (216.097112ms)
+✔ Phase 6 Step 4 host metrics collection, scopes and staff APIs (1675.780715ms)
+ℹ tests 10
+ℹ suites 0
+ℹ pass 10
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2609.010338
+✔ parseCpuLine parses aggregate cpu counters (2.321799ms)
+✔ cpuBusyPercent computes busy share and guards zero deltas (0.402602ms)
+✔ parsePerCoreCpuLines extracts per-core counters (0.537865ms)
+✔ parseMeminfo converts kB to bytes (1.779546ms)
+✔ parseDiskstats sums whole disks only (0.484404ms)
+✔ parseNetDev sums interface counters (0.371966ms)
+✔ parseVmStat converts macOS page counts to available bytes (0.482158ms)
+✔ parseVmStat defaults page size and tolerates garbage (0.220279ms)
+✔ osCpuTimes aggregates cores into the shared CpuTimes shape (1.04525ms)
+✔ non-Linux disk/network collectors fail soft with honest reasons (0.412961ms)
+✔ parseCgroupValue handles max and numeric limits (0.230557ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 156.561632
+✔ local infrastructure readiness is honest and never reports external services ready (16.68856ms)
+✔ configured infrastructure values become CONFIGURED but never imply live readiness (4.529951ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 229.082025
+✔ M171 outage guard requires the guarded loopback test database target (2.446026ms)
+{"kind":"M171_INDEPENDENT_WORKER_RESOURCE_SAMPLE","workerA":{"rssMiB":197.78,"cpuPercent":0,"sampleDurationMs":1012.36},"workerB":{"rssMiB":202.83,"cpuPercent":0,"sampleDurationMs":1001.68},"workerDatabaseConnections":[{"applicationName":"queue-worker-30d7ced4-740a-4f91-bdb6-85dc57a4a1a9","connections":2},{"applicationName":"queue-worker-6871ef31-1cb2-42ce-83b0-b9adbc5e233e","connections":1}],"crashRecoveryDurationMs":1535,"jobsClaimed":["75b79e21-562a-4165-a92d-7abd3d50dab7","7cc010c5-c4a2-40d7-adfe-3360e5db88d8"],"recoveredJobId":"75b79e21-562a-4165-a92d-7abd3d50dab7","staleWorkerCompletionRejected":true,"benchmark":{"jobs":4,"elapsedMs":4376,"workerB":{"kind":"QUEUE_WORKER_BENCHMARK_RESULT","workerId":"6871ef31-1cb2-42ce-83b0-b9adbc5e233e","processId":409073,"completedJobs":2,"durationMs":3588.957,"throughputJobsPerSecond":0.557,"claimLatencyMs":{"p50":10.693,"p95":48.389,"p99":48.389},"leaseRenewals":2,"leaseRenewalLatencyMs":{"p50":4.923,"p95":13.151,"p99":13.151},"cpuMs":1283.168,"cpuUtilizationPercent":35.75,"maxRssMiB":223.02,"errors":0,"retries":0,"workDurationMs":1500},"workerC":{"kind":"QUEUE_WORKER_BENCHMARK_RESULT","workerId":"ea522257-194f-44b1-8c2c-32bd515a08c6","processId":409074,"completedJobs":2,"durationMs":3588.011,"throughputJobsPerSecond":0.557,"claimLatencyMs":{"p50":11.163,"p95":51.213,"p99":51.213},"leaseRenewals":2,"leaseRenewalLatencyMs":{"p50":6.516,"p95":15.908,"p99":15.908},"cpuMs":1316.817,"cpuUtilizationPercent":36.7,"maxRssMiB":223.04,"errors":0,"retries":0,"workDurationMs":1500}}}
+✔ independent workers survive crash, lease expiry, fencing and horizontal claim (14860.580161ms)
+{"kind":"QUEUE_DATABASE_OUTAGE_RECOVERY","outageSimulation":"native-backend-termination","pauseDurationMs":9929,"recoveryDurationMs":1880,"workerDidNotFalseComplete":true,"finalStatus":"SUCCEEDED","isolatedDatabaseOnly":true}
+✔ database outage prevents false completion and resumes after lease recovery (10763.693388ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 25878.857689
+{"level":50,"time":1797239054240,"pid":409788,"hostname":"lamga1","workerId":"244bedbc-c3b9-4100-b766-5343497cfcbe","msg":"Persistent queue worker credentials were rejected; worker disabled"}
+✔ persistent queue claims are atomic, idempotent, retryable, and recover expired leases (2121.783572ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2969.469677
+{"kind":"M17_QUEUE_PERFORMANCE","workload":{"jobs":100,"consumers":2,"maximumJobs":250,"maximumConsumers":4},"enqueue":{"throughputPerSecond":138.55,"durationMs":721.787,"p50Ms":12.986,"p95Ms":21.588,"p99Ms":45.267},"processing":{"completed":100,"throughputPerSecond":106.95,"durationMs":935.008,"claimLatency":{"p50Ms":9.812,"p95Ms":22.902,"p99Ms":27.287}},"retry":{"retryAndDeadLetterDurationMs":44.479,"maximumAttempts":2,"backoffWaitSkippedForBoundedMeasurement":true},"recovery":{"leaseRecoveryDurationMs":9.996,"expiredLeaseRecovered":true,"requiresWorkerRestartSimulation":false},"resources":{"harnessProcessCpuUserMs":1948.001,"harnessProcessCpuSystemMs":139.868,"benchmarkProcessMaxRssMiB":269.79,"databaseConnections":3,"databaseWaitingSessions":0,"databaseLocks":2,"databaseSizeMiB":20.69},"backlogAfterProcessing":0}
+✔ bounded PostgreSQL queue throughput and recovery measurements (2378.675704ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 2687.651589
+✔ queue payload validation is type-specific and rejects extra fields (12.134658ms)
+✔ queue retry delay uses bounded exponential backoff and jitter (0.459156ms)
+✔ queue execution errors explicitly classify retryability (0.288945ms)
+✔ database retry is bounded and uses exponential jitter (1.103561ms)
+✔ database retry recognizes transient PostgreSQL codes wrapped by Prisma raw-query errors (0.959775ms)
+✔ worker credentials are high-entropy and only stored as digests (2.253081ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 282.308651
+✔ bucket index follows exponential boundaries (1.338577ms)
+✔ percentiles are nearest-rank estimates on bucket boundaries (0.51029ms)
+✔ no bucket data yields null percentiles, never faked zeros (5.297242ms)
+✔ percentile landing in the overflow bucket is null (0.595888ms)
+✔ merge is element-wise and zero-pads short arrays (0.370539ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 96.941568
+✔ Prometheus endpoint collects real database-backed metrics with bounded labels (498.844523ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 771.437572
+✔ metrics endpoint requires its bearer token and emits the registry (47.662168ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 308.192394
+✔ two API processes share authentication, tenant authorization and persisted state (4001.183784ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 13998.25481
+✔ native object storage streams, verifies, and cleans interrupted writes (62.338616ms)
+✔ native storage rejects invalid body metadata and fences concurrent same-generation writes (16.736611ms)
+✔ native storage enforces capacity and object limits without publishing overflow (5.613197ms)
+✔ native storage keeps delete tombstones across duplicate and stale replication (11.354582ms)
+✔ tombstone collection requires the expected generation and overwrites forged deletedAt (8.445975ms)
+✔ corrupt current metadata is reported, skipped by listings, and healed by a newer write (8.673483ms)
+✔ overwrite removes superseded generation bodies (6.659345ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 248.175341
+✔ replication errors retain bounded internal codes without exposing arbitrary messages (1.073931ms)
+✔ independent storage-node processes replicate and persist object bytes (7408.838158ms)
+✔ tombstone garbage collection respects acknowledgements, grace, corruption and crash recovery (6299.052908ms)
+✔ configuration rollout crash recovery converges deterministically after coordinator SIGKILL (4406.530421ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 18337.00122
+{"timestamp":"2026-12-14T09:04:57.625Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:04:57.628Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:04:57.628Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:04:57.629Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:04:57.630Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:05:03.381Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:05:03.382Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"timestamp":"2026-12-14T09:05:10.007Z","level":"error","message":"PostgreSQL connection pool reported an idle client error","errorType":"error","errorCode":"57P01"}
+{"kind":"M29_ACTIVE_TRANSFER_DATABASE_OUTAGE","objectBytes":8388608,"partialBytesBeforeOutage":63931,"destinationHiddenDuringOutage":true,"interruptedTemporaryFilesCleaned":true,"transferLeaseRecovered":true,"staleWorkerRejected":true,"finalSha256Verified":true,"attemptCount":2}
+✔ PostgreSQL coordinates native replication claims, fencing, retries, and process recovery (28295.329887ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 40721.729875
+{"timestamp":"2026-12-14T09:05:34.882Z","level":"info","message":"Proxy request completed","requestId":"9833b4a4-8070-4fd4-b83f-a804f76ea737","method":"GET","statusCode":200,"durationMs":23,"errorCategory":"none","hostname":"app.example.test","originDurationMs":11}
+✔ shield disabled: direct origin serves cache fill without shield traversal (57.820028ms)
+{"timestamp":"2026-12-14T09:05:34.893Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"df052a60-3e32-40d1-aa56-6a1e73ad84f5","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:34.901Z","level":"info","message":"Proxy request completed","requestId":"df052a60-3e32-40d1-aa56-6a1e73ad84f5","method":"GET","statusCode":200,"durationMs":9,"errorCategory":"none","hostname":"app.example.test","originDurationMs":6}
+{"timestamp":"2026-12-14T09:05:34.905Z","level":"info","message":"Proxy request completed","requestId":"6f73c9e6-182d-4c02-a9fd-8039438bddf4","method":"GET","statusCode":200,"durationMs":2,"errorCategory":"none","hostname":"app.example.test"}
+✔ shield enabled: cache miss traverses shield, preserves Host, second request is a cache HIT (21.536246ms)
+{"timestamp":"2026-12-14T09:05:34.913Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"e802f446-03d1-4e50-ae15-5e32ea469028","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:34.921Z","level":"info","message":"Proxy request completed","requestId":"e802f446-03d1-4e50-ae15-5e32ea469028","method":"GET","statusCode":200,"durationMs":9,"errorCategory":"none","hostname":"app.example.test","originDurationMs":4}
+{"timestamp":"2026-12-14T09:05:34.923Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"7767a7b9-0fda-47cd-afc7-071f241221fa","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:34.928Z","level":"info","message":"Proxy request completed","requestId":"7767a7b9-0fda-47cd-afc7-071f241221fa","method":"GET","statusCode":200,"durationMs":5,"errorCategory":"none","hostname":"app.example.test","originDurationMs":4}
+✔ multiple proxy nodes both traverse the same shield on cache miss (21.780547ms)
+{"timestamp":"2026-12-14T09:05:34.933Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"3117d2d8-ccc5-470b-b512-2a12a8d2a04f","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:34.934Z","level":"error","message":"Proxy origin request failed","requestId":"3117d2d8-ccc5-470b-b512-2a12a8d2a04f","originId":"legacy","failureClass":"shield_connection_failed"}
+{"timestamp":"2026-12-14T09:05:34.935Z","level":"info","message":"Proxy request completed","requestId":"3117d2d8-ccc5-470b-b512-2a12a8d2a04f","method":"GET","statusCode":502,"durationMs":3,"errorCategory":"shield_connection_failed","hostname":"app.example.test"}
+✔ shield unavailable: fail closed with 502 and origin is never contacted (7.594154ms)
+{"timestamp":"2026-12-14T09:05:34.942Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"6ad7295b-ff44-4151-b458-1b0b26f61d97","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:34.945Z","level":"error","message":"Proxy origin request failed","requestId":"6ad7295b-ff44-4151-b458-1b0b26f61d97","originId":"legacy","failureClass":"shield_rejected"}
+{"timestamp":"2026-12-14T09:05:34.945Z","level":"info","message":"Proxy request completed","requestId":"6ad7295b-ff44-4151-b458-1b0b26f61d97","method":"GET","statusCode":502,"durationMs":4,"errorCategory":"shield_rejected","hostname":"app.example.test"}
+✔ origin unavailable behind shield: bounded 502 shield_unavailable (9.022677ms)
+{"timestamp":"2026-12-14T09:05:34.950Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"2262fba4-0f34-457b-b901-b8bf8182d16c","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.351Z","level":"error","message":"Proxy origin request failed","requestId":"2262fba4-0f34-457b-b901-b8bf8182d16c","originId":"legacy","failureClass":"shield_timeout"}
+{"timestamp":"2026-12-14T09:05:35.351Z","level":"info","message":"Proxy request completed","requestId":"2262fba4-0f34-457b-b901-b8bf8182d16c","method":"GET","statusCode":504,"durationMs":401,"errorCategory":"shield_timeout","hostname":"app.example.test"}
+✔ origin timeout behind shield: bounded failure, no hang (407.707132ms)
+{"timestamp":"2026-12-14T09:05:35.366Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"7e32b020-6c9a-4adf-b83f-5493782bff06","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.370Z","level":"error","message":"Proxy origin request failed","requestId":"7e32b020-6c9a-4adf-b83f-5493782bff06","originId":"22222222-2222-4222-8222-222222222222","failureClass":"shield_rejected"}
+{"timestamp":"2026-12-14T09:05:35.376Z","level":"info","message":"Proxy request completed","requestId":"7e32b020-6c9a-4adf-b83f-5493782bff06","method":"GET","statusCode":200,"durationMs":10,"errorCategory":"none","hostname":"app.example.test","originDurationMs":4}
+✔ failover retry: first origin unreachable, second origin serves through shield (22.98955ms)
+✔ invalid shield configuration: tenant-mismatched shield policy is rejected at parse (2.28322ms)
+{"timestamp":"2026-12-14T09:05:35.383Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"d5f71a96-9538-4712-bf8e-549fd3348dda","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.385Z","level":"error","message":"Proxy origin request failed","requestId":"d5f71a96-9538-4712-bf8e-549fd3348dda","originId":"legacy","failureClass":"shield_authentication_failed"}
+{"timestamp":"2026-12-14T09:05:35.385Z","level":"info","message":"Proxy request completed","requestId":"d5f71a96-9538-4712-bf8e-549fd3348dda","method":"GET","statusCode":502,"durationMs":2,"errorCategory":"shield_authentication_failed","hostname":"app.example.test"}
+✔ unauthorized shield endpoint: wrong signing key and unsigned requests are rejected (8.191898ms)
+✔ tenant isolation: correctly signed request for a foreign organization is forbidden at the shield (8.844013ms)
+✔ replay protection: a captured shield signature cannot be reused (7.75551ms)
+✔ forwarding-loop prevention: shield refuses to forward to itself (5.593121ms)
+{"timestamp":"2026-12-14T09:05:35.419Z","level":"info","message":"Proxy request completed","requestId":"ed81eab0-c528-4513-87be-5438a58ae81f","method":"GET","statusCode":200,"durationMs":3,"errorCategory":"none","hostname":"app.example.test","originDurationMs":1}
+✔ client-supplied shield headers are stripped before reaching the origin (10.148311ms)
+{"timestamp":"2026-12-14T09:05:35.425Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"e9c1ba0c-47d2-419a-84a7-ba3213e2732e","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.426Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"8a7d771f-e579-4f03-ab8e-a7462233d16e","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.427Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"44aa4560-f5df-48ed-ad92-2da27f77fa29","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.685Z","level":"info","message":"Proxy request completed","requestId":"e9c1ba0c-47d2-419a-84a7-ba3213e2732e","method":"GET","statusCode":200,"durationMs":261,"errorCategory":"none","hostname":"app.example.test","originDurationMs":255}
+{"timestamp":"2026-12-14T09:05:35.686Z","level":"info","message":"Proxy request completed","requestId":"44aa4560-f5df-48ed-ad92-2da27f77fa29","method":"GET","statusCode":200,"durationMs":259,"errorCategory":"none","hostname":"app.example.test","originDurationMs":254}
+{"timestamp":"2026-12-14T09:05:35.687Z","level":"info","message":"Proxy request completed","requestId":"8a7d771f-e579-4f03-ab8e-a7462233d16e","method":"GET","statusCode":200,"durationMs":262,"errorCategory":"none","hostname":"app.example.test","originDurationMs":255}
+✔ deduplication: concurrent identical fills coalesce to one origin fetch at the shield (267.812427ms)
+{"timestamp":"2026-12-14T09:05:35.693Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"65d6a50f-fa01-40cc-8349-e28ca5da0e5d","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.695Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"8e71bc94-4452-464f-8876-b8bc3936f0a0","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.853Z","level":"info","message":"Proxy request completed","requestId":"65d6a50f-fa01-40cc-8349-e28ca5da0e5d","method":"GET","statusCode":200,"durationMs":160,"errorCategory":"none","hostname":"app.example.test","originDurationMs":157}
+{"timestamp":"2026-12-14T09:05:35.854Z","level":"info","message":"Proxy request completed","requestId":"8e71bc94-4452-464f-8876-b8bc3936f0a0","method":"GET","statusCode":200,"durationMs":159,"errorCategory":"none","hostname":"app.example.test","originDurationMs":155}
+✔ deduplication disabled: concurrent fills each traverse shield to origin (169.234924ms)
+{"timestamp":"2026-12-14T09:05:35.924Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"fe504146-911a-4615-9368-96bda947c72d","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:35.939Z","level":"info","message":"Proxy request completed","requestId":"fe504146-911a-4615-9368-96bda947c72d","method":"GET","statusCode":200,"durationMs":15,"errorCategory":"none","hostname":"app.example.test","originDurationMs":12}
+✔ TLS: shield HTTPS endpoint with verified certificate serves fills (81.990885ms)
+{"timestamp":"2026-12-14T09:05:35.999Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"9a4d7fd3-b90f-4664-bdf1-1e5c429e7ada","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.004Z","level":"error","message":"Proxy origin request failed","requestId":"9a4d7fd3-b90f-4664-bdf1-1e5c429e7ada","originId":"legacy","failureClass":"shield_connection_failed"}
+{"timestamp":"2026-12-14T09:05:36.005Z","level":"info","message":"Proxy request completed","requestId":"9a4d7fd3-b90f-4664-bdf1-1e5c429e7ada","method":"GET","statusCode":502,"durationMs":7,"errorCategory":"shield_connection_failed","hostname":"app.example.test"}
+✔ TLS validation failure: edge rejects shield certificate for wrong name (67.658827ms)
+{"timestamp":"2026-12-14T09:05:36.012Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"35cc171d-8545-4084-a94d-3ab3681a5cc5","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.014Z","level":"error","message":"Proxy origin request failed","requestId":"35cc171d-8545-4084-a94d-3ab3681a5cc5","originId":"legacy","failureClass":"shield_authentication_failed"}
+{"timestamp":"2026-12-14T09:05:36.014Z","level":"info","message":"Proxy request completed","requestId":"35cc171d-8545-4084-a94d-3ab3681a5cc5","method":"GET","statusCode":502,"durationMs":2,"errorCategory":"shield_authentication_failed","hostname":"app.example.test"}
+✔ sender organization binding: a credential may only act for its own organization (6.877424ms)
+{"timestamp":"2026-12-14T09:05:36.018Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"a8d5134c-4de2-4fbe-a8aa-7a66a88188bc","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.020Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"f1ba9add-67fd-407d-959c-0b52332871e3","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.021Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"9e0f9a9a-b9a3-4fd6-b054-4617e43f9440","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.209Z","level":"info","message":"Proxy request completed","requestId":"a8d5134c-4de2-4fbe-a8aa-7a66a88188bc","method":"GET","statusCode":200,"durationMs":191,"errorCategory":"none","hostname":"app.example.test","originDurationMs":129}
+{"timestamp":"2026-12-14T09:05:36.210Z","level":"info","message":"Proxy request completed","requestId":"f1ba9add-67fd-407d-959c-0b52332871e3","method":"GET","statusCode":200,"durationMs":190,"errorCategory":"none","hostname":"app.example.test","originDurationMs":187}
+{"timestamp":"2026-12-14T09:05:36.211Z","level":"info","message":"Proxy request completed","requestId":"9e0f9a9a-b9a3-4fd6-b054-4617e43f9440","method":"GET","statusCode":200,"durationMs":190,"errorCategory":"none","hostname":"app.example.test","originDurationMs":186}
+✔ deduplication replays multi-chunk bodies in full to coalesced followers (197.00216ms)
+{"timestamp":"2026-12-14T09:05:36.215Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"79a1a440-d41e-40df-b93f-bdda4c539b60","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.216Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"d2a494f1-c861-4579-8ed1-39b8dff0ed24","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.423Z","level":"info","message":"Proxy request completed","requestId":"79a1a440-d41e-40df-b93f-bdda4c539b60","method":"HEAD","statusCode":200,"durationMs":208,"errorCategory":"none","hostname":"app.example.test","originDurationMs":208}
+{"timestamp":"2026-12-14T09:05:36.425Z","level":"info","message":"Proxy request completed","requestId":"d2a494f1-c861-4579-8ed1-39b8dff0ed24","method":"GET","statusCode":200,"durationMs":210,"errorCategory":"none","hostname":"app.example.test","originDurationMs":207}
+✔ deduplication does not coalesce HEAD with GET (214.302833ms)
+{"timestamp":"2026-12-14T09:05:36.429Z","level":"info","message":"Proxy cache fill routed through origin shield","requestId":"7ea4926f-a5d9-40e8-8d56-ac1586612d20","organizationId":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","applicationId":"bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb","hostname":"app.example.test","shieldNodeId":"eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee","shieldRegionId":"cccccccc-cccc-4ccc-8ccc-cccccccccccc"}
+{"timestamp":"2026-12-14T09:05:36.432Z","level":"info","message":"Proxy request completed","requestId":"7ea4926f-a5d9-40e8-8d56-ac1586612d20","method":"GET","statusCode":200,"durationMs":3,"errorCategory":"none","hostname":"app.example.test","originDurationMs":2}
+✔ origin base path is applied exactly once through the shield (6.793134ms)
+✔ plaintext http shield endpoints are rejected outside loopback test mode (124.997282ms)
+ℹ tests 22
+ℹ suites 0
+ℹ pass 22
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3831.591187
+✔ analytics writer batches minute aggregates without retaining request details (4.368236ms)
+✔ analytics writer bounds unique pending buckets and reports dropped events (0.555946ms)
+✔ analytics writer requeues failed batches and flushes them on retry (0.53519ms)
+✔ analytics writer rejects invalid records and bounds retention cleanup (1.657811ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 122.618979
+✔ cache request targets normalize dot segments and query parameter order (10.485554ms)
+✔ cache entries persist on disk and remain isolated by tenant and application (24.023992ms)
+✔ cache keys preserve query strings and vary request headers (6.917912ms)
+✔ URL, prefix, hostname, zone, and application purges remove only matching entries (10.786778ms)
+✔ a purge prevents an already-started miss from repopulating stale content (1.707621ms)
+✔ expiration and lowered maximum TTL prevent stale hits and cleanup disk entries (86.197923ms)
+✔ bounded expiration cleanup advances its cursor past fresh entries (6.621083ms)
+✔ bounded capacity evicts the least recently used entry (40.090075ms)
+✔ cache initialization rejects a symbolic-link root without following it (2.716551ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 321.106827
+✔ proxy config validates explicit routes and applies loopback listener defaults (8.924437ms)
+✔ WAF runtime snapshots reject CHALLENGE actions instead of enforcing them as another action (6.266967ms)
+✔ proxy rate-limit snapshots reject cross-tenant and mismatched application policy records (3.093714ms)
+✔ bot runtime snapshots restrict RATE_LIMIT to a compatible M11 source-IP policy (2.806317ms)
+✔ firewall runtime snapshots normalize networks and reject mismatched or duplicate policy scope (3.324516ms)
+✔ proxy DDoS snapshots validate tenant scope and bounded endpoint settings (2.593856ms)
+✔ proxy route and origin hostnames are normalized and exact duplicates rejected (3.839345ms)
+✔ proxy config rejects invalid ports, protocols, timeouts, paths and empty routes (3.678674ms)
+✔ disabled routes remain explicit and metadata hostnames are always rejected (0.803893ms)
+✔ unsafe origin address classes are rejected by default (9.345024ms)
+✔ local origins and non-loopback binds require explicit local-development settings (1.130604ms)
+✔ origin resolution rejects rebinding, mixed unsafe answers and invalid families (1.213998ms)
+✔ configuration loading fails closed when path is missing or production mode mismatches (11.446148ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 203.093014
+✔ origin monitoring retries use bounded exponential backoff (0.778909ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 167.002799
+✔ health state transitions require threshold evidence and recovery success (1.89751ms)
+✔ a first failed check from UNKNOWN is degraded, not falsely healthy or immediately unhealthy (0.215293ms)
+✔ origin check rejects private, loopback, link-local, metadata and mixed DNS answers (19.152459ms)
+✔ origin check rejects unsafe ports and malformed paths before connecting (0.515839ms)
+✔ DNS resolution has a bounded health-check deadline (251.427807ms)
+✔ origin check pins a controlled local fixture and accepts configured status codes (18.751539ms)
+✔ redirects are not followed and slow or oversized responses fail boundedly (267.027142ms)
+✔ HTTPS health checks retain certificate verification (67.755062ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 976.259756
+✔ round robin rotates deterministically across eligible origins (14.147983ms)
+✔ weighted round robin distributes traffic according to configured weights (0.947078ms)
+✔ priority policy orders preferred origins first and lower priorities for failover (0.448852ms)
+✔ health-aware routing excludes disabled, unhealthy, unknown and stale origins by default (0.510667ms)
+✔ degraded and unknown eligibility is explicit and never overrides disabled monitoring (0.754828ms)
+✔ stale health policy can explicitly allow stale healthy evidence (0.830752ms)
+✔ disabled and removed origins stay ineligible with health-aware routing off (1.591467ms)
+✔ per-request exclusion removes a failed origin without changing monitoring state (1.00733ms)
+ℹ tests 8
+ℹ suites 0
+ℹ pass 8
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 181.344732
+✔ runtime file synchronization acknowledges verified snapshots and preserves live routes on failure (2077.339109ms)
+✔ runtime purges actual cached entries before acknowledging the request (2026.628109ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 4368.281693
+✔ proxy rate limiting blocks before origin forwarding and emits standard headers (59.397081ms)
+✔ proxy rate limits are evaluated before cached responses are served (22.944205ms)
+✔ proxy rate-limit storage failure fails closed with 503 and never reaches origin (6.535756ms)
+✔ proxy rate-limit LOG action records an event and allows the request (4.901304ms)
+✔ proxy evaluates multiple rate-limit policies in priority order and blocks on first exceeded BLOCK (7.46565ms)
+✔ DDoS mitigation runs before cache lookup and origin forwarding (15.733887ms)
+✔ DDoS origin concurrency limit rejects excess in-flight work (7.601574ms)
+✔ slow DDoS requests are measured, and LOG does not block a completed request (2059.570377ms)
+✔ DDoS storage failure fails closed with 503 and never reaches origin or cache (4.940853ms)
+✔ DDoS THROTTLE returns 429 with Retry-After and does not reach origin (2.69407ms)
+✔ WAF blocks malicious requests before origin forwarding and persists decisions (7.690534ms)
+✔ WAF LOG action evaluates without blocking and records the would-be decision (4.745323ms)
+✔ WAF ALLOW rule short-circuits a later BLOCK rule and records no event (3.991044ms)
+✔ WAF events redact secret-bearing path segments and never include query strings (2.483424ms)
+✔ advanced firewall blocks before cache and origin and records privacy-safe events (13.653119ms)
+✔ firewall ignores spoofed forwarded identities and ALLOW does not bypass WAF (6.55338ms)
+✔ WAF remains ahead of firewall and blocks before firewall evaluation (3.083528ms)
+✔ firewall LOG records an event and allows the request through (11.055232ms)
+✔ firewall ignores expired and not-yet-active scheduled rules at runtime (4.325695ms)
+✔ firewall default BLOCK rejects unmatched sources (2.48284ms)
+✔ firewall ignores spoofed Forwarded and X-Real-IP headers (6.747752ms)
+✔ API schema enforcement validates parameters and bounded JSON before forwarding (12.670106ms)
+✔ API MONITOR mode records violations without blocking valid or invalid requests (4.476532ms)
+✔ API enforcement bounds chunked bodies when an operation has no body schema (4.153146ms)
+✔ API invalid-request thresholds count persisted violations within the configured window (3.911835ms)
+✔ API authentication failures trigger a tenant-scoped configured threshold (7.143042ms)
+✔ proxy forwards each supported method and streams request bodies (15.630021ms)
+✔ proxy streams origin response chunks before the origin finishes (253.912861ms)
+✔ proxy matches normalized hostname with a port and rejects unknown hosts (7.919091ms)
+✔ malformed and duplicate Host headers receive 400 without reaching an origin (7.421836ms)
+✔ proxy pins a validated DNS answer and applies configured origin base paths (4.66922ms)
+✔ disabled routes return safe errors without contacting the origin (2.106357ms)
+✔ client Host and forwarding headers cannot select or override the origin (7.858887ms)
+✔ hop-by-hop and Connection-nominated headers are removed in both directions (2.973766ms)
+✔ proxy returns upstream status, headers and redirects without following them (3.054881ms)
+✔ HTTPS TLS handshake failures return a safe upstream error (8.071982ms)
+✔ HTTPS verifies a test CA, certificate hostname and upstream request (321.032836ms)
+✔ upstream response disconnects terminate the client stream (24.814578ms)
+✔ proxy enforces body limits, times out origins, and handles connection failures (123.383461ms)
+✔ proxy bounds a stalled TCP connection and classifies its timeout (5009.828866ms)
+✔ real TCP connect timeout drops SYNs only inside an isolated network namespace (5269.195097ms)
+ℹ {"networkNamespace":"isolated user/network namespace","droppedSynPackets":1,"pendingSynSentSockets":1,"timeoutElapsedMs":5024.087753,"connectTimeoutMs":5000,"requestTimeoutMs":6000,"clientStatus":504,"errorCode":"upstream_connect_timeout","upstreamSocketCleaned":true,"healthyRouteStatus":200,"nftTableRemoved":true,"vethPairRemoved":true}
+✔ proxy bounds DNS resolution time and concurrent requests (263.447032ms)
+✔ client disconnect cancels upstream work and proxy shutdown drains requests (122.272862ms)
+✔ standalone runtime binds configured loopback address and closes cleanly (9.275492ms)
+✔ TLS reload validates in memory and preserves the active SNI context on replacement failure (322.007807ms)
+✔ TLS unknown SNI is rejected without serving a certificate (126.521563ms)
+✔ runtime reload swaps complete route snapshots without changing in-flight requests (87.127623ms)
+✔ runtime weighted round robin distributes requests using configured weights (20.379509ms)
+✔ failover retries a refused GET but never replays a transmitted POST (7.154508ms)
+✔ bodyless GET may fail over after TLS verification fails before secure-connect (102.48128ms)
+✔ disabled failover does not retry or temporarily exclude the selected origin (4.599091ms)
+✔ failover stops at the configured maximum attempt count (3.222065ms)
+✔ failover respects its total DNS and request time budget (254.763463ms)
+✔ runtime health state excludes unhealthy origins and fails closed when all are unhealthy (12.958903ms)
+✔ request failures temporarily exclude an origin and allow recovery re-entry (1060.188752ms)
+✔ proxy request logs contain safe metadata but never credential values (18.045219ms)
+✔ runtime reload updates listener request timeout for active slow-request policy (5.135985ms)
+✔ proxy serves cached GET and HEAD responses, expires them, and keeps query keys distinct (1143.178183ms)
+✔ proxy varies cache entries safely and bypasses unsupported Vary directives (20.274297ms)
+✔ cache capture preserves origin streaming and commits before ending the response (112.407064ms)
+✔ proxy bypasses disabled, authenticated, unsafe, rule-matched and private responses (62.046455ms)
+✔ cache object-limit rejection serves the origin response without storing it (6.43489ms)
+✔ proxy emits privacy-safe analytics for a real request and response (5.971814ms)
+✔ proxy analytics records actual cache MISS, HIT, EXPIRED, and BYPASS results (1112.721029ms)
+✔ bot blocking runs before cache lookup and prevents origin forwarding (8.443611ms)
+✔ bot storage failure fails closed with 503 and never reaches origin (3.016893ms)
+✔ bot RATE_LIMIT actions reuse M11 source-IP enforcement before origin forwarding (4.178936ms)
+✔ proxy revalidates expired cache entries with If-None-Match and returns REVALIDATED (1108.259912ms)
+✔ proxy applies browserTtlSeconds and queryStringMode IGNORE_ALL (6.135773ms)
+ℹ tests 69
+ℹ suites 0
+ℹ pass 69
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 19597.973841
+✔ runtime manifests verify every immutable application snapshot and aggregate routes (42.806127ms)
+✔ runtime manifests reject hostname collisions across applications (6.919915ms)
+✔ runtime manifests accept pre-M8.4 snapshots without dynamic routing state (1.293495ms)
+▶ runtime synchronization files are atomically persisted with private permissions
+  ✔ cache purge protocol validates requests, results, and bounded runtime metrics (8.732165ms)
+✔ runtime synchronization files are atomically persisted with private permissions (27.861286ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 238.733505
+✔ proxy synchronization retries use capped exponential backoff (1.32253ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 188.2772
+✔ rate-limit keys are stable, opaque and independent of scope order (3.342955ms)
+✔ a policy is not evaluated when any configured identity is unavailable (1.204796ms)
+✔ rate-limit evaluation delegates one derived identity to shared storage (0.400659ms)
+✔ source IP keys normalize IPv4-mapped and IPv6 textual forms (9.174859ms)
+✔ duplicate scopes do not change the derived key (0.380462ms)
+✔ malformed source IPs fall back without throwing and empty scopes skip evaluation (0.278123ms)
+✔ rate-limit event paths drop query strings and redact high-entropy path segments (0.391355ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 85.540544
+Verified disposable PostgreSQL 127.0.0.1:5432/novaedge_local1_test; version=19.0 (Ubuntu 19.0-2.pgdg26.04+1); system_identifier=7709914972096323973
+✔ PostgreSQL algorithms are atomic across independent workers and preserve bounded tenant state (3852.216081ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3996.660047
+✔ verifies RFC 6238 SHA-1 TOTP values and rejects invalid inputs (2.263875ms)
+✔ creates valid authenticator provisioning data (1.145314ms)
+✔ creates high-entropy one-time recovery codes and normalized hashes (0.926661ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 83.202887
+✔ integration tests refuse non-local or non-dedicated databases (2.548096ms)
+▶ M2 API authentication, tenant authorization and API-key integration
+  ✔ API readiness fails closed when the attachment scanner is unavailable (100.846534ms)
+  ✔ allows browser preflight for DDoS policy updates (2.019771ms)
+  ✔ refuses destructive test cleanup when PostgreSQL identity mismatches (67.946463ms)
+  ✔ TLS key rotation safely resumes and verifies encrypted records (173.911496ms)
+{"timestamp":"2026-12-14T09:06:14.207Z","level":"info","message":"Proxy synchronization worker started","intervalMs":1000,"maxRetries":8}
+  ✔ M8.6 API server starts and closes with sync workers enabled (261.91516ms)
+  ✔ registration, validation and protected current-user response (128.25941ms)
+  ✔ login failures, refresh rotation, reuse detection and logout (187.619561ms)
+(node:416550) DeprecationWarning: Calling client.query() when the client is already executing a query is deprecated and will be removed in pg@9.0. Use async/await or an external async flow control mechanism instead.
+(Use `node --trace-deprecation ...` to show where the warning was created)
+  ▶ organization role checks, project isolation and API-key lifecycle
+    ✔ organization invitations, membership permissions and ownership transfer (613.696848ms)
+    ✔ rate-limit policy APIs enforce RBAC, tenant isolation, and real API limits (401.838239ms)
+    ✔ DDoS policy APIs enforce RBAC and tenant isolation (224.603635ms)
+    ✔ bot management policy APIs enforce RBAC, tenant scope and pending activation (234.239112ms)
+    ✔ advanced firewall policies enforce tenant RBAC, normalization, history and acknowledgement state (276.923906ms)
+    ✔ API security schemas and policies enforce organization isolation and Editor/Admin/Viewer roles (305.3428ms)
+{"level":50,"time":1797239178330,"pid":416550,"hostname":"lamga1","requestId":"req-7w","errorType":"Error","errorMessage":"Injected signed-snapshot construction failure"}
+{"level":50,"time":1797239178334,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":1,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239178589,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":1,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239178605,"pid":416550,"hostname":"lamga1","requestId":"req-80","errorType":"Error","errorMessage":"Unsupported state or unable to authenticate data"}
+{"level":50,"time":1797239178609,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":2,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239178643,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":3,"terminal":true,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239178730,"pid":416550,"hostname":"lamga1","requestId":"req-85","errorType":"Error","errorMessage":"Unsupported state or unable to authenticate data"}
+{"level":50,"time":1797239178732,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":1,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239187741,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":1,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239188850,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":1,"errorType":"Error","msg":"DNSSEC signing lease renewal failed"}
+{"level":50,"time":1797239188861,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":2,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239188992,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":3,"terminal":false,"msg":"DNSSEC signing attempt failed"}
+{"level":50,"time":1797239189093,"pid":416550,"hostname":"lamga1","signingJobId":"91695e80-631d-4195-9baa-0bed61c8db77","attempt":4,"errorType":"Error","msg":"DNSSEC signing failure could not be persisted; lease expiry is required for recovery"}
+    ✔ DNS zone, record, import/export, history and tenant controls (14663.469064ms)
+    ✔ M4 domain lifecycle, verification and tenant isolation (437.708039ms)
+  ✔ organization role checks, project isolation and API-key lifecycle (17690.586653ms)
+  ✔ M8.2.1 proxy application database foundation (92.571176ms)
+{"timestamp":"2026-12-14T09:06:32.672Z","level":"info","message":"Proxy synchronization worker started","intervalMs":50,"maxRetries":3}
+{"timestamp":"2026-12-14T09:06:32.672Z","level":"info","message":"Proxy synchronization worker started","intervalMs":50,"maxRetries":3}
+{"timestamp":"2026-12-14T09:06:33.317Z","level":"info","message":"Proxy synchronization worker started","intervalMs":50,"maxRetries":3}
+  ✔ M8.2.3 activation queues and reports runtime synchronization (1101.860603ms)
+  ✔ M8.2.4 proxy dashboard management APIs (600.683137ms)
+  ✔ M8.3 origin health API, worker lifecycle and tenant isolation (1261.812231ms)
+{"timestamp":"2026-12-14T09:06:35.500Z","level":"info","message":"Proxy request completed","requestId":"d62ed348-16e5-4075-aa2f-92ddcba0a4e3","method":"GET","statusCode":200,"durationMs":14,"errorCategory":"none","hostname":"analytics-1797239195376.example.test","originDurationMs":4}
+{"timestamp":"2026-12-14T09:06:35.506Z","level":"info","message":"Proxy request completed","requestId":"74f543bd-92ff-4848-aac5-dd25fae411f4","method":"GET","statusCode":200,"durationMs":3,"errorCategory":"none","hostname":"analytics-1797239195376.example.test"}
+{"timestamp":"2026-12-14T09:06:35.511Z","level":"info","message":"Proxy request completed","requestId":"6e8e5f75-1b80-4338-8ffd-a2b0ea63a4ab","method":"POST","statusCode":201,"durationMs":3,"errorCategory":"none","hostname":"analytics-1797239195376.example.test","originDurationMs":2}
+  ✔ M8.6 real proxy traffic persists and tenant analytics are bounded (592.340258ms)
+{"level":50,"time":1797239196415,"pid":416550,"hostname":"lamga1","certificateId":"105a4d81-c137-4df6-93fc-679b855afd0f","errorType":"Error","msg":"TLS certificate issuance failed"}
+{"level":50,"time":1797239196419,"pid":416550,"hostname":"lamga1","certificateId":"7b8e733a-97c3-4c64-a124-f76d9fc43b03","errorType":"Error","msg":"TLS certificate issuance failed"}
+  ✔ M9 TLS account and certificate authorization, lifecycle and confidentiality (721.26492ms)
+  ✔ authentication throttling, CORS/CSRF checks and OpenAPI (609.511566ms)
+{"level":50,"time":1797239197526,"pid":416550,"hostname":"lamga1","errorType":"PrismaClientKnownRequestError","batchSize":21,"msg":"API usage batch persistence failed"}
+{"level":50,"time":1797239197555,"pid":416550,"hostname":"lamga1","errorType":"PrismaClientKnownRequestError","batchSize":21,"msg":"API usage batch persistence failed"}
+{"level":50,"time":1797239197609,"pid":416550,"hostname":"lamga1","errorType":"PrismaClientKnownRequestError","batchSize":21,"msg":"API usage batch persistence failed"}
+{"level":50,"time":1797239197685,"pid":416550,"hostname":"lamga1","pendingKeys":21,"msg":"API usage records could not be flushed before shutdown"}
+✔ M2 API authentication, tenant authorization and API-key integration (24863.443077ms)
+ℹ DB-worker dual rollover snapshot: ting
+;; validating import.example.test/A: attempting positive response validation
+;; fetch: import.example.test/DNSKEY
+;; validating import.example.test/DNSKEY: starting
+;; validating import.example.test/DNSKEY: attempting positive response validation
+;; validating import.example.test/DNSKEY: verify rdataset (keyid=45095): success
+;; validating import.example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating import.example.test/A: in fetch_callback_dnskey
+;; validating import.example.test/A: keyset with trust secure
+;; validating import.example.test/A: resuming validate
+;; validating import.example.test/A: verify rdataset (keyid=52849): success
+;; validating import.example.test/A: marking as secure (noqname proof not needed)
+; fully validated
+import.example.test.	3600	IN	A	192.0.2.15
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090625 20261214090525 52849 import.example.test. f+dLH5Mt7aKGhAs09ch/ubhpDKqjzyNiId+eK5FelQpPZ74CVg+3RbFp YJM1uxBEGXMrnNueGlBTDVivWexoOA==
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090625 20261214090525 55483 import.example.test. FcuJ3+DJmfNEc5ukLUo7hBrxxuXOnBDtfibbDsLqKjXlY9jQdKu62sOx 5wLFV6eDqgDNY+S8ZXr6FzJUS9uZSg==
+ℹ Expired-lease rollover recovery snapshot: ting
+;; validating import.example.test/A: attempting positive response validation
+;; fetch: import.example.test/DNSKEY
+;; validating import.example.test/DNSKEY: starting
+;; validating import.example.test/DNSKEY: attempting positive response validation
+;; validating import.example.test/DNSKEY: verify rdataset (keyid=45095): success
+;; validating import.example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating import.example.test/A: in fetch_callback_dnskey
+;; validating import.example.test/A: keyset with trust secure
+;; validating import.example.test/A: resuming validate
+;; validating import.example.test/A: verify rdataset (keyid=52849): success
+;; validating import.example.test/A: marking as secure (noqname proof not needed)
+; fully validated
+import.example.test.	3600	IN	A	192.0.2.13
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090627 20261214090527 52849 import.example.test. fCbkjFeErjf8Q1HJZ0/7PiXo1LcFc2lIA9TQX5je628kKHWzg03t8lxl Vlpk/0z4l6/5QeO2U90QDNrdUPWFaw==
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090627 20261214090527 55483 import.example.test. pC+M8DiWK9s4OLXgfxk2cGbTLgbUTd86pxDCBjs6bA/M+q5a3h1ojIaR PuYAMgAdneG7Lsqn1MoSLMgJQzLOlg==
+ℹ Activation-failure prior snapshot: ting
+;; validating import.example.test/A: attempting positive response validation
+;; fetch: import.example.test/DNSKEY
+;; validating import.example.test/DNSKEY: starting
+;; validating import.example.test/DNSKEY: attempting positive response validation
+;; validating import.example.test/DNSKEY: verify rdataset (keyid=45095): success
+;; validating import.example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating import.example.test/A: in fetch_callback_dnskey
+;; validating import.example.test/A: keyset with trust secure
+;; validating import.example.test/A: resuming validate
+;; validating import.example.test/A: verify rdataset (keyid=52849): success
+;; validating import.example.test/A: marking as secure (noqname proof not needed)
+; fully validated
+import.example.test.	3600	IN	A	192.0.2.13
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090627 20261214090527 52849 import.example.test. fCbkjFeErjf8Q1HJZ0/7PiXo1LcFc2lIA9TQX5je628kKHWzg03t8lxl Vlpk/0z4l6/5QeO2U90QDNrdUPWFaw==
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090627 20261214090527 55483 import.example.test. pC+M8DiWK9s4OLXgfxk2cGbTLgbUTd86pxDCBjs6bA/M+q5a3h1ojIaR PuYAMgAdneG7Lsqn1MoSLMgJQzLOlg==
+ℹ DB-worker final rollover snapshot: ;; fetch: import.example.test/A
+;; validating import.example.test/A: starting
+;; validating import.example.test/A: attempting positive response validation
+;; fetch: import.example.test/DNSKEY
+;; validating import.example.test/DNSKEY: starting
+;; validating import.example.test/DNSKEY: attempting positive response validation
+;; validating import.example.test/DNSKEY: verify rdataset (keyid=45095): success
+;; validating import.example.test/DNSKEY: marking as secure (validate_dnskey (DS))
+;; validating import.example.test/A: in fetch_callback_dnskey
+;; validating import.example.test/A: keyset with trust secure
+;; validating import.example.test/A: resuming validate
+;; validating import.example.test/A: verify rdataset (keyid=52849): success
+;; validating import.example.test/A: marking as secure (noqname proof not needed)
+; fully validated
+import.example.test.	3600	IN	A	192.0.2.13
+import.example.test.	3600	IN	RRSIG	A 13 3 3600 20270113090631 20261214090531 52849 import.example.test. itELj8inUZK164RkwsEMdzGVXb1ZqsxaURca0Vuhr/FYoskZapKP7YzV DQvvFPh+c70uV6ZLCayO3+bJWd9dpA==
+ℹ tests 25
+ℹ suites 0
+ℹ pass 25
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 25835.20092
+✔ PostgreSQL shield nonce store claims atomically across store instances (processes) (574.049081ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 30774.244788
+▶ Phase 6 Step 5 storage health, integrity scanning and staff APIs
+  ✔ health collection measures availability and capacity accurately (100.040006ms)
+  ✔ integrity scan verifies real objects end-to-end (26.667244ms)
+  ✔ corruption is detected without destructive repair (70.114305ms)
+  ✔ missing native objects are detected (63.357801ms)
+  ✔ health snapshot derives missing/mismatch counts from latest scan (L5-05) (18.580709ms)
+  ✔ orphan native bodies without DB rows are detected (L5-02) (35.148148ms)
+  ✔ old scan findings are pruned by retention (L5-08) (25.031072ms)
+  ✔ metadata mismatches between DB and native store are detected (60.573352ms)
+  ✔ scans are resumable across batches and restarts (131.480471ms)
+  ✔ concurrent scans do not corrupt each other's findings (45.195134ms)
+  ✔ multipart and versioning health are measured (16.299882ms)
+  ✔ alerting integration fires on corruption and missing objects (37.760821ms)
+  ✔ staff APIs enforce RBAC and hide internals from customers (134.435867ms)
+  ✔ superseded generations are verified and tombstoned rows counted (L5-03) (228.77846ms)
+  ✔ health and scan state persist across a full application restart (184.376119ms)
+✔ Phase 6 Step 5 storage health, integrity scanning and staff APIs (2179.622682ms)
+ℹ tests 16
+ℹ suites 0
+ℹ pass 16
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3006.243287
+▶ Phase 6 Step 7 distributed storage reliability, failover & recovery
+  ✔ unit: placement prefers lowest measured utilization (1.417197ms)
+  ✔ node failure threshold, health history and recovery detection (1573.106767ms)
+  ✔ failover read serves verified replica when primary body is missing (131.051824ms)
+  ✔ per-node backoff policy overrides global defaults (L6-06) (733.538824ms)
+  ✔ dead-letter tasks resurrect automatically after the bounded delay (L6-05) (91.498401ms)
+  ✔ no verified replica -> STORAGE_UNAVAILABLE, never stale data (36.96252ms)
+  ✔ corrupt replica is ineligible and resync restores it (197.267395ms)
+  ✔ missing replica is detected and resynchronized (138.312436ms)
+  ✔ replica orphan sweep flags replica-only objects and spares healthy replicas (76.159112ms)
+  ✔ periodic verification sweep detects tampered replica and resyncs it (126.268519ms)
+  ✔ rebalance planner dry-run is side-effect free and apply enqueues moves (158.493553ms)
+  ✔ multipart parts replicate incrementally and tombstone on abort (279.980743ms)
+  ✔ duplicate recovery enqueue is idempotent; cancellation is safe (60.20797ms)
+  ✔ concurrent PUTs and PUT/DELETE races keep authoritative version (305.072718ms)
+  ✔ out-of-order replication cannot resurrect stale generation (97.808111ms)
+  ✔ node restart during recovery resumes and verifies (645.058891ms)
+  ✔ both nodes unavailable: reads fail honestly, no fabricated data (612.985239ms)
+  ✔ node capacity refresh reads real /v1/metrics (17.907003ms)
+  ✔ recovery signals and staff APIs enforce RBAC (59.497485ms)
+  ✔ reliability state persists across application restart (202.266782ms)
+✔ Phase 6 Step 7 distributed storage reliability, failover & recovery (6688.851587ms)
+ℹ tests 21
+ℹ suites 0
+ℹ pass 21
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 15840.601131
+▶ Phase 6 Step 6 distributed replication foundation
+  ✔ unit: deterministic request ids and bounded backoff (1.593189ms)
+  ✔ multi-node replication verifies SHA-256 end-to-end (899.85659ms)
+  ✔ duplicate execution is idempotent (9.34016ms)
+  ✔ node health probe distinguishes healthy and down nodes (41.280585ms)
+  ✔ replication survives target restart (interrupted recovery) (659.795564ms)
+  ✔ corrupt replica is detected by verification (65.837159ms)
+  ✔ version synchronization replicates newer generations (126.76432ms)
+  ✔ delete tombstones replicate (134.957737ms)
+  ✔ unauthenticated and cross-tenant access is rejected (6.337124ms)
+  ✔ alerting signals reflect replication state (57.347954ms)
+  ✔ staff replication APIs enforce RBAC (48.474964ms)
+  ✔ replication state persists across application restart (217.279679ms)
+✔ Phase 6 Step 6 distributed replication foundation (3277.114408ms)
+ℹ tests 13
+ℹ suites 0
+ℹ pass 13
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 12153.743123
+✔ scanner client rejects invalid file sizes and scanner settings (6.910809ms)
+✔ scanner connection failures remain explicit and fail closed (8.180962ms)
+✔ scanner timeouts remain explicit and fail closed (105.636305ms)
+✔ scanner readiness requires the ClamAV PING protocol response (3.594937ms)
+✔ scanner connection interruption remains retryable and never returns clean (2.377105ms)
+✔ scanner protocol errors remain inaccessible and are not retried as connections (1.79298ms)
+ℹ tests 6
+ℹ suites 0
+ℹ pass 6
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 193.49165
+✔ business-calendar deadlines skip evenings, weekends, and configured holidays (33.942545ms)
+✔ out-of-hours starts roll to the next working opening (0.660602ms)
+✔ business deadlines respect daylight-saving transitions (0.859016ms)
+✔ paused business time excludes nights and non-working days (1.15394ms)
+✔ business calendar rejects invalid zones and reversed hours (1.111774ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 170.15978
+✔ M19 support tickets enforce tenant/staff access and persist conversations, attachments and SLA work (2992.308178ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 3865.505505
+✔ support SLA deadlines use priority defaults and an explicit policy override (3.486716ms)
+✔ support attachment validation enforces declared type, signatures and bounded size (0.431537ms)
+✔ support attachment filenames cannot escape paths or inject headers (0.433529ms)
+ℹ tests 3
+ℹ suites 0
+ℹ pass 3
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 239.256609
+✔ TLS secrets use authenticated encryption and reject tampering (4.121768ms)
+✔ versioned certificate keyring safely encrypts, decrypts, and validates key versions (1.651584ms)
+✔ ACME TLS startup fails closed for missing or invalid encryption keys (11.731967ms)
+✔ certificate hostname matching supports exact names and one-label wildcards (0.631073ms)
+✔ certificate hostname matching rejects apex, multi-label, and trailing-dot edge cases (0.269213ms)
+✔ M9 renewal retry delay is exponential bounded and restart-safe (0.17648ms)
+✔ TLS certificate master key rejects ordinary plaintext configuration (0.199238ms)
+✔ ACME accounts can only target supported HTTPS provider directories (0.323902ms)
+✔ ACME transport requires pinned HTTPS staging host, system TLS trust, and no redirects (0.603214ms)
+✔ ACME DNS pinning rejects loopback, private, link-local, and mixed unsafe addresses (2.244446ms)
+✔ DNS-01 record names use the longest matching zone and reject unrelated zones (0.234991ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 398.065474
+✔ WAF detects SQL injection without false-positive ordinary text (2.497565ms)
+✔ WAF detects XSS, traversal, command injection and file inclusion (0.449252ms)
+✔ WAF rejects malformed targets and protocol anomalies (0.217274ms)
+✔ WAF supports BLOCK, LOG and ALLOW deterministic priority (0.282222ms)
+✔ WAF LOG action is dry-run evaluation: it reports the would-be decision without blocking semantics (0.23481ms)
+✔ WAF priority decides between multiple matching rules deterministically (0.219993ms)
+✔ WAF disabled policy fails open only by explicit configuration (0.175088ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 82.366289
+✔ WAF custom rule lifecycle persists, propagates to snapshot, and respects tenant isolation (396.40257ms)
+✔ CHALLENGE custom rules fail snapshot generation explicitly instead of being silently dropped (181.817648ms)
+ℹ tests 2
+ℹ suites 0
+ℹ pass 2
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 906.171958
+✔ worker readiness follows heartbeat state and reports drain (53.902534ms)
+ℹ tests 1
+ℹ suites 0
+ℹ pass 1
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 178.003732
+✔ release manifest accepts pinned native artifacts and manual compatibility gates (2.687683ms)
+✔ release manifest rejects unpinned artifact paths (0.799076ms)
+✔ release manifest rejects automatic deploy and unsafe migration rollback claims (0.41264ms)
+✔ release manifest rejects undeclared fields that could carry secrets (0.282693ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 107.449505
+
+> @novaedge/web@0.1.0 test
+> tsx --test src/content/marketing.test.ts src/lib/proxy-dashboard.test.ts src/components/api-security-dashboard.test.ts
+
+✔ API Security dashboard write access matches organization role values (1.538825ms)
+✔ all required marketing, product, solution and developer routes are unique (2.548102ms)
+✔ each product has distinct content, capabilities, FAQ and availability caveat (0.902849ms)
+✔ each product page has related concepts in its own product area (0.477433ms)
+✔ solution pages identify a distinct audience and link to valid products (0.590918ms)
+✔ all site navigation destinations resolve to a registered public route (0.895582ms)
+✔ canonical metadata is enabled only for a valid HTTPS origin (1.448316ms)
+✔ proxy synchronization labels distinguish runtime states (2.430689ms)
+✔ proxy desired and runtime mismatch requires exact version and hash (0.482576ms)
+✔ proxy edit drafts detect unsaved application changes (0.634874ms)
+✔ proxy HTTPS edits cannot disable TLS verification (0.45805ms)
+ℹ tests 11
+ℹ suites 0
+ℹ pass 11
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 502.232582
+
+> novaedge@0.1.0 build
+> npm run build --workspace @novaedge/api && npm run build --workspace @novaedge/web
+
+
+> @novaedge/api@0.1.0 build
+> prisma generate && tsc -p tsconfig.build.json
+
+Loaded Prisma config from prisma.config.ts.
+
+Prisma schema loaded from prisma/schema.prisma.
+
+✔ Generated Prisma Client (7.10.1) to ./src/generated/prisma in 2.28s
+
+
+> @novaedge/web@0.1.0 build
+> next build
+
+▲ Next.js 16.4.6 (Turbopack)
+✓ Running next.config.ts took 125ms
+- Experiments (use with caution):
+  · cpus: 1
+
+  Creating an optimized production build ...
+✓ Compiled successfully in 2.9s
+  Running TypeScript ...
+  Finished TypeScript in 13.1s ...
+  Collecting page data using 1 worker ...
+  Generating static pages using 1 worker (0/100) ...
+  Generating static pages using 1 worker (25/100) 
+  Generating static pages using 1 worker (50/100) 
+  Generating static pages using 1 worker (75/100) 
+✓ Generating static pages using 1 worker (100/100) in 2.5s
+  Finalizing page optimization ...
+
+Route (app)
+┌ ○ /
+├ ○ /_not-found
+├ ○ /about
+├ ○ /blog
+├ ○ /changelog
+├ ○ /contact
+├ ○ /dashboard
+├ ○ /dashboard/alerts
+├ ○ /dashboard/analytics
+├ ○ /dashboard/api-keys
+├ ○ /dashboard/api-security
+├ ○ /dashboard/bot-management
+├ ○ /dashboard/ddos
+├ ○ /dashboard/dns
+├ ƒ /dashboard/dns/zones/[zoneId]
+├ ○ /dashboard/domains
+├ ƒ /dashboard/domains/[domainId]
+├ ○ /dashboard/email
+├ ○ /dashboard/firewall
+├ ○ /dashboard/host-metrics
+├ ○ /dashboard/infrastructure
+├ ○ /dashboard/internal-support
+├ ○ /dashboard/jobs
+├ ○ /dashboard/organization
+├ ○ /dashboard/platform-alerts
+├ ○ /dashboard/proxy
+├ ƒ /dashboard/proxy/[applicationId]
+├ ○ /dashboard/rate-limits
+├ ○ /dashboard/settings
+├ ○ /dashboard/storage
+├ ○ /dashboard/storage-health
+├ ○ /dashboard/storage-replication
+├ ○ /dashboard/support
+├ ○ /dashboard/tls
+├ ○ /dashboard/waf
+├ ○ /developers
+├   /developers/[section]
+│ ├ ● /developers/api
+│ ├ ● /developers/getting-started
+│ ├ ● /developers/tools
+│ └ ● [+2 more paths]
+├ ○ /docs
+├ ○ /icon.svg
+├ ○ /login
+├ ○ /network
+├ ○ /organization-invitation/accept
+├ ○ /password-reset
+├ ○ /pricing
+├ ○ /privacy
+├ ○ /products
+├   /products/[slug]
+│ ├ ● /products/dns
+│ ├ ● /products/cdn
+│ ├ ● /products/application-security
+│ └ ● [+29 more paths]
+├ ○ /resources
+├ ○ /robots.txt
+├ ○ /sales
+├ ○ /security
+├ ○ /signup
+├ ○ /sitemap.xml
+├ ○ /solutions
+├   /solutions/[slug]
+│ ├ ● /solutions/startups
+│ ├ ● /solutions/enterprise
+│ ├ ● /solutions/ecommerce
+│ └ ● [+4 more paths]
+├ ○ /status
+├ ○ /support/activate
+├ ○ /terms
+├ ○ /trust
+├ ○ /verify-email
+└ ○ /verify-email-change
+
+
+○  (Static)   prerendered as static content
+●  (SSG)      prerendered as static HTML (uses generateStaticParams)
+ƒ  (Dynamic)  server-rendered on demand
+
+EXIT:0
