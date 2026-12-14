@@ -94,13 +94,15 @@ async function waitForReady(
     }
     try {
       const response = await fetch(url, { signal: AbortSignal.timeout(1_000) });
-      if (response.ok) {
-        const body = await response.json() as { instanceId?: string };
-        if (body.instanceId === instanceId) return;
-      }
+      // The readiness handler also requires the attachment scanner,
+      // which CI runners do not provide; a 503 carrying our instanceId
+      // still proves this process is up and serving.
+      const body = await response.json() as { instanceId?: string };
+      if (body.instanceId === instanceId) return;
     } catch {
-      await delay(100);
+      // Connection refused while the process boots; retry below.
     }
+    await delay(100);
   }
   throw new Error(
     `API instance ${instanceId} did not become ready: ${errorOutput.get(child) ?? ""}`,
