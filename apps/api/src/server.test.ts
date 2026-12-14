@@ -7819,7 +7819,17 @@ test("M2 API authentication, tenant authorization and API-key integration", asyn
     const live = await app.inject({ method: "GET", url: "/health/live" });
     assert.equal(live.statusCode, 200);
     const ready = await app.inject({ method: "GET", url: "/health/ready" });
-    assert.equal(ready.statusCode, 200);
+    // Readiness also requires the ClamAV attachment scanner, which CI
+    // runners do not provide; accept ready, or not_ready naming only
+    // the scanner dependency (database must be ready either way).
+    if (ready.statusCode === 200) {
+      assert.equal(ready.json<{ status: string }>().status, "ready");
+    } else {
+      assert.equal(ready.statusCode, 503);
+      const body = ready.json<{ status: string; dependency?: string }>();
+      assert.equal(body.status, "not_ready");
+      assert.equal(body.dependency, "attachment_scanner");
+    }
     const specification = await app.inject({
       method: "GET",
       url: "/api/v1/openapi.json",
