@@ -73,6 +73,7 @@ import {
   executeRecoveryTask,
   refreshNodeCapacity,
   runDueRecoveryTasks,
+  verifyAllReplicas,
 } from "./storage-reliability.js";
 import { SYSTEM_MAIL_ORGANIZATION_ID } from "./email-content.js";
 
@@ -956,6 +957,37 @@ export async function executeQueueJob(
       }
       return { nodesAudited: audits.length, audits };
     }
+    case "STORAGE_REPLICA_VERIFICATION": {
+      const payload = parseQueueJobPayload(job.jobType, job.payload);
+      if (!("limit" in payload)) {
+        throw new QueueExecutionError("invalid_job_payload", false);
+      }
+      const config = replicationConfigFor(server);
+      if (!config) {
+        throw new QueueExecutionError("replication_not_configured", false);
+      }
+      // Respect the global scan discipline: at most 2 heavy storage
+      // sweeps run concurrently; excess verification retries later.
+      const runningScans = await server.prisma.storageIntegrityScan.count({
+        where: { status: "RUNNING" },
+      });
+      if (runningScans >= 2) {
+        throw new QueueExecutionError("scan_concurrency_limit", true);
+      }
+      const result = await verifyAllReplicas(server.prisma, config, {
+        limit: payload.limit,
+        ...("cursor" in payload && payload.cursor ? { cursor: payload.cursor } : {}),
+      });
+      if (!result.complete && result.nextCursor) {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+          jobType: "STORAGE_REPLICA_VERIFICATION",
+          payload: { limit: payload.limit, cursor: result.nextCursor },
+          idempotencyKey: `storage-replica-verification:cursor:${result.nextCursor}`,
+        }).catch(() => undefined);
+      }
+      return { ...result };
+    }
   }
 }
 
@@ -1102,6 +1134,25 @@ async function scheduleDueHostMetricsCollection(
       } catch (error) {
         if (!(error instanceof QueueCapacityError)) throw error;
         server.log.warn("Storage rebalance audit was held because the queue is at capacity");
+      }
+    }
+    // Prompt 06: daily full replica verification sweep, one hour after
+    // the integrity scan so the two heavy sweeps never overlap.
+    if (
+      minuteBucket.getUTCHours() === (server.appConfig.storageIntegrityScanHourUtc + 1) % 24 &&
+      minuteBucket.getUTCMinutes() === 0
+    ) {
+      try {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: SYSTEM_MAIL_ORGANIZATION_ID,
+          jobType: "STORAGE_REPLICA_VERIFICATION",
+          payload: { limit: 100 },
+          idempotencyKey: `storage-replica-verification:${minuteBucket.toISOString()}`,
+          workerCredentials: credentials,
+        });
+      } catch (error) {
+        if (!(error instanceof QueueCapacityError)) throw error;
+        server.log.warn("Replica verification sweep was held because the queue is at capacity");
       }
     }
   }

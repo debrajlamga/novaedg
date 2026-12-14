@@ -70,6 +70,10 @@ const storageRecoveryPayload = z.object({
 const storageRebalancePayload = z.object({
   limit: z.number().int().min(1).max(100).default(20),
 }).strict();
+const storageReplicaVerificationPayload = z.object({
+  limit: z.number().int().min(1).max(500).default(100),
+  cursor: z.string().trim().max(128).optional(),
+}).strict();
 const nativeStorageReplicationPayload = z.object({
   version: z.literal(1),
   requestId: z.uuid(),
@@ -107,6 +111,7 @@ export const queueJobTypes = [
   "STORAGE_NODE_HEALTH",
   "STORAGE_RECOVERY",
   "STORAGE_REBALANCE",
+  "STORAGE_REPLICA_VERIFICATION",
 ] as const;
 export type QueueJobType = (typeof queueJobTypes)[number];
 export const backgroundQueueJobTypes: readonly Exclude<
@@ -131,6 +136,7 @@ export const backgroundQueueJobTypes: readonly Exclude<
   "STORAGE_NODE_HEALTH",
   "STORAGE_RECOVERY",
   "STORAGE_REBALANCE",
+  "STORAGE_REPLICA_VERIFICATION",
 ];
 export type QueueJobPayload =
   | z.infer<typeof domainMonitorPayload>
@@ -151,7 +157,8 @@ export type QueueJobPayload =
   | z.infer<typeof storageReplicationPayload>
   | z.infer<typeof storageNodeHealthPayload>
   | z.infer<typeof storageRecoveryPayload>
-  | z.infer<typeof storageRebalancePayload>;
+  | z.infer<typeof storageRebalancePayload>
+  | z.infer<typeof storageReplicaVerificationPayload>;
 
 export function parseQueueJobPayload(
   jobType: QueueJobType,
@@ -196,6 +203,8 @@ export function parseQueueJobPayload(
       return storageRecoveryPayload.parse(payload);
     case "STORAGE_REBALANCE":
       return storageRebalancePayload.parse(payload);
+    case "STORAGE_REPLICA_VERIFICATION":
+      return storageReplicaVerificationPayload.parse(payload);
   }
 }
 

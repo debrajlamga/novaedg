@@ -751,6 +751,113 @@ export async function auditNodeReplicas(
   return result;
 }
 
+export interface ReplicaVerificationSweepResult {
+  readonly checked: number;
+  readonly verified: number;
+  readonly missing: number;
+  readonly corrupt: number;
+  readonly stale: number;
+  readonly unreachable: number;
+  readonly resyncEnqueued: number;
+  readonly nextCursor: string | null;
+  readonly complete: boolean;
+}
+
+/**
+ * Periodic full replica verification sweep (prompt 06, L6-07):
+ * unlike the bounded audit (latest generation per object), this
+ * walks every VERIFIED PUT task in cursor batches and independently
+ * re-verifies each replica generation. Mismatches enqueue RESYNC
+ * recovery tasks through the existing verified path. Superseded
+ * generations are verified against their own task tuple; a replica
+ * holding a newer generation than the task is reported stale for
+ * that task, never overwritten.
+ */
+export async function verifyAllReplicas(
+  prisma: PrismaClient,
+  config: ReplicationNodeConfig,
+  options: { readonly limit?: number; readonly cursor?: string } = {},
+): Promise<ReplicaVerificationSweepResult> {
+  const limit = Math.min(Math.max(options.limit ?? 100, 1), 500);
+  const tasks = await prisma.storageReplicationTask.findMany({
+    where: {
+      status: "VERIFIED",
+      operation: "PUT",
+      ...(options.cursor ? { id: { gt: options.cursor } } : {}),
+    },
+    orderBy: { id: "asc" },
+    take: limit + 1,
+    select: {
+      id: true, targetNodeId: true,
+      organizationId: true, bucketId: true, objectId: true, nativeObjectId: true,
+      generation: true, fencingToken: true, bodySha256: true, bodyLength: true,
+    },
+  });
+  const complete = tasks.length <= limit;
+  const batch = complete ? tasks : tasks.slice(0, limit);
+  const nextCursor = complete ? null : batch[batch.length - 1]!.id;
+
+  const result = {
+    checked: 0, verified: 0, missing: 0, corrupt: 0, stale: 0,
+    unreachable: 0, resyncEnqueued: 0,
+    nextCursor, complete,
+  };
+
+  const nodes = new Map<string, { id: string; endpoint: string; credentialRef: string | null }>();
+  for (const task of batch) {
+    if (!nodes.has(task.targetNodeId)) {
+      const node = await prisma.storageNode.findUnique({
+        where: { id: task.targetNodeId },
+        select: { id: true, endpoint: true, credentialRef: true },
+      });
+      if (node) nodes.set(node.id, node);
+    }
+    const node = nodes.get(task.targetNodeId);
+    result.checked += 1;
+    if (!node) {
+      result.unreachable += 1;
+      continue;
+    }
+    const verification = await verifyReplicaAgainst(config, node, {
+      organizationId: task.organizationId,
+      bucketId: task.bucketId,
+      objectId: task.objectId,
+      nativeObjectId: task.nativeObjectId,
+      generation: task.generation,
+      fencingToken: task.fencingToken,
+      bodySha256: task.bodySha256,
+      bodyLength: task.bodyLength,
+    });
+    if (verification.eligible) {
+      result.verified += 1;
+      continue;
+    }
+    if (verification.reason === "replica_missing") result.missing += 1;
+    else if (verification.reason === "replica_stale") result.stale += 1;
+    else if (verification.reason === "unreachable") result.unreachable += 1;
+    else result.corrupt += 1;
+    if (verification.reason !== "unreachable") {
+      await enqueueRecoveryTask(prisma, {
+        authoritative: {
+          organizationId: task.organizationId,
+          bucketId: task.bucketId,
+          objectId: task.objectId,
+          nativeObjectId: task.nativeObjectId,
+          generation: task.generation,
+          fencingToken: task.fencingToken,
+          bodySha256: task.bodySha256,
+          bodyLength: task.bodyLength,
+        },
+        targetNodeId: task.targetNodeId,
+        kind: "RESYNC",
+        reason: verification.reason,
+      });
+      result.resyncEnqueued += 1;
+    }
+  }
+  return result;
+}
+
 export interface ReplicaOrphanSweepResult {
   readonly nodeId: string;
   readonly scanId: string;

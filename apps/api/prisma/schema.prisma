@@ -189,6 +189,7 @@ enum PersistentJobType {
   STORAGE_NODE_HEALTH
   STORAGE_RECOVERY
   STORAGE_REBALANCE
+  STORAGE_REPLICA_VERIFICATION
 }
 
 enum SupportTicketCategory {

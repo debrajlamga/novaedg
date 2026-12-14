@@ -36,6 +36,7 @@ import {
   refreshNodeCapacity,
   runDueRecoveryTasks,
   sweepReplicaOrphans,
+  verifyAllReplicas,
   verifyReplicaAgainst,
 } from "./storage-reliability.js";
 import { defaultSignalContext } from "./alerting.js";
@@ -779,6 +780,43 @@ test("Phase 6 Step 7 distributed storage reliability, failover & recovery", asyn
     // Read-only: the orphan body is untouched by the sweep.
     const { readFile } = await import("node:fs/promises");
     assert.equal((await readFile(join(orphanDir, `1-1-${orphanSha}.blob`))).toString("utf8"), "orphan-replica-body");
+  });
+
+  await suite.test("periodic verification sweep detects tampered replica and resyncs it", async () => {
+    const objectId = await putAndReplicate("sweep-tamper.txt", "sweep-pristine-content");
+    const authoritative = await authoritativeFor(objectId);
+
+    // Healthy sweep: everything verifies, no resync enqueued.
+    const healthy = await verifyAllReplicas(prisma, replicationConfig, { limit: 500 });
+    assert.ok(healthy.checked >= 1, JSON.stringify(healthy));
+    assert.equal(healthy.corrupt, 0, JSON.stringify(healthy));
+    assert.equal(healthy.missing, 0, JSON.stringify(healthy));
+
+    // Tamper the replica body out-of-band.
+    const objectDir = join(replicaDirectory, "objects", organizationId, bucketId, authoritative.nativeObjectId);
+    const files = await readdir(objectDir);
+    const blob = files.find((f) => f.endsWith(".blob"));
+    assert.ok(blob);
+    await writeFile(join(objectDir, blob), "tampered-by-sweep-test");
+
+    // Sweep detects corruption and enqueues a RESYNC.
+    const sweep = await verifyAllReplicas(prisma, replicationConfig, { limit: 500 });
+    assert.ok(sweep.corrupt >= 1, JSON.stringify(sweep));
+    assert.ok(sweep.resyncEnqueued >= 1, JSON.stringify(sweep));
+    const recoveryTask = await prisma.storageRecoveryTask.findFirst({
+      where: { nativeObjectId: authoritative.nativeObjectId, kind: "RESYNC" },
+      orderBy: { createdAt: "desc" },
+    });
+    assert.ok(recoveryTask, "expected RESYNC recovery task from sweep");
+
+    // Execute recovery: replica body restored and verified again.
+    const result = await executeRecoveryTask(prisma, app.customerStorage!, replicationConfig, recoveryTask!.id);
+    assert.equal(result.status, "VERIFIED", JSON.stringify(result));
+    const node = await prisma.storageNode.findUniqueOrThrow({ where: { id: replicaNodeId } });
+    const after = await verifyReplicaAgainst(replicationConfig, node, authoritative);
+    assert.equal(after.eligible, true);
+    const fetched = await fetchVerifiedReplicaBody(replicationConfig, node, authoritative);
+    assert.equal(fetched.toString("utf8"), "sweep-pristine-content");
   });
 
   await suite.test("duplicate recovery enqueue is idempotent; cancellation is safe", async () => {

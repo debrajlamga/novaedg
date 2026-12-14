@@ -302,3 +302,16 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   flagged; healthy replicated object is not; orphan body untouched.
   Reliability suite PASS 18/18 on disposable PostgreSQL.
 - Next: prompt 06 (periodic replica verification sweep).
+
+## 2026-12-14 — Prompt 06 periodic replica verification sweep ✅
+
+- New job type `STORAGE_REPLICA_VERIFICATION` (Prisma enum migration
+  `20261231090000_add_replica_verification_job_type`).
+- `verifyAllReplicas()`: cursor-batched walk over every VERIFIED PUT
+  task (all generations, unlike the latest-only audit); mismatches
+  enqueue RESYNC via the existing verified path. Continuation jobs
+  carry the cursor; sweep respects the ≤2 concurrent-scan discipline.
+- Scheduled daily one hour after the integrity scan.
+- Test: tampered replica detected by sweep, RESYNC enqueued, body
+  restored and re-verified. Reliability suite PASS 19/19.
+- Next: prompt 07 (storage rebalance planner).
