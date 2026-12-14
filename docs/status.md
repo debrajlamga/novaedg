@@ -634,3 +634,9 @@ gate GREEN on fresh disposable DBs (EXIT 0; 569 tests, 561 pass, 0 fail,
 stale config-test expectations, m20 fixture env conflict, and a
 prompt-10 histogram SQL ambiguity (42702) that broke proxy analytics
 writes. Log: docs/evidence/full-check-2026-12-14.log.
+
+Final-product pass progress (2026-12-14, prompt 14): remote CI GREEN —
+run 49295706716 on commit 8e2348a (validate + Node 22/24 compat all
+PASS). CI needed a ClamAV service for M19 attachment-scan tests
+(added to ci.yml with clamdcheck.sh health probe). M0 remote-CI
+evidence task closed.

@@ -462,3 +462,17 @@ Owner direction: delete `.m16-local` and check for anything else useless.
      conflict). This was a real production-path bug the gate caught.
 - Full log: `docs/evidence/full-check-2026-12-14.log`.
 - Next: prompt 14 (remote CI evidence).
+
+## 2026-12-14 — Prompt 14 remote CI evidence ✅
+
+- First green remote CI run: https://github.com/debrajlamga/novaedg/actions/runs/49295706716
+  (commit `8e2348a`, 2026-12-14). All three jobs PASS: validate
+  (5m58s, incl. full `npm run check` + build + native artifact
+  verification), Node 22 compat, Node 24 compat.
+- CI-only failure diagnosed and fixed: M19 support attachment scan
+  needs a real ClamAV daemon (`clamav_unavailable` in CI, green
+  locally). Added `clamav/clamav:1.4` service on 3310 to ci.yml;
+  health check uses the image's `clamdcheck.sh` (nc-based probe
+  never passed). Two CI iterations to green.
+- M0's last open task (remote CI evidence) closed by this run.
+- Next: prompt 15 (owner admin foundation — design doc first).
