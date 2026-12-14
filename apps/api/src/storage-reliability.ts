@@ -1125,3 +1125,173 @@ export function choosePlacementNode(
     reason: measured.length > 0 ? "lowest_measured_utilization" : "no_measured_capacity",
   };
 }
+
+export interface RebalanceMove {
+  readonly objectId: string;
+  readonly nativeObjectId: string;
+  readonly organizationId: string;
+  readonly bucketId: string;
+  readonly generation: number;
+  readonly fencingToken: number;
+  readonly bodySha256: string;
+  readonly bodyLength: bigint;
+  readonly fromNodeId: string;
+  readonly toNodeId: string;
+}
+
+export interface RebalancePlan {
+  readonly dryRun: boolean;
+  readonly targetUtilizationPercent: number;
+  readonly moves: readonly RebalanceMove[];
+  readonly skippedHotNodes: number;
+  readonly enqueued: number;
+}
+
+export const REBALANCE_TARGET_UTILIZATION_PERCENT = 70;
+export const REBALANCE_DEFAULT_MAX_MOVES = 20;
+
+/**
+ * Scheduled storage rebalance planner (prompt 07, L7-05).
+ *
+ * Conservative by design: computes moves off over-target nodes to
+ * the healthiest under-target node and — only when `apply` is true —
+ * enqueues REBALANCE recovery tasks through the existing verified
+ * replication path. Dry-run (default) is side-effect free. Source
+ * copies are never deleted by the planner; drained/unhealthy/
+ * disabled nodes are excluded as destinations, and objects with
+ * in-flight replication or recovery tasks are skipped.
+ */
+export async function planRebalance(
+  prisma: PrismaClient,
+  options: {
+    readonly apply?: boolean;
+    readonly maxMoves?: number;
+    readonly targetUtilizationPercent?: number;
+  } = {},
+): Promise<RebalancePlan> {
+  const apply = options.apply ?? false;
+  const maxMoves = Math.min(Math.max(options.maxMoves ?? REBALANCE_DEFAULT_MAX_MOVES, 1), 100);
+  const targetPercent = options.targetUtilizationPercent ?? REBALANCE_TARGET_UTILIZATION_PERCENT;
+
+  const nodes = await prisma.storageNode.findMany({
+    where: { enabled: true },
+    select: {
+      id: true, status: true, enabled: true,
+      capacityBytes: true, usedBytes: true,
+    },
+  });
+  const utilization = (node: (typeof nodes)[number]): number | null =>
+    node.capacityBytes !== null && node.usedBytes !== null && node.capacityBytes > 0n
+      ? Number(node.usedBytes) / Number(node.capacityBytes) * 100
+      : null;
+
+  const hotNodes = nodes.filter((node) => {
+    const util = utilization(node);
+    return util !== null && util > targetPercent;
+  });
+  const destinations = nodes
+    .filter((node) => node.status === "HEALTHY")
+    .map((node) => ({ node, util: utilization(node) }))
+    .filter((entry) => entry.util !== null && entry.util <= targetPercent)
+    .sort((a, b) => a.util! - b.util!);
+
+  const moves: RebalanceMove[] = [];
+  let enqueued = 0;
+  if (hotNodes.length === 0 || destinations.length === 0) {
+    return {
+      dryRun: !apply,
+      targetUtilizationPercent: targetPercent,
+      moves,
+      skippedHotNodes: hotNodes.length,
+      enqueued,
+    };
+  }
+
+  for (const hot of hotNodes) {
+    if (moves.length >= maxMoves) break;
+    const destination = destinations.find((entry) => entry.node.id !== hot.id);
+    if (!destination) continue;
+    const tasks = await prisma.storageReplicationTask.findMany({
+      where: {
+        targetNodeId: hot.id,
+        status: "VERIFIED",
+        operation: "PUT",
+      },
+      orderBy: { bodyLength: "desc" },
+      take: maxMoves * 4,
+      select: {
+        organizationId: true, bucketId: true, objectId: true, nativeObjectId: true,
+        generation: true, fencingToken: true, bodySha256: true, bodyLength: true,
+      },
+    });
+    for (const task of tasks) {
+      if (moves.length >= maxMoves) break;
+      // Skip objects already replicating or recovering anywhere.
+      const [inFlightReplication, inFlightRecovery, alreadyOnDestination] = await Promise.all([
+        prisma.storageReplicationTask.findFirst({
+          where: {
+            nativeObjectId: task.nativeObjectId,
+            status: { in: ["PENDING", "IN_PROGRESS", "ACKNOWLEDGED"] },
+          },
+          select: { id: true },
+        }),
+        prisma.storageRecoveryTask.findFirst({
+          where: {
+            nativeObjectId: task.nativeObjectId,
+            status: { in: ["PENDING", "IN_PROGRESS"] },
+          },
+          select: { id: true },
+        }),
+        prisma.storageReplicationTask.findFirst({
+          where: {
+            nativeObjectId: task.nativeObjectId,
+            targetNodeId: destination.node.id,
+            status: "VERIFIED",
+            operation: "PUT",
+          },
+          select: { id: true },
+        }),
+      ]);
+      if (inFlightReplication || inFlightRecovery || alreadyOnDestination) continue;
+      const move: RebalanceMove = {
+        objectId: task.objectId,
+        nativeObjectId: task.nativeObjectId,
+        organizationId: task.organizationId,
+        bucketId: task.bucketId,
+        generation: task.generation,
+        fencingToken: task.fencingToken,
+        bodySha256: task.bodySha256,
+        bodyLength: task.bodyLength,
+        fromNodeId: hot.id,
+        toNodeId: destination.node.id,
+      };
+      moves.push(move);
+      if (apply) {
+        await enqueueRecoveryTask(prisma, {
+          authoritative: {
+            organizationId: task.organizationId,
+            bucketId: task.bucketId,
+            objectId: task.objectId,
+            nativeObjectId: task.nativeObjectId,
+            generation: task.generation,
+            fencingToken: task.fencingToken,
+            bodySha256: task.bodySha256,
+            bodyLength: task.bodyLength,
+          },
+          targetNodeId: destination.node.id,
+          kind: "REBALANCE",
+          reason: "rebalance_planner",
+        });
+        enqueued += 1;
+      }
+    }
+  }
+
+  return {
+    dryRun: !apply,
+    targetUtilizationPercent: targetPercent,
+    moves,
+    skippedHotNodes: 0,
+    enqueued,
+  };
+}

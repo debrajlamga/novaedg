@@ -17,6 +17,7 @@ import {
   choosePlacementNode,
   enqueueRecoveryTask,
   executeRecoveryTask,
+  planRebalance,
   refreshNodeCapacity,
   runDueRecoveryTasks,
 } from "./storage-reliability.js";
@@ -556,6 +557,98 @@ export async function registerStorageReplicationRoutes(server: FastifyInstance):
         metadata: { ...result },
       });
       return reply.send({ audit: result });
+    },
+  );
+
+  app.post(
+    "/platform/storage-replication/rebalance/plan",
+    {
+      preHandler: writePreHandler,
+      schema: {
+        tags: ["Platform"],
+        summary: "Preview a storage rebalance plan without side effects (staff ADMIN, audited)",
+        body: z.object({
+          maxMoves: z.number().int().min(1).max(100).default(20),
+          targetUtilizationPercent: z.number().min(1).max(100).default(70),
+        }).strict(),
+      },
+    },
+    async (request, reply) => {
+      const agent = await requireSupportAgent(server, request, reply, [SupportAgentRole.ADMIN]);
+      if (!agent) return;
+      const plan = await planRebalance(server.prisma, {
+        apply: false,
+        maxMoves: request.body.maxMoves,
+        targetUtilizationPercent: request.body.targetUtilizationPercent,
+      });
+      await recordAudit(server.prisma, {
+        actorId: agent.userId,
+        organizationId: null,
+        action: "storage_replication.rebalance_planned",
+        resourceType: "StorageNode",
+        resourceId: null,
+        requestId: request.id,
+        metadata: {
+          dryRun: plan.dryRun,
+          moves: plan.moves.length,
+          enqueued: plan.enqueued,
+        },
+      });
+      return reply.send({
+        plan: {
+          ...plan,
+          moves: plan.moves.map((move) => ({
+            ...move,
+            bodyLength: move.bodyLength.toString(),
+          })),
+        },
+      });
+    },
+  );
+
+  app.post(
+    "/platform/storage-replication/rebalance/apply",
+    {
+      preHandler: writePreHandler,
+      schema: {
+        tags: ["Platform"],
+        summary: "Apply a storage rebalance plan by enqueueing REBALANCE tasks (staff ADMIN, audited)",
+        body: z.object({
+          maxMoves: z.number().int().min(1).max(100).default(20),
+          targetUtilizationPercent: z.number().min(1).max(100).default(70),
+        }).strict(),
+      },
+    },
+    async (request, reply) => {
+      const agent = await requireSupportAgent(server, request, reply, [SupportAgentRole.ADMIN]);
+      if (!agent) return;
+      const plan = await planRebalance(server.prisma, {
+        apply: true,
+        maxMoves: request.body.maxMoves,
+        targetUtilizationPercent: request.body.targetUtilizationPercent,
+      });
+      await recordAudit(server.prisma, {
+        actorId: agent.userId,
+        organizationId: null,
+        action: "storage_replication.rebalance_applied",
+        resourceType: "StorageNode",
+        resourceId: null,
+        requestId: request.id,
+        metadata: {
+          dryRun: plan.dryRun,
+          moves: plan.moves.length,
+          enqueued: plan.enqueued,
+        },
+      });
+      return reply.send({
+        plan: {
+          ...plan,
+          moves: plan.moves.map((move) => ({
+            ...move,
+            bodyLength: move.bodyLength.toString(),
+          })),
+        },
+      });
     },
   );
 

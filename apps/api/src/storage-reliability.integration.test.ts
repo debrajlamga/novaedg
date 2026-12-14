@@ -34,6 +34,7 @@ import {
   executeRecoveryTask,
   fetchVerifiedReplicaBody,
   refreshNodeCapacity,
+  planRebalance,
   runDueRecoveryTasks,
   sweepReplicaOrphans,
   verifyAllReplicas,
@@ -817,6 +818,60 @@ test("Phase 6 Step 7 distributed storage reliability, failover & recovery", asyn
     assert.equal(after.eligible, true);
     const fetched = await fetchVerifiedReplicaBody(replicationConfig, node, authoritative);
     assert.equal(fetched.toString("utf8"), "sweep-pristine-content");
+  });
+
+  await suite.test("rebalance planner dry-run is side-effect free and apply enqueues moves", async () => {
+    const objectId = await putAndReplicate("rebalance-me.txt", "rebalance-content");
+    const authoritative = await authoritativeFor(objectId);
+
+    // Skew capacity: replica node hot (90%). A third, empty node is
+    // the only sensible destination (the object already lives on the
+    // source), so register it in the DB; the planner only reads
+    // persisted capacity and enqueues tasks, no process needed.
+    const coolNodeId = randomUUID();
+    await prisma.storageNode.update({
+      where: { id: replicaNodeId },
+      data: { capacityBytes: 1_000_000n, usedBytes: 900_000n, status: "HEALTHY", enabled: true },
+    });
+    await prisma.storageNode.create({
+      data: {
+        id: coolNodeId,
+        name: "cool-1",
+        endpoint: "http://127.0.0.1:1",
+        status: "HEALTHY",
+        enabled: true,
+        credentialRef: "peer-cred",
+        capacityBytes: 1_000_000n,
+        usedBytes: 100_000n,
+      },
+    });
+
+    // Dry-run proposes the move and enqueues nothing. The planner
+    // considers largest objects first, so allow enough moves for
+    // this object to be among the candidates.
+    const dry = await planRebalance(prisma, { apply: false, maxMoves: 100 });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.enqueued, 0);
+    assert.ok(dry.moves.length >= 1, JSON.stringify(dry, (_, v) => typeof v === "bigint" ? v.toString() : v));
+    assert.ok(dry.moves.some((m) => m.nativeObjectId === authoritative.nativeObjectId));
+    const afterDry = await prisma.storageRecoveryTask.count({
+      where: { nativeObjectId: authoritative.nativeObjectId, kind: "REBALANCE" },
+    });
+    assert.equal(afterDry, 0);
+
+    // Apply enqueues a REBALANCE task to the cool node.
+    const applied = await planRebalance(prisma, { apply: true, maxMoves: 100 });
+    assert.equal(applied.dryRun, false);
+    assert.ok(applied.enqueued >= 1, JSON.stringify(applied, (_, v) => typeof v === "bigint" ? v.toString() : v));
+    const task = await prisma.storageRecoveryTask.findFirst({
+      where: { nativeObjectId: authoritative.nativeObjectId, kind: "REBALANCE" },
+    });
+    assert.ok(task, "expected REBALANCE recovery task");
+    assert.equal(task!.targetNodeId, coolNodeId);
+
+    // Per-run cap respected.
+    const capped = await planRebalance(prisma, { apply: false, maxMoves: 1 });
+    assert.ok(capped.moves.length <= 1, JSON.stringify(capped, (_, v) => typeof v === "bigint" ? v.toString() : v));
   });
 
   await suite.test("duplicate recovery enqueue is idempotent; cancellation is safe", async () => {

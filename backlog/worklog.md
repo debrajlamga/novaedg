@@ -315,3 +315,34 @@ Owner direction: delete `.m16-local` and check for anything else useless.
 - Test: tampered replica detected by sweep, RESYNC enqueued, body
   restored and re-verified. Reliability suite PASS 19/19.
 - Next: prompt 07 (storage rebalance planner).
+
+## 2026-12-14 — Prompt 07 rebalance planner design
+
+- Inputs: persisted per-node capacity (`capacityBytes`/`usedBytes` from
+  `/v1/metrics` refresh), object sizes from VERIFIED replication tasks,
+  current replica placement per node.
+- Policy: target band 70% utilization. Nodes above band are sources;
+  destination = HEALTHY enabled node with lowest measured utilization
+  below band. Unknown-capacity nodes are never destinations.
+- Safety: per-run cap (default 20, max 100), skip DRAINING/UNHEALTHY/
+  disabled nodes, skip objects with in-flight tasks, dry-run default
+  ON (report-only). Apply enqueues REBALANCE recovery tasks through
+  the existing verified replication path; source copies are never
+  deleted by the planner.
+- API: staff ADMIN `POST /platform/storage-replication/rebalance/plan`
+  (dry-run preview) and `.../apply`, both audited.
+
+## 2026-12-14 — Prompt 07 storage rebalance planner ✅
+
+- `planRebalance()` in storage-reliability.ts: target band 70%,
+  hot nodes above band, destination = healthiest measured node at
+  or below band. Per-run cap (default 20, max 100), largest objects
+  first, skips in-flight/already-placed objects. Dry-run default
+  ON and side-effect free; apply enqueues REBALANCE recovery tasks
+  via the existing verified path. Source copies never deleted.
+- API: staff ADMIN `POST /platform/storage-replication/rebalance/plan`
+  (dry-run) and `.../apply`, both audited.
+- Test: skewed two-node + empty third node fixture — dry-run proposes
+  moves and enqueues nothing; apply enqueues REBALANCE to the cool
+  node; cap respected. Reliability suite PASS 20/20.
+- Next: prompt 08 (multipart replication design first).
