@@ -109,6 +109,8 @@ test("analytics writer batches minute aggregates without retaining request detai
     originLatencyCount: 1,
     processingLatencyTotalMs: 53,
     processingLatencyCount: 2,
+    // 45ms -> bucket (25,50] index 5; 8ms -> bucket (5,10] index 3.
+    processingLatencyBuckets: [0, 0, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
   });
   assert.equal(Object.keys(persisted).includes("requestTarget"), false);
   await writer.close();

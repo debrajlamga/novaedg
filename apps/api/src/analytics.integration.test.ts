@@ -359,6 +359,92 @@ test("Phase 6 Step 1 analytics rollups, telemetry and tenant isolation", async (
     assert.equal(remainingHourly, 0, "confirmed hourly rows should be deleted after daily compaction");
   });
 
+  await suite.test("latency percentiles estimated from merged buckets; null without data", async () => {
+    const { estimateLatencyPercentiles } = await import("./latency-histogram.js");
+    // Dedicated org with a known processing-latency distribution:
+    // 50 samples at 8ms (bucket <=10), 45 at 80ms (bucket <=100),
+    // 5 at 800ms (bucket <=1000). p50=10, p95=100, p99=1000 expected.
+    const pctOrgId = await createOrganization(app, owner.cookie, `Percentile Org ${suffix}`);
+    const pctApp = await prisma.proxyApplication.create({
+      data: {
+        organizationId: pctOrgId,
+        name: "pct-app",
+        slug: `pct-app-${suffix}`,
+        status: "ACTIVE",
+      },
+    });
+    const pctHour = previousPeriodStart(periodStartFor(new Date(), "HOUR"), "HOUR");
+    const buckets = new Array<bigint>(16).fill(0n);
+    buckets[3] = 50n;
+    buckets[6] = 45n;
+    buckets[9] = 5n;
+    await prisma.proxyTrafficMinute.create({
+      data: {
+        organizationId: pctOrgId,
+        proxyApplicationId: pctApp.id,
+        bucketAt: new Date(pctHour.getTime() + 5 * 60_000),
+        hostname: "pct.example.test",
+        method: "GET",
+        statusCode: 200,
+        cacheStatus: "HIT",
+        requestCount: 100n,
+        incomingBytes: 100n,
+        outgoingBytes: 1000n,
+        originLatencyTotalMs: 0n,
+        originLatencyCount: 0n,
+        processingLatencyTotalMs: 50n * 8n + 45n * 80n + 5n * 800n,
+        processingLatencyCount: 100n,
+        processingLatencyBuckets: buckets,
+      },
+    });
+    await runAnalyticsRollup(prisma, pctOrgId, "HOUR");
+
+    const rollup = await prisma.proxyTrafficRollup.findFirst({
+      where: { organizationId: pctOrgId, granularity: "HOUR" },
+    });
+    assert.ok(rollup);
+    assert.equal(rollup.processingLatencyBuckets.length, 16);
+    assert.equal(rollup.processingLatencyBuckets[3], 50n);
+    assert.equal(rollup.processingLatencyBuckets[6], 45n);
+    assert.equal(rollup.processingLatencyBuckets[9], 5n);
+    const estimated = estimateLatencyPercentiles(
+      rollup.processingLatencyBuckets.map(Number),
+    );
+    assert.equal(estimated.p50Ms, 10);
+    assert.equal(estimated.p95Ms, 100);
+    assert.equal(estimated.p99Ms, 1000);
+
+    // Summary API exposes the same estimates for the range.
+    const summary = await app.inject({
+      method: "GET",
+      url: `/api/v1/organizations/${pctOrgId}/analytics/summary?days=1`,
+      headers: { cookie: owner.cookie, origin },
+    });
+    assert.equal(summary.statusCode, 200, summary.body);
+    const latency = (summary.json() as JsonBody).traffic as JsonBody;
+    const processing = latency.processingLatency as JsonBody;
+    assert.equal(processing.p50Ms, 10);
+    assert.equal(processing.p95Ms, 100);
+    assert.equal(processing.p99Ms, 1000);
+    assert.equal(processing.sampleCount, 100);
+    assert.equal(processing.estimated, true);
+
+    // Main org rows were seeded without buckets (pre-feature shape):
+    // percentiles must be null, never faked zeros.
+    const mainSummary = await app.inject({
+      method: "GET",
+      url: `${orgBase}/summary?days=1`,
+      headers: { cookie: owner.cookie, origin },
+    });
+    assert.equal(mainSummary.statusCode, 200, mainSummary.body);
+    const mainLatency = ((mainSummary.json() as JsonBody).traffic as JsonBody)
+      .processingLatency as JsonBody;
+    assert.equal(mainLatency.p50Ms, null);
+    assert.equal(mainLatency.p95Ms, null);
+    assert.equal(mainLatency.p99Ms, null);
+    assert.equal(mainLatency.sampleCount, 0);
+  });
+
   await suite.test("DNS telemetry writer persists zone/type/rcode counts", async () => {
     const writer = app.dnsAnalyticsWriter;
     writer.record({

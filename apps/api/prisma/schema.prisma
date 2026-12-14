@@ -1585,6 +1585,10 @@ model ProxyTrafficMinute {
   originLatencyCount       BigInt           @default(0)
   processingLatencyTotalMs BigInt           @default(0)
   processingLatencyCount   BigInt           @default(0)
+  // Prompt 10 (L-04): fixed-bucket processing-latency histogram counts.
+  // Empty array on pre-existing rows means "no bucket data" — APIs must
+  // report null percentiles for those rows, never a faked 0.
+  processingLatencyBuckets BigInt[]         @default([])
   createdAt                DateTime         @default(now()) @db.Timestamptz(6)
   updatedAt                DateTime         @default(now()) @updatedAt @db.Timestamptz(6)
   organization             Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
@@ -3981,6 +3985,9 @@ model ProxyTrafficRollup {
   originLatencyCount       BigInt   @default(0)
   processingLatencyTotalMs BigInt   @default(0)
   processingLatencyCount   BigInt   @default(0)
+  // Prompt 10 (L-04): merged processing-latency histogram counts.
+  // Empty array means no bucket data (pre-existing rows) → null percentiles.
+  processingLatencyBuckets BigInt[] @default([])
   createdAt                DateTime @default(now()) @db.Timestamptz(6)
   updatedAt                DateTime @default(now()) @updatedAt @db.Timestamptz(6)
   organization             Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)

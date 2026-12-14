@@ -11,6 +11,7 @@ import {
   rollupLagMinutes,
   runAnalyticsRollup,
 } from "./analytics-rollup.js";
+import { estimateLatencyPercentiles } from "./latency-histogram.js";
 import { Prisma } from "./generated/prisma/client.js";
 
 /**
@@ -92,7 +93,7 @@ export async function registerAnalyticsRoutes(
       if (!member) return;
       const { from, to } = resolveRange(request.query);
 
-      const [traffic, dns, api, storageAgg, lag] = await Promise.all([
+      const [traffic, latencyBuckets, dns, api, storageAgg, lag] = await Promise.all([
         server.prisma.$queryRaw<Array<{
           requests: string;
           outgoingBytes: string;
@@ -109,6 +110,19 @@ export async function registerAnalyticsRoutes(
             AND "granularity" = 'HOUR'
             AND "periodStart" >= ${from}
             AND "periodStart" < ${to}
+        `),
+        // Prompt 10 (L-04): merged processing-latency histogram for the
+        // range. Empty arrays (pre-feature rows) contribute nothing, so
+        // percentiles stay null until bucket data exists.
+        server.prisma.$queryRaw<Array<{ bucketIndex: number; bucketTotal: string }>>(Prisma.sql`
+          SELECT u.idx::int AS "bucketIndex", COALESCE(SUM(u.elem), 0)::text AS "bucketTotal"
+          FROM "ProxyTrafficRollup" r
+          CROSS JOIN LATERAL unnest(r."processingLatencyBuckets") WITH ORDINALITY AS u(elem, idx)
+          WHERE r."organizationId" = ${organizationId}::uuid
+            AND r."granularity" = 'HOUR'
+            AND r."periodStart" >= ${from}
+            AND r."periodStart" < ${to}
+          GROUP BY u.idx
         `),
         server.prisma.$queryRaw<Array<{ queries: string; failed: string }>>(Prisma.sql`
           SELECT
@@ -139,6 +153,11 @@ export async function registerAnalyticsRoutes(
       const trafficRow = traffic[0] ?? { requests: "0", outgoingBytes: "0", hits: "0", misses: "0" };
       const totalRequests = BigInt(trafficRow.requests);
       const hits = BigInt(trafficRow.hits);
+      const mergedBuckets: number[] = [];
+      for (const row of latencyBuckets) {
+        mergedBuckets[row.bucketIndex - 1] = Number(BigInt(row.bucketTotal));
+      }
+      const percentiles = estimateLatencyPercentiles(mergedBuckets);
       // Retention state (prompt 09): oldest period still available at
       // each granularity so UIs can label ranges honestly after
       // hourly compaction/pruning.
@@ -162,6 +181,15 @@ export async function registerAnalyticsRoutes(
           cacheHits: trafficRow.hits,
           cacheMisses: trafficRow.misses,
           hitRatio: totalRequests === 0n ? null : Number(hits) / Number(totalRequests),
+          // Prompt 10 (L-04): estimated from fixed latency buckets;
+          // null when no bucket data exists for the range.
+          processingLatency: {
+            p50Ms: percentiles.p50Ms,
+            p95Ms: percentiles.p95Ms,
+            p99Ms: percentiles.p99Ms,
+            sampleCount: percentiles.sampleCount,
+            estimated: percentiles.estimated,
+          },
           rollupLagMinutes: lag,
           oldestAvailable: {
             hour: oldestHour?.periodStart.toISOString() ?? null,

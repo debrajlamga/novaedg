@@ -609,3 +609,8 @@ planner (L7-05), multipart part-level replication (L6-04, design in
 docs/multipart-replication-design.md), and hourly-to-daily rollup
 retention compaction (L-05) implemented and verified locally
 (reliability 21/21, analytics 14/14, billing-meters 11/11).
+
+Final-product pass progress (2026-12-14, prompt 10): processing-latency
+percentile histograms (L-04) — fixed exponential buckets on minute and
+rollup tables, writer/rollup merge, summary API p50/p95/p99 estimates
+(null without bucket data), web dashboard note. Analytics 15/15 PASS.

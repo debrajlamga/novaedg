@@ -377,3 +377,27 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   guard org proves confirmed hours deleted. Analytics PASS 14/14,
   billing-meters PASS 11/11 (billing totals invariant).
 - Next: prompt 10 (percentile histograms).
+
+## 2026-12-14 — Prompt 10 latency percentile histograms ✅
+
+- Bucket scheme (documented in `latency-histogram.ts`): exponential
+  upper boundaries 1..60000ms + overflow = 16 buckets. Percentiles are
+  nearest-rank estimates on bucket boundaries, labelled `estimated`;
+  overflow-bucket percentiles and no-data rows report null (never 0).
+- Storage: additive `processingLatencyBuckets BIGINT[]` on
+  ProxyTrafficMinute + ProxyTrafficRollup (migration
+  `20261231100000_add_latency_histogram_buckets`); old rows = empty
+  array = no data.
+- Writer: in-memory histogram increment per event, element-wise merge
+  on flush-requeue and SQL array merge on conflict. Drop-on-overflow
+  discipline unchanged.
+- Rollups: per-dimension bucket sums merged in JS for both
+  minute→hour and hour→day compaction; absolute upserts preserved.
+- API: summary `traffic.processingLatency {p50Ms,p95Ms,p99Ms,
+  sampleCount,estimated}`; web dashboard shows values with
+  "estimated from buckets" note or "no bucket data yet".
+- Tests: histogram unit 5/5, writer unit updated, analytics
+  integration percentile subtest (known distribution → p50=10/p95=100/
+  p99=1000; main org without buckets → nulls). Analytics PASS 15/15,
+  proxy-runtime 69/69, typecheck/lint PASS.
+- Next: prompt 11 (non-Linux host-metric collectors).

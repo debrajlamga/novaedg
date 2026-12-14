@@ -1,6 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { Prisma } from "./generated/prisma/client.js";
 import type { PrismaClient } from "./generated/prisma/client.js";
+import {
+  emptyLatencyHistogram,
+  latencyBucketIndex,
+  mergeLatencyHistograms,
+} from "./latency-histogram.js";
 
 export type ProxyAnalyticsCacheStatus =
   | "HIT"
@@ -42,6 +47,8 @@ export interface ProxyAnalyticsBucket {
   readonly originLatencyCount: number;
   readonly processingLatencyTotalMs: number;
   readonly processingLatencyCount: number;
+  /** Prompt 10 (L-04): fixed-bucket processing-latency counts. */
+  readonly processingLatencyBuckets: readonly number[];
 }
 
 export interface ProxyAnalyticsStorage {
@@ -77,6 +84,7 @@ export class PrismaProxyAnalyticsStorage implements ProxyAnalyticsStorage {
       ${BigInt(record.originLatencyCount)},
       ${BigInt(record.processingLatencyTotalMs)},
       ${BigInt(record.processingLatencyCount)},
+      ${record.processingLatencyBuckets.map((count) => BigInt(count))},
       ${updatedAt}
     )`);
     await this.prisma.$executeRaw(Prisma.sql`
@@ -84,7 +92,8 @@ export class PrismaProxyAnalyticsStorage implements ProxyAnalyticsStorage {
         "id", "organizationId", "proxyApplicationId", "bucketAt", "hostname",
         "method", "statusCode", "cacheStatus", "requestCount", "incomingBytes",
         "outgoingBytes", "originLatencyTotalMs", "originLatencyCount",
-        "processingLatencyTotalMs", "processingLatencyCount", "updatedAt"
+        "processingLatencyTotalMs", "processingLatencyCount",
+        "processingLatencyBuckets", "updatedAt"
       )
       VALUES ${Prisma.join(values)}
       ON CONFLICT (
@@ -99,6 +108,12 @@ export class PrismaProxyAnalyticsStorage implements ProxyAnalyticsStorage {
         "originLatencyCount" = "ProxyTrafficMinute"."originLatencyCount" + EXCLUDED."originLatencyCount",
         "processingLatencyTotalMs" = "ProxyTrafficMinute"."processingLatencyTotalMs" + EXCLUDED."processingLatencyTotalMs",
         "processingLatencyCount" = "ProxyTrafficMinute"."processingLatencyCount" + EXCLUDED."processingLatencyCount",
+        "processingLatencyBuckets" = (
+          SELECT COALESCE(array_agg(COALESCE(a, 0) + COALESCE(b, 0) ORDER BY idx), '{}'::bigint[])
+          FROM unnest("ProxyTrafficMinute"."processingLatencyBuckets") WITH ORDINALITY AS t(a, idx)
+          FULL JOIN unnest(EXCLUDED."processingLatencyBuckets") WITH ORDINALITY AS e(b, idx)
+            ON t.idx = e.idx
+        ),
         "updatedAt" = EXCLUDED."updatedAt"
     `);
   }
@@ -210,6 +225,10 @@ function mergeBucket(target: PendingBucket, source: PendingBucket): void {
   target.originLatencyCount += source.originLatencyCount;
   target.processingLatencyTotalMs += source.processingLatencyTotalMs;
   target.processingLatencyCount += source.processingLatencyCount;
+  target.processingLatencyBuckets = mergeLatencyHistograms(
+    target.processingLatencyBuckets,
+    source.processingLatencyBuckets,
+  );
 }
 
 function storedBucket(bucket: PendingBucket): ProxyAnalyticsBucket {
@@ -229,6 +248,7 @@ function storedBucket(bucket: PendingBucket): ProxyAnalyticsBucket {
     originLatencyCount: bucket.originLatencyCount,
     processingLatencyTotalMs: bucket.processingLatencyTotalMs,
     processingLatencyCount: bucket.processingLatencyCount,
+    processingLatencyBuckets: [...bucket.processingLatencyBuckets],
   };
 }
 
@@ -324,6 +344,11 @@ export class ProxyAnalyticsWriter implements ProxyAnalyticsSink {
       originLatencyCount: event.originLatencyMs === null ? 0 : 1,
       processingLatencyTotalMs: event.processingLatencyMs,
       processingLatencyCount: 1,
+      processingLatencyBuckets: (() => {
+        const histogram = emptyLatencyHistogram();
+        histogram[latencyBucketIndex(event.processingLatencyMs)] = 1;
+        return histogram;
+      })(),
     };
     const key = bucketKey(bucket);
     const current = this.pending.get(key);

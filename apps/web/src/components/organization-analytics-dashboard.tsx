@@ -13,6 +13,13 @@ interface AnalyticsSummary {
     readonly cacheMisses: string;
     readonly hitRatio: number | null;
     readonly rollupLagMinutes: number | null;
+    readonly processingLatency?: {
+      readonly p50Ms: number | null;
+      readonly p95Ms: number | null;
+      readonly p99Ms: number | null;
+      readonly sampleCount: number;
+      readonly estimated: boolean;
+    };
   };
   readonly dns: { readonly queries: string; readonly failedQueries: string };
   readonly api: { readonly requests: string; readonly errorRequests: string };
@@ -223,6 +230,13 @@ export function OrganizationAnalyticsDashboard() {
             {summary.traffic.rollupLagMinutes === null
               ? "no data"
               : `${summary.traffic.rollupLagMinutes} minutes`}
+          </dd>
+          <dt>Processing latency p50 / p95 / p99</dt>
+          <dd>
+            {summary.traffic.processingLatency &&
+            summary.traffic.processingLatency.sampleCount > 0
+              ? `${summary.traffic.processingLatency.p50Ms ?? "—"} / ${summary.traffic.processingLatency.p95Ms ?? "—"} / ${summary.traffic.processingLatency.p99Ms ?? "—"} ms (estimated from buckets, ${summary.traffic.processingLatency.sampleCount} samples)`
+              : "no bucket data yet"}
           </dd>
           <dt>DNS queries</dt>
           <dd>

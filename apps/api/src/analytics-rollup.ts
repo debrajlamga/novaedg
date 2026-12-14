@@ -121,6 +121,74 @@ interface TrafficAggregateRow {
   originLatencyCount: string;
   processingLatencyTotalMs: string;
   processingLatencyCount: string;
+  /** Prompt 10 (L-04): element-wise merged histogram counts. */
+  processingLatencyBuckets: bigint[];
+}
+
+interface BucketSumRow {
+  proxyApplicationId: string;
+  hostname: string;
+  method: string;
+  statusCode: number;
+  cacheStatus: string;
+  bucketIndex: number;
+  bucketTotal: string;
+}
+
+/**
+ * Prompt 10 (L-04): per-dimension histogram sums from a source table.
+ * `source` is a fixed internal literal ("ProxyTrafficMinute" or
+ * "ProxyTrafficRollup"), never user input. Rows without bucket data
+ * (empty arrays) simply contribute no bucket rows.
+ */
+async function fetchBucketSums(
+  prisma: PrismaClient,
+  source: "ProxyTrafficMinute" | "ProxyTrafficRollup",
+  organizationId: string,
+  periodStart: Date,
+  periodEnd: Date,
+  granularity?: RollupGranularity,
+): Promise<Map<string, number[]>> {
+  const timeColumn = source === "ProxyTrafficMinute" ? "bucketAt" : "periodStart";
+  const rows = await prisma.$queryRaw<BucketSumRow[]>(Prisma.sql`
+    SELECT
+      m."proxyApplicationId"::text AS "proxyApplicationId",
+      m."hostname",
+      m."method",
+      m."statusCode",
+      m."cacheStatus",
+      u.idx::int AS "bucketIndex",
+      COALESCE(SUM(u.elem), 0)::text AS "bucketTotal"
+    FROM ${Prisma.raw(`"${source}"`)} m
+    CROSS JOIN LATERAL unnest(m."processingLatencyBuckets") WITH ORDINALITY AS u(elem, idx)
+    WHERE m."organizationId" = ${organizationId}::uuid
+      AND m.${Prisma.raw(`"${timeColumn}"`)} >= ${periodStart}
+      AND m.${Prisma.raw(`"${timeColumn}"`)} < ${periodEnd}
+      ${granularity ? Prisma.sql`AND m."granularity" = ${granularity}` : Prisma.empty}
+    GROUP BY m."proxyApplicationId", m."hostname", m."method", m."statusCode", m."cacheStatus", u.idx
+  `);
+  const byDimension = new Map<string, number[]>();
+  for (const row of rows) {
+    const key = JSON.stringify([
+      row.proxyApplicationId, row.hostname, row.method, row.statusCode, row.cacheStatus,
+    ]);
+    const histogram = byDimension.get(key) ?? [];
+    histogram[row.bucketIndex - 1] = Number(BigInt(row.bucketTotal));
+    byDimension.set(key, histogram);
+  }
+  return byDimension;
+}
+
+function dimensionKey(row: {
+  proxyApplicationId: string;
+  hostname: string;
+  method: string;
+  statusCode: number;
+  cacheStatus: string;
+}): string {
+  return JSON.stringify([
+    row.proxyApplicationId, row.hostname, row.method, row.statusCode, row.cacheStatus,
+  ]);
 }
 
 async function upsertTrafficPeriod(
@@ -152,6 +220,13 @@ async function upsertTrafficPeriod(
   `);
   if (rows.length === 0) return 0;
 
+  const bucketSums = await fetchBucketSums(
+    prisma, "ProxyTrafficMinute", organizationId, periodStart, periodEnd,
+  );
+  for (const row of rows) {
+    row.processingLatencyBuckets = (bucketSums.get(dimensionKey(row)) ?? []).map(BigInt);
+  }
+
   const now = new Date();
   const values = rows.map((row) => Prisma.sql`(
     ${crypto.randomUUID()}::uuid,
@@ -170,6 +245,7 @@ async function upsertTrafficPeriod(
     ${BigInt(row.originLatencyCount)},
     ${BigInt(row.processingLatencyTotalMs)},
     ${BigInt(row.processingLatencyCount)},
+    ${row.processingLatencyBuckets},
     ${now}
   )`);
   await prisma.$executeRaw(Prisma.sql`
@@ -178,7 +254,7 @@ async function upsertTrafficPeriod(
       "hostname", "method", "statusCode", "cacheStatus", "requestCount",
       "incomingBytes", "outgoingBytes", "originLatencyTotalMs",
       "originLatencyCount", "processingLatencyTotalMs", "processingLatencyCount",
-      "updatedAt"
+      "processingLatencyBuckets", "updatedAt"
     )
     VALUES ${Prisma.join(values)}
     ON CONFLICT (
@@ -193,6 +269,7 @@ async function upsertTrafficPeriod(
       "originLatencyCount" = EXCLUDED."originLatencyCount",
       "processingLatencyTotalMs" = EXCLUDED."processingLatencyTotalMs",
       "processingLatencyCount" = EXCLUDED."processingLatencyCount",
+      "processingLatencyBuckets" = EXCLUDED."processingLatencyBuckets",
       "updatedAt" = EXCLUDED."updatedAt"
   `);
   return rows.length;
@@ -337,6 +414,12 @@ export async function compactHourlyToDaily(
       GROUP BY "proxyApplicationId", "hostname", "method", "statusCode", "cacheStatus"
     `);
     if (rows.length > 0) {
+      const bucketSums = await fetchBucketSums(
+        prisma, "ProxyTrafficRollup", organizationId, cursor, dayEnd, "HOUR",
+      );
+      for (const row of rows) {
+        row.processingLatencyBuckets = (bucketSums.get(dimensionKey(row)) ?? []).map(BigInt);
+      }
       const stamp = new Date();
       const values = rows.map((row) => Prisma.sql`(
         ${crypto.randomUUID()}::uuid,
@@ -355,6 +438,7 @@ export async function compactHourlyToDaily(
         ${BigInt(row.originLatencyCount)},
         ${BigInt(row.processingLatencyTotalMs)},
         ${BigInt(row.processingLatencyCount)},
+        ${row.processingLatencyBuckets},
         ${stamp}
       )`);
       await prisma.$executeRaw(Prisma.sql`
@@ -363,7 +447,7 @@ export async function compactHourlyToDaily(
           "hostname", "method", "statusCode", "cacheStatus", "requestCount",
           "incomingBytes", "outgoingBytes", "originLatencyTotalMs",
           "originLatencyCount", "processingLatencyTotalMs", "processingLatencyCount",
-          "updatedAt"
+          "processingLatencyBuckets", "updatedAt"
         )
         VALUES ${Prisma.join(values)}
         ON CONFLICT (
@@ -378,6 +462,7 @@ export async function compactHourlyToDaily(
           "originLatencyCount" = EXCLUDED."originLatencyCount",
           "processingLatencyTotalMs" = EXCLUDED."processingLatencyTotalMs",
           "processingLatencyCount" = EXCLUDED."processingLatencyCount",
+          "processingLatencyBuckets" = EXCLUDED."processingLatencyBuckets",
           "updatedAt" = EXCLUDED."updatedAt"
       `);
       dailyRowsUpserted += rows.length;
