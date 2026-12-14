@@ -39,6 +39,7 @@ import {
 import { withQueueDatabaseRetry } from "./queue-worker-retry.js";
 import {
   captureStorageSnapshots,
+  compactHourlyToDaily,
   runAnalyticsRollup,
 } from "./analytics-rollup.js";
 import {
@@ -730,6 +731,15 @@ export async function executeQueueJob(
         job.organizationId,
         payload.granularity,
       );
+      // Prompt 09: after daily rollups from minutes, compact hourly
+      // rows into persisted daily rows and apply guarded retention.
+      let compaction = null;
+      if (payload.granularity === "DAY") {
+        compaction = await compactHourlyToDaily(server.prisma, job.organizationId, {
+          hourlyRetentionDays: server.appConfig.analyticsHourlyRetentionDays,
+          dailyRetentionDays: server.appConfig.analyticsDailyRetentionDays,
+        });
+      }
       let snapshotsCaptured = 0;
       if (payload.granularity === "HOUR") {
         const capturedAt = new Date();
@@ -740,7 +750,7 @@ export async function executeQueueJob(
           capturedAt,
         );
       }
-      return { ...result, snapshotsCaptured };
+      return { ...result, snapshotsCaptured, compaction };
     }
     case "BILLING_METER_SYNC": {
       const payload = parseQueueJobPayload(job.jobType, job.payload);
@@ -1318,6 +1328,33 @@ async function scheduleDueAnalyticsRollups(
         server.log.warn(
           { organizationId: row.organizationId },
           "Analytics rollup was held because the organization queue is at capacity",
+        );
+      }
+    }
+  }
+  // Prompt 09: daily compaction + guarded retention once a day at
+  // 01:00 UTC for organizations with hourly rollups.
+  if (currentHour.getUTCHours() === 1) {
+    const orgs = await server.prisma.$queryRaw<Array<{ organizationId: string }>>`
+      SELECT DISTINCT "organizationId" AS "organizationId"
+      FROM "ProxyTrafficRollup"
+      WHERE "granularity" = 'HOUR'
+      LIMIT 100
+    `;
+    for (const row of orgs) {
+      try {
+        await enqueuePersistentJob(server.prisma, {
+          organizationId: row.organizationId,
+          jobType: "ANALYTICS_ROLLUP",
+          payload: { granularity: "DAY" },
+          idempotencyKey: `analytics-rollup:day:${currentHour.toISOString()}`,
+          workerCredentials: credentials,
+        });
+      } catch (error) {
+        if (!(error instanceof QueueCapacityError)) throw error;
+        server.log.warn(
+          { organizationId: row.organizationId },
+          "Daily analytics compaction was held because the organization queue is at capacity",
         );
       }
     }

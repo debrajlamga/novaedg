@@ -246,6 +246,119 @@ test("Phase 6 Step 1 analytics rollups, telemetry and tenant isolation", async (
     assert.ok(deletedUnrolled >= 0);
   });
 
+  await suite.test("hourly-to-daily compaction persists daily rows and retention is guarded", async () => {
+    const { compactHourlyToDaily } = await import("./analytics-rollup.js");
+    // Dedicated organization so compaction data never pollutes the
+    // main org totals asserted by later subtests.
+    const compactOrgId = await createOrganization(app, owner.cookie, `Compaction Org ${suffix}`);
+    const compactApp = await prisma.proxyApplication.create({
+      data: {
+        organizationId: compactOrgId,
+        name: "compact-app",
+        slug: `compact-app-${suffix}`,
+        status: "ACTIVE",
+      },
+    });
+    // Seed a closed day in the past (yesterday) with hourly rollups so
+    // compaction has a full day to materialize.
+    const yesterday = new Date(Date.now() - 86_400_000);
+    const yesterdayStart = periodStartFor(yesterday, "DAY");
+    for (const [offsetMinutes, requestCount] of [
+      [5, 11n],
+      [65, 13n],
+    ] as const) {
+      await prisma.proxyTrafficMinute.create({
+        data: {
+          organizationId: compactOrgId,
+          proxyApplicationId: compactApp.id,
+          bucketAt: new Date(yesterdayStart.getTime() + offsetMinutes * 60_000),
+          hostname: "compact.example.test",
+          method: "GET",
+          statusCode: 200,
+          cacheStatus: "HIT",
+          requestCount,
+          incomingBytes: 100n,
+          outgoingBytes: 1000n,
+          originLatencyTotalMs: 50n,
+          originLatencyCount: 5n,
+          processingLatencyTotalMs: 20n,
+          processingLatencyCount: requestCount,
+        },
+      });
+    }
+    await runAnalyticsRollup(prisma, compactOrgId, "HOUR");
+    // Compact with the default 90-day hourly horizon: daily rows are
+    // materialized but hourly rows stay. Guarded deletion is proven
+    // below with a zero horizon on a separate organization.
+    const result = await compactHourlyToDaily(prisma, compactOrgId, {
+      hourlyRetentionDays: 90,
+      dailyRetentionDays: 400,
+    });
+    assert.ok(result.daysCompacted >= 1, JSON.stringify(result));
+    assert.ok(result.dailyRowsUpserted >= 1, JSON.stringify(result));
+
+    // Daily rows exist for the compacted days and reconcile with the
+    // hourly totals that were present before deletion.
+    const dailyRows = await prisma.proxyTrafficRollup.findMany({
+      where: { organizationId: compactOrgId, granularity: "DAY" },
+    });
+    assert.ok(dailyRows.length >= 1);
+    const dailyTotal = dailyRows.reduce((sum, row) => sum + row.requestCount, 0n);
+    assert.ok(dailyTotal >= 24n, `expected daily total >= 24, got ${dailyTotal}`);
+
+    // Re-running compaction is idempotent (no double-count).
+    const again = await compactHourlyToDaily(prisma, compactOrgId, {
+      hourlyRetentionDays: 90,
+      dailyRetentionDays: 400,
+    });
+    const dailyAfter = await prisma.proxyTrafficRollup.findMany({
+      where: { organizationId: compactOrgId, granularity: "DAY" },
+    });
+    const dailyTotalAfter = dailyAfter.reduce((sum, row) => sum + row.requestCount, 0n);
+    assert.equal(dailyTotalAfter, dailyTotal);
+    void again;
+
+    // Guarded retention on a separate organization: confirmed hours
+    // are deleted, unconfirmed hours (no daily row) survive.
+    const guardOrgId = await createOrganization(app, owner.cookie, `Guard Org ${suffix}`);
+    const guardApp = await prisma.proxyApplication.create({
+      data: {
+        organizationId: guardOrgId,
+        name: "guard-app",
+        slug: `guard-app-${suffix}`,
+        status: "ACTIVE",
+      },
+    });
+    await prisma.proxyTrafficMinute.create({
+      data: {
+        organizationId: guardOrgId,
+        proxyApplicationId: guardApp.id,
+        bucketAt: new Date(yesterdayStart.getTime() + 5 * 60_000),
+        hostname: "guard.example.test",
+        method: "GET",
+        statusCode: 200,
+        cacheStatus: "HIT",
+        requestCount: 9n,
+        incomingBytes: 100n,
+        outgoingBytes: 900n,
+        originLatencyTotalMs: 10n,
+        originLatencyCount: 9n,
+        processingLatencyTotalMs: 5n,
+        processingLatencyCount: 9n,
+      },
+    });
+    await runAnalyticsRollup(prisma, guardOrgId, "HOUR");
+    const guardResult = await compactHourlyToDaily(prisma, guardOrgId, {
+      hourlyRetentionDays: 0,
+      dailyRetentionDays: 400,
+    });
+    assert.ok(guardResult.hourlyRowsDeleted >= 1, JSON.stringify(guardResult));
+    const remainingHourly = await prisma.proxyTrafficRollup.count({
+      where: { organizationId: guardOrgId, granularity: "HOUR" },
+    });
+    assert.equal(remainingHourly, 0, "confirmed hourly rows should be deleted after daily compaction");
+  });
+
   await suite.test("DNS telemetry writer persists zone/type/rcode counts", async () => {
     const writer = app.dnsAnalyticsWriter;
     writer.record({

@@ -361,3 +361,19 @@ Owner direction: delete `.m16-local` and check for anything else useless.
 - Test: two parts replicate incrementally (task VERIFIED on replica);
   abort enqueues fenced DELETEs. Reliability suite PASS 21/21.
 - Next: prompt 09 (rollup retention compaction).
+
+## 2026-12-14 — Prompt 09 rollup retention compaction ✅
+
+- `compactHourlyToDaily()` in analytics-rollup.ts: materializes daily
+  rows from hourly rows (absolute upserts, idempotent), guarded hourly
+  deletion only where a matching daily row exists (EXISTS subquery),
+  daily prune by horizon. Config: `ANALYTICS_HOURLY_RETENTION_DAYS`
+  (default 90), `ANALYTICS_DAILY_RETENTION_DAYS` (default 400).
+- Worker: daily compaction scheduled 01:00 UTC; `ANALYTICS_ROLLUP`
+  DAY handler runs compaction with configured retentions.
+- Summary API exposes `traffic.oldestAvailable {hour, day}`.
+- Test: dedicated compaction org (main org totals untouched) — daily
+  rows materialize and reconcile, re-run idempotent, zero-horizon
+  guard org proves confirmed hours deleted. Analytics PASS 14/14,
+  billing-meters PASS 11/11 (billing totals invariant).
+- Next: prompt 10 (percentile histograms).

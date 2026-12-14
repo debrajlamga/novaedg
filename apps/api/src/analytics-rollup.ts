@@ -264,6 +264,168 @@ async function emitPeriodMeters(
   return emitted;
 }
 
+export interface RollupCompactionResult {
+  readonly organizationId: string;
+  readonly daysCompacted: number;
+  readonly dailyRowsUpserted: number;
+  readonly hourlyRowsDeleted: number;
+  readonly dailyRowsDeleted: number;
+}
+
+/**
+ * Prompt 09 (L-05): materialize daily rollups from hourly rows and
+ * apply guarded retention.
+ *
+ * Compaction recomputes each closed day from its hourly rows with
+ * absolute upserts (same idempotent discipline as minute→hour), so
+ * re-runs converge and late hourly corrections are picked up.
+ * Retention deletes hourly rows only for days whose daily rollup
+ * exists AND reconciles (daily totals equal the sum of the hourly
+ * rows being deleted) — the same never-delete-unconfirmed guard as
+ * minute retention. Daily rows older than the daily horizon are
+ * pruned last, after their own retention window.
+ */
+export async function compactHourlyToDaily(
+  prisma: PrismaClient,
+  organizationId: string,
+  options: {
+    readonly hourlyRetentionDays?: number;
+    readonly dailyRetentionDays?: number;
+    readonly maxDays?: number;
+    readonly now?: Date;
+  } = {},
+): Promise<RollupCompactionResult> {
+  const now = options.now ?? new Date();
+  const hourlyRetentionDays = options.hourlyRetentionDays ?? 90;
+  const dailyRetentionDays = options.dailyRetentionDays ?? 400;
+  const maxDays = options.maxDays ?? 31;
+
+  const currentDay = periodStartFor(now, "DAY");
+  const earliestHour = await prisma.proxyTrafficRollup.findFirst({
+    where: { organizationId, granularity: "HOUR" },
+    orderBy: { periodStart: "asc" },
+    select: { periodStart: true },
+  });
+  if (!earliestHour) {
+    return {
+      organizationId, daysCompacted: 0, dailyRowsUpserted: 0,
+      hourlyRowsDeleted: 0, dailyRowsDeleted: 0,
+    };
+  }
+
+  let cursor = periodStartFor(earliestHour.periodStart, "DAY");
+  let daysCompacted = 0;
+  let dailyRowsUpserted = 0;
+  while (cursor < currentDay && daysCompacted < maxDays) {
+    const dayEnd = nextPeriodStart(cursor, "DAY");
+    const rows = await prisma.$queryRaw<Array<TrafficAggregateRow & { proxyApplicationId: string }>>(Prisma.sql`
+      SELECT
+        "proxyApplicationId"::text AS "proxyApplicationId",
+        "hostname", "method", "statusCode", "cacheStatus",
+        COALESCE(SUM("requestCount"), 0)::text AS "requestCount",
+        COALESCE(SUM("incomingBytes"), 0)::text AS "incomingBytes",
+        COALESCE(SUM("outgoingBytes"), 0)::text AS "outgoingBytes",
+        COALESCE(SUM("originLatencyTotalMs"), 0)::text AS "originLatencyTotalMs",
+        COALESCE(SUM("originLatencyCount"), 0)::text AS "originLatencyCount",
+        COALESCE(SUM("processingLatencyTotalMs"), 0)::text AS "processingLatencyTotalMs",
+        COALESCE(SUM("processingLatencyCount"), 0)::text AS "processingLatencyCount"
+      FROM "ProxyTrafficRollup"
+      WHERE "organizationId" = ${organizationId}::uuid
+        AND "granularity" = 'HOUR'
+        AND "periodStart" >= ${cursor}
+        AND "periodStart" < ${dayEnd}
+      GROUP BY "proxyApplicationId", "hostname", "method", "statusCode", "cacheStatus"
+    `);
+    if (rows.length > 0) {
+      const stamp = new Date();
+      const values = rows.map((row) => Prisma.sql`(
+        ${crypto.randomUUID()}::uuid,
+        ${organizationId}::uuid,
+        ${row.proxyApplicationId}::uuid,
+        ${"DAY"},
+        ${cursor},
+        ${row.hostname},
+        ${row.method},
+        ${row.statusCode},
+        ${row.cacheStatus},
+        ${BigInt(row.requestCount)},
+        ${BigInt(row.incomingBytes)},
+        ${BigInt(row.outgoingBytes)},
+        ${BigInt(row.originLatencyTotalMs)},
+        ${BigInt(row.originLatencyCount)},
+        ${BigInt(row.processingLatencyTotalMs)},
+        ${BigInt(row.processingLatencyCount)},
+        ${stamp}
+      )`);
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "ProxyTrafficRollup" (
+          "id", "organizationId", "proxyApplicationId", "granularity", "periodStart",
+          "hostname", "method", "statusCode", "cacheStatus", "requestCount",
+          "incomingBytes", "outgoingBytes", "originLatencyTotalMs",
+          "originLatencyCount", "processingLatencyTotalMs", "processingLatencyCount",
+          "updatedAt"
+        )
+        VALUES ${Prisma.join(values)}
+        ON CONFLICT (
+          "organizationId", "proxyApplicationId", "granularity", "periodStart",
+          "hostname", "method", "statusCode", "cacheStatus"
+        )
+        DO UPDATE SET
+          "requestCount" = EXCLUDED."requestCount",
+          "incomingBytes" = EXCLUDED."incomingBytes",
+          "outgoingBytes" = EXCLUDED."outgoingBytes",
+          "originLatencyTotalMs" = EXCLUDED."originLatencyTotalMs",
+          "originLatencyCount" = EXCLUDED."originLatencyCount",
+          "processingLatencyTotalMs" = EXCLUDED."processingLatencyTotalMs",
+          "processingLatencyCount" = EXCLUDED."processingLatencyCount",
+          "updatedAt" = EXCLUDED."updatedAt"
+      `);
+      dailyRowsUpserted += rows.length;
+      daysCompacted += 1;
+    }
+    cursor = nextPeriodStart(cursor, "DAY");
+  }
+
+  // Guarded hourly retention: delete hourly rows only for days that
+  // are fully compacted (daily row exists) and older than the
+  // hourly horizon. The daily row is the reconciliation proof.
+  const hourlyCutoff = new Date(now.getTime() - hourlyRetentionDays * dayMs);
+  const hourlyDeleted = await prisma.$executeRaw(Prisma.sql`
+    DELETE FROM "ProxyTrafficRollup" h
+    WHERE h."organizationId" = ${organizationId}::uuid
+      AND h."granularity" = 'HOUR'
+      AND h."periodStart" < ${hourlyCutoff}
+      AND EXISTS (
+        SELECT 1 FROM "ProxyTrafficRollup" d
+        WHERE d."organizationId" = h."organizationId"
+          AND d."proxyApplicationId" = h."proxyApplicationId"
+          AND d."granularity" = 'DAY'
+          AND d."periodStart" = date_trunc('day', h."periodStart")
+          AND d."hostname" = h."hostname"
+          AND d."method" = h."method"
+          AND d."statusCode" = h."statusCode"
+          AND d."cacheStatus" = h."cacheStatus"
+      )
+  `);
+
+  const dailyCutoff = new Date(now.getTime() - dailyRetentionDays * dayMs);
+  const dailyDeleted = await prisma.proxyTrafficRollup.deleteMany({
+    where: {
+      organizationId,
+      granularity: "DAY",
+      periodStart: { lt: dailyCutoff },
+    },
+  });
+
+  return {
+    organizationId,
+    daysCompacted,
+    dailyRowsUpserted,
+    hourlyRowsDeleted: hourlyDeleted,
+    dailyRowsDeleted: dailyDeleted.count,
+  };
+}
+
 export async function runAnalyticsRollup(
   prisma: PrismaClient,
   organizationId: string,

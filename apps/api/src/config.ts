@@ -128,6 +128,8 @@ const environmentSchema = z.object({
   STORAGE_MULTIPART_REPLICATION_ENABLED: z.enum(["true", "false"]).default("true"),
   STORAGE_INTEGRITY_SCAN_HOUR_UTC: z.coerce.number().int().min(0).max(23).default(4),
   STORAGE_NODE_HEALTH_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+  ANALYTICS_HOURLY_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
+  ANALYTICS_DAILY_RETENTION_DAYS: z.coerce.number().int().min(30).max(3650).default(400),
   PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: z.string().optional(),
   LOG_LEVEL: z.enum(["fatal","error","warn","info","debug","trace"]).default("info"),
   DATABASE_URL: z
@@ -219,6 +221,8 @@ export interface AppConfig {
   readonly storageMultipartReplicationEnabled: boolean;
   readonly storageIntegrityScanHourUtc: number;
   readonly storageNodeHealthIntervalMinutes: number;
+  readonly analyticsHourlyRetentionDays: number;
+  readonly analyticsDailyRetentionDays: number;
   readonly proxyLocalDevelopmentOriginAddresses: readonly string[];
   readonly logLevel: "fatal"|"error"|"warn"|"info"|"debug"|"trace";
   readonly databaseUrl: string;
@@ -736,6 +740,8 @@ export function readConfig(
     storageMultipartReplicationEnabled: parsed.data.STORAGE_MULTIPART_REPLICATION_ENABLED === "true",
     storageIntegrityScanHourUtc: parsed.data.STORAGE_INTEGRITY_SCAN_HOUR_UTC,
     storageNodeHealthIntervalMinutes: parsed.data.STORAGE_NODE_HEALTH_INTERVAL_MINUTES,
+    analyticsHourlyRetentionDays: parsed.data.ANALYTICS_HOURLY_RETENTION_DAYS,
+    analyticsDailyRetentionDays: parsed.data.ANALYTICS_DAILY_RETENTION_DAYS,
     proxyLocalDevelopmentOriginAddresses,
     logLevel: parsed.data.LOG_LEVEL,
     databaseUrl,

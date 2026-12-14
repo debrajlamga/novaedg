@@ -139,6 +139,21 @@ export async function registerAnalyticsRoutes(
       const trafficRow = traffic[0] ?? { requests: "0", outgoingBytes: "0", hits: "0", misses: "0" };
       const totalRequests = BigInt(trafficRow.requests);
       const hits = BigInt(trafficRow.hits);
+      // Retention state (prompt 09): oldest period still available at
+      // each granularity so UIs can label ranges honestly after
+      // hourly compaction/pruning.
+      const [oldestHour, oldestDay] = await Promise.all([
+        server.prisma.proxyTrafficRollup.findFirst({
+          where: { organizationId, granularity: "HOUR" },
+          orderBy: { periodStart: "asc" },
+          select: { periodStart: true },
+        }),
+        server.prisma.proxyTrafficRollup.findFirst({
+          where: { organizationId, granularity: "DAY" },
+          orderBy: { periodStart: "asc" },
+          select: { periodStart: true },
+        }),
+      ]);
       return reply.send({
         range: { from: from.toISOString(), to: to.toISOString() },
         traffic: {
@@ -148,6 +163,10 @@ export async function registerAnalyticsRoutes(
           cacheMisses: trafficRow.misses,
           hitRatio: totalRequests === 0n ? null : Number(hits) / Number(totalRequests),
           rollupLagMinutes: lag,
+          oldestAvailable: {
+            hour: oldestHour?.periodStart.toISOString() ?? null,
+            day: oldestDay?.periodStart.toISOString() ?? null,
+          },
         },
         dns: {
           queries: dns[0]?.queries ?? "0",
