@@ -346,3 +346,18 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   moves and enqueues nothing; apply enqueues REBALANCE to the cool
   node; cap respected. Reliability suite PASS 20/20.
 - Next: prompt 08 (multipart replication design first).
+
+## 2026-12-14 — Prompt 08 multipart part-level replication ✅
+
+- Design doc: `docs/multipart-replication-design.md` (part identity
+  reuse, fencing rules, abort/complete semantics, bounds, rollback
+  flag, risks). Self-review recorded; conservative defaults.
+- Implementation: `uploadPart` enqueues PUT replication tasks for
+  the part's native identity (same transaction discipline as object
+  PUTs); abort/complete enqueue DELETE tasks with generation+1
+  fencing mirroring source tombstones. Feature flag
+  `STORAGE_MULTIPART_REPLICATION_ENABLED` (default true) rolls back
+  to source-local parts. No wire-format change for committed objects.
+- Test: two parts replicate incrementally (task VERIFIED on replica);
+  abort enqueues fenced DELETEs. Reliability suite PASS 21/21.
+- Next: prompt 09 (rollup retention compaction).

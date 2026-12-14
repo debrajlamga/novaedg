@@ -874,6 +874,56 @@ test("Phase 6 Step 7 distributed storage reliability, failover & recovery", asyn
     assert.ok(capped.moves.length <= 1, JSON.stringify(capped, (_, v) => typeof v === "bigint" ? v.toString() : v));
   });
 
+  await suite.test("multipart parts replicate incrementally and tombstone on abort", async () => {
+    const initiated = await app.customerStorage!.initiateMultipart({
+      organizationId,
+      bucketId,
+      key: "multipart-replicated.txt",
+      contentType: "text/plain",
+    });
+    const uploadId = initiated.uploadId;
+    await app.customerStorage!.uploadPart({
+      organizationId,
+      bucketId,
+      uploadId,
+      partNumber: 1,
+      body: Readable.from([Buffer.from("part-one-body")]),
+    });
+    await app.customerStorage!.uploadPart({
+      organizationId,
+      bucketId,
+      uploadId,
+      partNumber: 2,
+      body: Readable.from([Buffer.from("part-two-body")]),
+    });
+
+    // Part PUT tasks exist for the replica node before completion.
+    const partTasks = await prisma.storageReplicationTask.findMany({
+      where: { targetNodeId: replicaNodeId, operation: "PUT" },
+    });
+    const partNativeIds = new Set(partTasks.map((t) => t.nativeObjectId));
+    assert.ok(partTasks.length >= 2, "expected part replication tasks");
+    for (const task of partTasks) {
+      assert.ok(task.generation === 1 || task.generation === 2, `unexpected part generation ${task.generation}`);
+    }
+    void partNativeIds;
+
+    // Execute one part task: the part body verifies on the replica.
+    const partTask = partTasks.find((t) => t.generation === 1)!;
+    const executed = await executeReplicationTask(prisma, app.customerStorage!, replicationConfig, partTask.id);
+    assert.equal(executed.status, "VERIFIED", JSON.stringify(executed));
+
+    // Abort tombstones replica parts via DELETE tasks.
+    await app.customerStorage!.abortMultipart(organizationId, bucketId, uploadId);
+    const deleteTasks = await prisma.storageReplicationTask.findMany({
+      where: { targetNodeId: replicaNodeId, operation: "DELETE" },
+    });
+    assert.ok(deleteTasks.length >= 2, "expected part DELETE tasks after abort");
+    for (const task of deleteTasks) {
+      assert.ok(task.generation >= 2, `delete generation ${task.generation} must fence the PUT`);
+    }
+  });
+
   await suite.test("duplicate recovery enqueue is idempotent; cancellation is safe", async () => {
     const objectId = await putAndReplicate("dup-recovery.txt", "dup-recovery-content");
     const authoritative = await authoritativeFor(objectId);

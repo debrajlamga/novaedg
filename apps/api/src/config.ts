@@ -125,6 +125,7 @@ const environmentSchema = z.object({
   STORAGE_REPLICATION_SOURCE_NODE_ID: z.string().trim().uuid().optional(),
   STORAGE_REPLICATION_CREDENTIALS_JSON: z.string().trim().optional(),
   STORAGE_REPLICATION_TIMEOUT_MS: z.coerce.number().int().min(100).max(120_000).default(10_000),
+  STORAGE_MULTIPART_REPLICATION_ENABLED: z.enum(["true", "false"]).default("true"),
   STORAGE_INTEGRITY_SCAN_HOUR_UTC: z.coerce.number().int().min(0).max(23).default(4),
   STORAGE_NODE_HEALTH_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
   PROXY_LOCAL_DEVELOPMENT_ORIGIN_ADDRESSES: z.string().optional(),
@@ -215,6 +216,7 @@ export interface AppConfig {
   readonly storageReplicationSourceNodeId: string | null;
   readonly storageReplicationCredentials: Readonly<Record<string, string>>;
   readonly storageReplicationTimeoutMs: number;
+  readonly storageMultipartReplicationEnabled: boolean;
   readonly storageIntegrityScanHourUtc: number;
   readonly storageNodeHealthIntervalMinutes: number;
   readonly proxyLocalDevelopmentOriginAddresses: readonly string[];
@@ -731,6 +733,7 @@ export function readConfig(
       parsed.data.STORAGE_REPLICATION_CREDENTIALS_JSON,
     ),
     storageReplicationTimeoutMs: parsed.data.STORAGE_REPLICATION_TIMEOUT_MS,
+    storageMultipartReplicationEnabled: parsed.data.STORAGE_MULTIPART_REPLICATION_ENABLED === "true",
     storageIntegrityScanHourUtc: parsed.data.STORAGE_INTEGRITY_SCAN_HOUR_UTC,
     storageNodeHealthIntervalMinutes: parsed.data.STORAGE_NODE_HEALTH_INTERVAL_MINUTES,
     proxyLocalDevelopmentOriginAddresses,

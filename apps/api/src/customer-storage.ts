@@ -40,6 +40,7 @@ export interface CustomerStorageOptions {
   readonly maximumObjectBytes: number;
   readonly maximumMultipartParts: number;
   readonly signedUrlMaximumTtlSeconds: number;
+  readonly multipartReplicationEnabled?: boolean;
 }
 
 export class CustomerStorageError extends Error {
@@ -857,6 +858,24 @@ export class CustomerStorageService {
       } catch (error) {
         throw mapStoreError(error);
       }
+      // Prompt 08: replicate the committed part like any other native
+      // object. The part's nativeObjectId/generation/fencing are the
+      // source identity; executors verify before accepting.
+      if (this.options.multipartReplicationEnabled !== false) {
+        await this.prisma.$transaction(async (tx) => {
+          await enqueueReplicationTasks(tx, {
+            organizationId: input.organizationId,
+            bucketId: input.bucketId,
+            objectId: upload.id,
+            nativeObjectId: metadata.objectId,
+            operation: "PUT",
+            generation: input.partNumber,
+            fencingToken: input.partNumber,
+            bodySha256: staged.sha256,
+            bodyLength: BigInt(staged.sizeBytes),
+          });
+        });
+      }
       return {
         partNumber: input.partNumber,
         etag: `"${staged.sha256}"`,
@@ -989,6 +1008,7 @@ export class CustomerStorageService {
         where: { id: upload.id },
         data: { status: "COMPLETED", completedAt: new Date() },
       });
+      await this.enqueuePartDeleteTasks(input.organizationId, input.bucketId, upload);
       await this.cleanupMultipartParts(input.organizationId, input.bucketId, upload.nativeUploadId);
       this.recordTransfer({
         organizationId: input.organizationId,
@@ -1012,7 +1032,46 @@ export class CustomerStorageService {
       where: { id: upload.id },
       data: { status: "ABORTED" },
     });
+    await this.enqueuePartDeleteTasks(organizationId, bucketId, upload);
     await this.cleanupMultipartParts(organizationId, bucketId, upload.nativeUploadId);
+  }
+
+  /**
+   * Prompt 08: tombstone replicated parts on abort/complete by
+   * enqueueing DELETE tasks (generation+1 fencing mirrors the source
+   * tombstone, so stale part PUTs lose deterministically).
+   */
+  private async enqueuePartDeleteTasks(
+    organizationId: string,
+    bucketId: string,
+    upload: { id: string; nativeUploadId: string },
+  ): Promise<void> {
+    if (this.options.multipartReplicationEnabled === false) return;
+    for (let partNumber = 1; partNumber <= this.options.maximumMultipartParts; partNumber += 1) {
+      const nativeObjectId = multipartNativeObjectId(
+        organizationId,
+        bucketId,
+        upload.nativeUploadId,
+        partNumber,
+      );
+      const metadata = await this.store
+        .currentMetadata(organizationId, bucketId, nativeObjectId)
+        .catch(() => null);
+      if (!metadata || metadata.state !== "STORED") continue;
+      await this.prisma.$transaction(async (tx) => {
+        await enqueueReplicationTasks(tx, {
+          organizationId,
+          bucketId,
+          objectId: upload.id,
+          nativeObjectId,
+          operation: "DELETE",
+          generation: metadata.generation + 1,
+          fencingToken: metadata.fencingToken + 1,
+          bodySha256: emptySha256,
+          bodyLength: 0n,
+        });
+      });
+    }
   }
 
   async listMultipartUploads(

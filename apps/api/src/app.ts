@@ -207,6 +207,7 @@ export function createAppServer(
         maximumObjectBytes: config.storageMaximumObjectBytes,
         maximumMultipartParts: config.storageMaximumMultipartParts,
         signedUrlMaximumTtlSeconds: config.storageSignedUrlMaximumTtlSeconds,
+        multipartReplicationEnabled: config.storageMultipartReplicationEnabled,
       })
     : null;
   server.decorate("customerStorage", customerStorage);
