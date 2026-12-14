@@ -640,3 +640,9 @@ run 49295706716 on commit 8e2348a (validate + Node 22/24 compat all
 PASS). CI needed a ClamAV service for M19 attachment-scan tests
 (added to ci.yml with clamdcheck.sh health probe). M0 remote-CI
 evidence task closed.
+
+Final-product pass progress (2026-12-14, prompt 15): Owner/Super Admin
+foundation (Roadmap Phase 8) — design in docs/OWNER_ADMIN_DESIGN.md,
+separate PlatformAdmin table + migration, MFA-required guard,
+read-only global APIs, identity-confirmed bootstrap CLI. Isolation
+suite 8/8 PASS (tenant/support roles proven locked out).

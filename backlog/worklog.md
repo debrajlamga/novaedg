@@ -476,3 +476,26 @@ Owner direction: delete `.m16-local` and check for anything else useless.
   never passed). Two CI iterations to green.
 - M0's last open task (remote CI evidence) closed by this run.
 - Next: prompt 15 (owner admin foundation — design doc first).
+
+## 2026-12-14 — Prompt 15 owner/super admin foundation ✅
+
+- Design doc first: `docs/OWNER_ADMIN_DESIGN.md` — separate
+  `PlatformAdmin` table (never a User column), PlatformRole
+  OWNER/OPERATOR/AUDITOR, session + MFA-required guard, read-only v1
+  API surface, phase-2 writes deferred.
+- Schema + migration `20261231110000_add_platform_admin` (64
+  migrations total, dev + test DBs applied, no backfill).
+- Guard `requirePlatformAdmin` mirrors requireSupportAgent; tenant
+  OWNER and support ADMIN both 403; no-MFA platform admin 403
+  `platform_mfa_required`; inactive row 403.
+- Read APIs under `/api/v1/platform-admin/*`: me, organizations
+  list/detail, users, storage-nodes, edge-nodes, billing overview,
+  audit-logs, settings — all bounded/paginated, all audited with
+  organizationId null.
+- Bootstrap CLI `platform:admin` (queue-worker-auth pattern):
+  identity-confirmed, authorized-flag-gated, audited. Smoke-tested
+  on dev DB: bootstrap ✓ revoke ✓ unauthorized rejected ✓.
+- Isolation suite PASS 8/8 (401 unauth, tenant 403, support 403,
+  no-MFA 403, OWNER 200 + audit rows, AUDITOR role gates, inactive
+  403). Typecheck/lint PASS.
+- Next: prompt 16 (owner dashboard UI under /owner/*).

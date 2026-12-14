@@ -50,6 +50,7 @@
     "db:production-deploy": "node scripts/safe-production-migrate.mjs deploy",
     "db:production-status": "node scripts/safe-production-migrate.mjs status",
     "queue:worker-auth": "node --env-file-if-exists=.env --import tsx src/queue-worker-auth-cli.ts",
+    "platform:admin": "node --env-file-if-exists=.env --import tsx src/platform-admin-cli.ts",
     "tls:rotate-keys": "node --env-file-if-exists=.env --import tsx src/tls-key-rotation-cli.ts",
     "pretypecheck": "prisma generate"
   },

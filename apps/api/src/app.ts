@@ -65,6 +65,7 @@ import {
   routeGroupFor,
 } from "./analytics-telemetry.js";
 import { registerAnalyticsRoutes } from "./analytics-routes.js";
+import { registerPlatformAdminRoutes } from "./platform-admin-routes.js";
 import { resolveAuthentication } from "./auth.js";
 import { evaluateRateLimit, PostgresRateLimitStorage, type RateLimitPolicyConfig } from "./rate-limit-engine.js";
 import {
@@ -647,6 +648,7 @@ export function createAppServer(
   server.register(registerCdnAdvancedRoutes, { prefix: "/api/v1" });
   server.register(registerTlsCertificateRoutes);
   server.register(registerAnalyticsRoutes, { prefix: "/api/v1" });
+  server.register(registerPlatformAdminRoutes, { prefix: "/api/v1" });
   if (customerStorage) {
     server.register(
       async (instance) => {

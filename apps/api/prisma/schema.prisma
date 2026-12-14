@@ -224,6 +224,15 @@ enum SupportAgentRole {
   ADMIN
 }
 
+// Prompt 15 (Roadmap Phase 8): platform ownership is a separate scope
+// from tenant OrganizationRole and support SupportAgentRole. See
+// docs/OWNER_ADMIN_DESIGN.md.
+enum PlatformRole {
+  OWNER
+  OPERATOR
+  AUDITOR
+}
+
 enum SupportSlaEventType {
   WARNING
   BREACH
@@ -708,6 +717,7 @@ model User {
   supportTickets                 SupportTicket[]              @relation("SupportTicketCreator")
   supportMessages                SupportMessage[]
   supportAgent                   SupportAgent?
+  platformAdmin                  PlatformAdmin?
   createdAlertRules              AlertRule[]
   acknowledgedAlertIncidents     AlertIncident[]
   assignedSupportTickets         SupportTicket[]              @relation("SupportTicketAssignee")
@@ -1166,6 +1176,21 @@ model SupportAgent {
   updatedAt DateTime         @updatedAt @db.Timestamptz(6)
   user      User             @relation(fields: [userId], references: [id], onDelete: Cascade)
   teams     SupportTeam[]
+
+  @@index([active, role])
+}
+
+// Prompt 15: platform admins. Separate table (never a User column) so
+// tenant users cannot self-elevate via profile fields. Written only by
+// the bootstrap CLI (and phase-2 admin APIs). See OWNER_ADMIN_DESIGN.md.
+model PlatformAdmin {
+  id        String       @id @default(uuid()) @db.Uuid
+  userId    String       @unique @db.Uuid
+  role      PlatformRole @default(OPERATOR)
+  active    Boolean      @default(true)
+  createdAt DateTime     @default(now()) @db.Timestamptz(6)
+  updatedAt DateTime     @updatedAt @db.Timestamptz(6)
+  user      User         @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@index([active, role])
 }

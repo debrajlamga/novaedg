@@ -38,6 +38,7 @@ const testsBySelection = {
   "storage-health": [".test-dist/storage-health.integration.test.js"],
   replication: [".test-dist/storage-replication.integration.test.js"],
   reliability: [".test-dist/storage-reliability.integration.test.js"],
+  "platform-admin": [".test-dist/platform-admin.integration.test.js"],
 };
 
 function capture(stream, chunks) {
@@ -187,7 +188,7 @@ async function runTestFile(selection, testFile, environment) {
 
 const selection = process.argv[2] ?? "all";
 if (process.argv.length > 3 || (selection !== "all" && !testsBySelection[selection])) {
-  throw new Error("Select all, bot, ddos, server, server-membership, account-security, m17, workers, m17-performance, m18, m19, m20, m21, m26, m28, m29, m29-native, rate-limit, storage, analytics, billing-meters, alerting, host-metrics, storage-health, replication, or reliability database tests");
+  throw new Error("Select all, bot, ddos, server, server-membership, account-security, m17, workers, m17-performance, m18, m19, m20, m21, m26, m28, m29, m29-native, rate-limit, storage, analytics, billing-meters, alerting, host-metrics, storage-health, replication, reliability, or platform-admin database tests");
 }
 
 try {
